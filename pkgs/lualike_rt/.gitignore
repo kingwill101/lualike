@@ -5,3 +5,5 @@ liblualike_rt.a
 *.o
 *.a
 test_runner
+.lua-suite/
+__pycache__/

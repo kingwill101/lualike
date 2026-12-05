@@ -1,14 +1,20 @@
 const std = @import("std");
 const mem = std.mem;
 const pattern = @import("pattern.zig");
-const parser = @import("parser.zig");
+const string_patterns = @import("stdlib/string_patterns.zig").Library(@This());
+pub const parser = @import("parser.zig");
+const base_lib = @import("stdlib/base.zig").Library(@This());
+const debug_lib = @import("stdlib/debug.zig").Library(@This());
+const utf8_lib = @import("stdlib/utf8.zig").Library(@This());
+const math_lib = @import("stdlib/math.zig").Library(@This());
+const io_lib = @import("stdlib/io.zig").Library(@This());
+const os_lib = @import("stdlib/os.zig").Library(@This());
+const table_lib = @import("stdlib/table.zig").Library(@This());
+const string_lib = @import("stdlib/string.zig").Library(@This());
+const package_lib = @import("stdlib/package.zig").Library(@This());
 
 /// Allocator. Uses c_allocator (backs to malloc/free via -lc).
-const Alloc = std.heap.c_allocator;
-
-/// Extern C function for environment variable lookup (available with -lc).
-const std_c_getenv: *const fn ([*:0]u8) callconv(.c) ?[*:0]u8 = @ptrCast(&@extern(*anyopaque, .{ .name = "getenv" }).*);
-
+pub const Alloc = std.heap.c_allocator;
 
 /// Discriminant tag for the lualike value system.
 ///
@@ -32,7 +38,7 @@ pub const CompiledFn = *const fn (*State, [*]Value, i32, [*]Value, i32, [*]Value
 
 /// The top-level Lua-like execution state.
 ///
-pub const State = extern struct { globals: Value, print_fn: ?*const fn (*State, [*:0]u8) callconv(.c) void, msg: [256]u8 = [_]u8{0} ** 256, err: i32 = 0 };
+pub const State = extern struct { globals: Value, print_fn: ?*const fn (*State, [*:0]u8) callconv(.c) void, msg: [256]u8 = [_]u8{0} ** 256, err: i32 = 0, package_context: ?*anyopaque = null };
 
 /// Heap-allocated, reference-counted byte string.
 ///
@@ -88,7 +94,10 @@ pub const Table = struct {
         t.refcount = t.refcount -% 1;
         if (t.refcount == 0) {
             var it = t.map.iterator();
-            while (it.next()) |e| { Alloc.free(e.key_ptr.*); release(e.value_ptr.*); }
+            while (it.next()) |e| {
+                Alloc.free(e.key_ptr.*);
+                release(e.value_ptr.*);
+            }
             t.map.deinit(Alloc);
             Alloc.destroy(t);
             _gc_alloc_bytes -%= @sizeOf(Table) + 64;
@@ -99,7 +108,7 @@ pub const Table = struct {
 
 /// Returns a nil [`Value`] with undefined padding and payload.
 ///
-fn nilV() Value {
+pub fn nilV() Value {
     return .{ .type = .nil, ._pad = undefined, .payload = undefined };
 }
 
@@ -112,9 +121,15 @@ fn retain(v: Value) void {
     if (tag == @intFromEnum(Type.string)) {
         if (v.payload.s) |s| s.refcount = s.refcount +% 1;
     } else if (tag == @intFromEnum(Type.table)) {
-        if (v.payload.t != 0) { const t: *Table = @ptrFromInt(v.payload.t); t.refcount = t.refcount +% 1; }
+        if (v.payload.t != 0) {
+            const t: *Table = @ptrFromInt(v.payload.t);
+            t.refcount = t.refcount +% 1;
+        }
     } else if (tag == @intFromEnum(Type.function_)) {
-        if (v.payload.fn_ptr != 0) { const f: *Closure = @ptrFromInt(v.payload.fn_ptr); f.refcount = f.refcount +% 1; }
+        if (v.payload.fn_ptr != 0) {
+            const f: *Closure = @ptrFromInt(v.payload.fn_ptr);
+            f.refcount = f.refcount +% 1;
+        }
     }
 }
 
@@ -134,7 +149,10 @@ fn releaseTable(t: *Table) void {
     t.refcount -%= 1;
     if (t.refcount == 0) {
         var it = t.map.iterator();
-        while (it.next()) |e| { Alloc.free(e.key_ptr.*); release(e.value_ptr.*); }
+        while (it.next()) |e| {
+            Alloc.free(e.key_ptr.*);
+            release(e.value_ptr.*);
+        }
         t.map.deinit(Alloc);
         Alloc.destroy(t);
     }
@@ -153,11 +171,15 @@ fn releaseClosure(c: *Closure) void {
     }
 }
 /// Release a Value — dispatch to releaseString/releaseTable/releaseClosure based on type tag.
-fn release(v: Value) void {
+pub fn release(v: Value) void {
     const tag = @as(u32, @intFromEnum(v.type));
-    if (tag == @intFromEnum(Type.string)) { if (v.payload.s) |s| releaseString(s); }
-    else if (tag == @intFromEnum(Type.table)) { if (v.payload.t != 0) releaseTable(@ptrFromInt(v.payload.t)); }
-    else if (tag == @intFromEnum(Type.function_)) { if (v.payload.fn_ptr != 0) releaseClosure(@ptrFromInt(v.payload.fn_ptr)); }
+    if (tag == @intFromEnum(Type.string)) {
+        if (v.payload.s) |s| releaseString(s);
+    } else if (tag == @intFromEnum(Type.table)) {
+        if (v.payload.t != 0) releaseTable(@ptrFromInt(v.payload.t));
+    } else if (tag == @intFromEnum(Type.function_)) {
+        if (v.payload.fn_ptr != 0) releaseClosure(@ptrFromInt(v.payload.fn_ptr));
+    }
 }
 
 // ===========================================================================
@@ -165,7 +187,7 @@ fn release(v: Value) void {
 // ===========================================================================
 /// Creates a new Lua-like execution state.
 ///
-export fn lualike_newstate() ?*State {
+pub export fn lualike_newstate() ?*State {
     const s = Alloc.create(State) catch return null;
     const t = Table.init() catch {
         Alloc.destroy(s);
@@ -177,27 +199,37 @@ export fn lualike_newstate() ?*State {
 }
 /// Destroys a Lua-like execution state, releasing all resources.
 ///
-export fn lualike_freestate(s: ?*State) void {
+pub export fn lualike_freestate(s: ?*State) void {
     const st = s orelse return;
+    for (&saved_chunks) |*slot| {
+        if (slot.*) |sc| {
+            if (sc.owner == st) {
+                slot.* = null;
+                sc.arena.deinit();
+                Alloc.destroy(sc);
+            }
+        }
+    }
+    package_lib.deinit(st);
     release(st.globals);
     Alloc.destroy(st);
 }
 
 // Value constructors
 /// Sets `v` to a nil value, releasing any previously-held reference.
-export fn lualike_pushnil(v: *Value) void {
+pub export fn lualike_pushnil(v: *Value) void {
     release(v.*);
     v.* = nilV();
 }
 /// Sets `v` to a boolean value, releasing any previously-held reference.
 ///
-export fn lualike_pushboolean(v: *Value, b: bool) void {
+pub export fn lualike_pushboolean(v: *Value, b: bool) void {
     release(v.*);
     v.* = .{ .type = .boolean, ._pad = undefined, .payload = .{ .b = b } };
 }
 /// Sets `v` to a floating-point number, releasing any previously-held reference.
 ///
-export fn lualike_pushnumber(v: *Value, n: f64) void {
+pub export fn lualike_pushnumber(v: *Value, n: f64) void {
     release(v.*);
     v.* = .{ .type = .number, ._pad = undefined, .payload = .{ .n = n } };
 }
@@ -208,7 +240,7 @@ export fn lualike_pushinteger(v: *Value, i: i64) void {
 }
 /// Sets `v` to a string created from a null-terminated C string.
 ///
-export fn lualike_pushcstring(v: *Value, _: ?*State, s: [*:0]u8) void {
+pub export fn lualike_pushcstring(v: *Value, _: ?*State, s: [*:0]u8) void {
     const str = String.init(mem.sliceTo(s, 0)) catch {
         lualike_pushnil(v);
         return;
@@ -218,7 +250,7 @@ export fn lualike_pushcstring(v: *Value, _: ?*State, s: [*:0]u8) void {
 }
 /// Sets `v` to a string created from a length-prefixed byte buffer.
 ///
-export fn lualike_pushstring(v: *Value, _: ?*State, s: [*]u8, len: i32) void {
+pub export fn lualike_pushstring(v: *Value, _: ?*State, s: [*]u8, len: i32) void {
     const str = String.init(s[0..@intCast(len)]) catch {
         lualike_pushnil(v);
         return;
@@ -235,7 +267,7 @@ export fn lualike_pushfunction(v: *Value, fn_ptr: *Closure) void {
 }
 /// Sets `v` to a native function value (a raw C function pointer).
 ///
-export fn lualike_pushcfunction(v: *Value, cfn: usize, _: [*:0]u8) void {
+pub export fn lualike_pushcfunction(v: *Value, cfn: usize, _: [*:0]u8) void {
     release(v.*);
     v.* = .{ .type = .nativefn, ._pad = undefined, .payload = .{ .cfn = cfn } };
 }
@@ -276,7 +308,7 @@ export fn lualike_toboolean(v: *const Value) bool {
 }
 /// Returns the Lua truthiness of `v`.
 ///
-export fn lualike_istruthy(v: *const Value) bool {
+pub export fn lualike_istruthy(v: *const Value) bool {
     return switch (v.type) {
         .nil => false,
         .boolean => v.payload.b,
@@ -285,7 +317,7 @@ export fn lualike_istruthy(v: *const Value) bool {
 }
 /// Writes the Lua type-name string of `v` into `d` as a new string value.
 ///
-export fn lualike_type_str(d: *Value, v: *const Value) void {
+pub export fn lualike_type_str(d: *Value, v: *const Value) void {
     const name = switch (v.type) {
         .nil => "nil",
         .boolean => "boolean",
@@ -312,15 +344,49 @@ export fn lualike_release(v: *Value) void {
 }
 /// Copies `s` into `d`, performing proper retain/release bookkeeping.
 ///
-export fn lualike_copy(d: *Value, s: *const Value) void {
+pub export fn lualike_copy(d: *Value, s: *const Value) void {
     if (d != @as(*const Value, @ptrCast(s))) {
+        // The source may be a field of the table held by d.
+        const incoming = s.*;
+        retain(incoming);
         // Inline release to avoid deep stack
         const ot = @as(u32, @intFromEnum(d.type));
-        if (ot == @intFromEnum(Type.string)) { if (d.payload.s) |sd| { sd.refcount -%= 1; if (sd.refcount == 0) { Alloc.free(sd.data[0..sd.len]); Alloc.destroy(sd); } } }
-        else if (ot == @intFromEnum(Type.table)) { if (d.payload.t != 0) { const tp: *Table = @ptrFromInt(d.payload.t); tp.refcount -%= 1; if (tp.refcount == 0) { var it = tp.map.iterator(); while (it.next()) |e| { Alloc.free(e.key_ptr.*); release(e.value_ptr.*); } tp.map.deinit(Alloc); Alloc.destroy(tp); } } }
-        else if (ot == @intFromEnum(Type.function_)) { if (d.payload.fn_ptr != 0) { const cp: *Closure = @ptrFromInt(d.payload.fn_ptr); cp.refcount -%= 1; if (cp.refcount == 0) { const n_up = @as(usize, @intCast(cp.nupvals)); for (0..n_up) |ui| release(cp.upvals[ui]); Alloc.free(cp.upvals[0..n_up]); if (cp.name) |nm| Alloc.free(nm[0..std.mem.len(nm)]); Alloc.destroy(cp); } } }
-        d.* = s.*;
-        retain(s.*);
+        if (ot == @intFromEnum(Type.string)) {
+            if (d.payload.s) |sd| {
+                sd.refcount -%= 1;
+                if (sd.refcount == 0) {
+                    Alloc.free(sd.data[0..sd.len]);
+                    Alloc.destroy(sd);
+                }
+            }
+        } else if (ot == @intFromEnum(Type.table)) {
+            if (d.payload.t != 0) {
+                const tp: *Table = @ptrFromInt(d.payload.t);
+                tp.refcount -%= 1;
+                if (tp.refcount == 0) {
+                    var it = tp.map.iterator();
+                    while (it.next()) |e| {
+                        Alloc.free(e.key_ptr.*);
+                        release(e.value_ptr.*);
+                    }
+                    tp.map.deinit(Alloc);
+                    Alloc.destroy(tp);
+                }
+            }
+        } else if (ot == @intFromEnum(Type.function_)) {
+            if (d.payload.fn_ptr != 0) {
+                const cp: *Closure = @ptrFromInt(d.payload.fn_ptr);
+                cp.refcount -%= 1;
+                if (cp.refcount == 0) {
+                    const n_up = @as(usize, @intCast(cp.nupvals));
+                    for (0..n_up) |ui| release(cp.upvals[ui]);
+                    Alloc.free(cp.upvals[0..n_up]);
+                    if (cp.name) |nm| Alloc.free(nm[0..std.mem.len(nm)]);
+                    Alloc.destroy(cp);
+                }
+            }
+        }
+        d.* = incoming;
     }
 }
 
@@ -435,14 +501,30 @@ export fn lualike_shr(d: *Value, a: *const Value, b: *const Value) void {
 }
 
 // Comparisons
+/// Primitive equality and reference identity, without metamethod dispatch.
+fn rawEqual(a: *const Value, b: *const Value) bool {
+    if (a.type != b.type) return false;
+    return switch (a.type) {
+        .nil => true,
+        .boolean => a.payload.b == b.payload.b,
+        .number => a.payload.n == b.payload.n,
+        .string => blk: {
+            if (a.payload.s == b.payload.s) break :blk true;
+            const left = a.payload.s orelse break :blk false;
+            const right = b.payload.s orelse break :blk false;
+            break :blk mem.eql(u8, left.data[0..left.len], right.data[0..right.len]);
+        },
+        .table => a.payload.t == b.payload.t,
+        .function_ => a.payload.fn_ptr == b.payload.fn_ptr,
+        .nativefn => a.payload.cfn == b.payload.cfn,
+        .interpreted => a.payload.t == b.payload.t,
+    };
+}
+
 /// Tests equality (`a == b`) and writes the boolean result into `d`.
 ///
 export fn lualike_eq(_: ?*State, d: *Value, a: *const Value, b: *const Value) void {
-    if (a.type == .number and b.type == .number) {
-        lualike_pushboolean(d, a.payload.n == b.payload.n);
-        return;
-    }
-    lualike_pushboolean(d, a.type == b.type);
+    lualike_pushboolean(d, rawEqual(a, b));
 }
 /// Tests less-than (`a < b`) and writes the boolean result into `d`.
 ///
@@ -509,29 +591,60 @@ export fn lualike_concat(L: ?*State, d: *Value, a: *const Value, b: *const Value
 }
 
 // Error / Print
-export fn lualike_error(L: ?*State, msg: [*:0]u8) void {
+pub fn setErrorBytes(s: *State, message: []const u8) void {
+    const n = @min(message.len, s.msg.len - 1);
+    @memcpy(s.msg[0..n], message[0..n]);
+    s.msg[n] = 0;
+    s.err = 1;
+}
+
+pub export fn lualike_error(L: ?*State, msg: [*:0]u8) void {
     if (L) |s| {
-        const m = mem.sliceTo(msg, 0);
-        const n = @min(m.len, @as(usize, 255));
-        @memcpy(s.msg[0..n], m[0..n]);
-        s.msg[n] = 0;
-        s.err = 1;
+        setErrorBytes(s, mem.sliceTo(msg, 0));
     }
 }
-export fn lualike_print(L: ?*State, s: [*:0]u8) void {
+pub export fn lualike_print(L: ?*State, s: [*:0]u8) void {
+    printBytes(L, mem.sliceTo(s, 0));
+}
+
+/// Print length-delimited Lua bytes without reading beyond the string.
+pub fn printBytes(L: ?*State, bytes: []const u8) void {
     if (L) |st| {
         if (st.print_fn) |pf| {
-            pf(st, s);
+            // The legacy callback ABI requires a sentinel. Do not cast a Lua
+            // byte string to that ABI: its allocation has no trailing zero.
+            const terminated = Alloc.dupeZ(u8, bytes) catch {
+                setErrorBytes(st, "out of memory");
+                return;
+            };
+            defer Alloc.free(terminated);
+            pf(st, terminated.ptr);
             return;
         }
     }
-    const len = mem.sliceTo(s, 0).len;
-    std.debug.print("{s}", .{s[0..len]});
+    std.debug.print("{s}", .{bytes});
+}
+
+test "print slices respect length at the legacy callback boundary" {
+    const Capture = struct {
+        var length: usize = 0;
+        fn write(_: *State, bytes: [*:0]u8) callconv(.c) void {
+            length = mem.len(bytes);
+        }
+    };
+    const state = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(state);
+    state.print_fn = &Capture.write;
+    printBytes(state, "AB"[0..1]);
+    try testing.expectEqual(@as(usize, 1), Capture.length);
 }
 
 // Tables
-export fn lualike_newtable(d: *Value) void {
-    const t = Table.init() catch { lualike_pushnil(d); return; };
+pub export fn lualike_newtable(d: *Value) void {
+    const t = Table.init() catch {
+        lualike_pushnil(d);
+        return;
+    };
     release(d.*);
     d.* = .{ .type = .table, ._pad = undefined, .payload = .{ .t = @intFromPtr(t) } };
 }
@@ -541,7 +654,7 @@ export fn lualike_newtable(d: *Value) void {
 /// Convert a Value key to a []const u8 for use as a HashMap key.
 /// String keys use their data directly. Number/boolean keys are formatted into `kbuf`.
 /// Returns an error for unsupported key types.
-fn keyToSlice(key: *const Value, kbuf: []u8) ![]const u8 {
+pub fn keyToSlice(key: *const Value, kbuf: []u8) ![]const u8 {
     if (key.type == .string) {
         if (key.payload.s) |ks| return ks.data[0..ks.len];
         return error.NilKey;
@@ -560,7 +673,7 @@ fn keyToSlice(key: *const Value, kbuf: []u8) ![]const u8 {
     return error.UnsupportedKey;
 }
 
-export fn lualike_gettable(_: ?*State, d: *Value, tbl: *const Value, key: *const Value) void {
+pub export fn lualike_gettable(_: ?*State, d: *Value, tbl: *const Value, key: *const Value) void {
     if (tbl.type != .table) {
         lualike_pushnil(d);
         return;
@@ -570,7 +683,8 @@ export fn lualike_gettable(_: ?*State, d: *Value, tbl: *const Value, key: *const
         lualike_pushnil(d);
         return;
     };
-    if (tbl.payload.t != 0) { const t: *Table = @ptrFromInt(tbl.payload.t);
+    if (tbl.payload.t != 0) {
+        const t: *Table = @ptrFromInt(tbl.payload.t);
         if (t.map.get(k)) |v| {
             var vv = v;
             lualike_copy(d, &vv);
@@ -579,28 +693,49 @@ export fn lualike_gettable(_: ?*State, d: *Value, tbl: *const Value, key: *const
     }
     lualike_pushnil(d);
 }
-export fn lualike_settable(_: ?*State, tbl: *Value, key: *const Value, val: *const Value) void {
+pub export fn lualike_settable(_: ?*State, tbl: *Value, key: *const Value, val: *const Value) void {
     if (tbl.type != .table) return;
     var kbuf: [64]u8 = undefined;
     const k = keyToSlice(key, &kbuf) catch {
         return;
     };
-    if (tbl.payload.t != 0) { const t: *Table = @ptrFromInt(tbl.payload.t);
-        const owned_key = Alloc.dupe(u8, k) catch return;
-        const r = t.map.getOrPut(Alloc, owned_key) catch return;
+    if (tbl.payload.t != 0) {
+        const t: *Table = @ptrFromInt(tbl.payload.t);
+        // Snapshot before a possible map reallocation or release of the old
+        // entry: val can point directly into this table.
+        const incoming = val.*;
+        retain(incoming);
+        const owned_key = Alloc.dupe(u8, k) catch {
+            release(incoming);
+            return;
+        };
+        const r = t.map.getOrPut(Alloc, owned_key) catch {
+            Alloc.free(owned_key);
+            release(incoming);
+            return;
+        };
         if (r.found_existing) {
             Alloc.free(r.key_ptr.*);
+            release(r.value_ptr.*);
         }
         r.key_ptr.* = owned_key;
-        r.value_ptr.* = val.*;
-        retain(val.*);
+        r.value_ptr.* = incoming;
     }
 }
 
 export fn lualike_getfield(L: ?*State, d: *Value, tbl: *const Value, field: *const Value) void {
-    if (field.type != .string) { lualike_pushnil(d); return; }
-    const s = field.payload.s orelse { lualike_pushnil(d); return; };
-    const key = String.init(s.data[0..s.len]) catch { lualike_pushnil(d); return; };
+    if (field.type != .string) {
+        lualike_pushnil(d);
+        return;
+    }
+    const s = field.payload.s orelse {
+        lualike_pushnil(d);
+        return;
+    };
+    const key = String.init(s.data[0..s.len]) catch {
+        lualike_pushnil(d);
+        return;
+    };
     defer key.deref();
     var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = key } };
     lualike_gettable(L, d, tbl, &k);
@@ -615,7 +750,10 @@ export fn lualike_setfield(L: ?*State, tbl: *Value, field: *const Value, val: *c
 }
 // C-string convenience wrappers (for test runner and getglobal/setglobal compatibility)
 export fn lualike_getfield_c(L: ?*State, d: *Value, tbl: *const Value, field: [*:0]u8) void {
-    const key = String.init(mem.sliceTo(field, 0)) catch { lualike_pushnil(d); return; };
+    const key = String.init(mem.sliceTo(field, 0)) catch {
+        lualike_pushnil(d);
+        return;
+    };
     defer key.deref();
     var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = key } };
     lualike_gettable(L, d, tbl, &k);
@@ -626,11 +764,11 @@ export fn lualike_setfield_c(L: ?*State, tbl: *Value, field: [*:0]u8, val: *cons
     var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = key } };
     lualike_settable(L, tbl, &k, val);
 }
-export fn lualike_geti(L: ?*State, d: *Value, tbl: *const Value, idx: i64) void {
+pub export fn lualike_geti(L: ?*State, d: *Value, tbl: *const Value, idx: i64) void {
     var k = Value{ .type = .number, ._pad = undefined, .payload = .{ .n = @floatFromInt(idx) } };
     lualike_gettable(L, d, tbl, &k);
 }
-export fn lualike_seti(L: ?*State, tbl: *Value, idx: i64, val: *const Value) void {
+pub export fn lualike_seti(L: ?*State, tbl: *Value, idx: i64, val: *const Value) void {
     var k = Value{ .type = .number, ._pad = undefined, .payload = .{ .n = @floatFromInt(idx) } };
     lualike_settable(L, tbl, &k, val);
 }
@@ -640,12 +778,24 @@ export fn lualike_seti(L: ?*State, tbl: *Value, idx: i64, val: *const Value) voi
 /// upvals[0] is _ENV (the globals table). constants[c] is the field name (a string constant).
 export fn lualike_gettabup(dst: *Value, upvals: [*]Value, constants: [*]Value, c: i32) void {
     const env = &upvals[0];
-    if (env.type != .table) { lualike_pushnil(dst); return; }
+    if (env.type != .table) {
+        lualike_pushnil(dst);
+        return;
+    }
     const key = &constants[@as(usize, @intCast(c))];
-    if (key.type == .string) { if (key.payload.s) |ks| {
-        const k = ks.data[0..ks.len];
-        if (env.payload.t != 0) { const t: *Table = @ptrFromInt(env.payload.t); if (t.map.get(k)) |v| { var vv = v; lualike_copy(dst, &vv); return; } }
-    } }
+    if (key.type == .string) {
+        if (key.payload.s) |ks| {
+            const k = ks.data[0..ks.len];
+            if (env.payload.t != 0) {
+                const t: *Table = @ptrFromInt(env.payload.t);
+                if (t.map.get(k)) |v| {
+                    var vv = v;
+                    lualike_copy(dst, &vv);
+                    return;
+                }
+            }
+        }
+    }
     lualike_pushnil(dst);
 }
 /// Write a global variable: `upvals[0][constants[c]] = val`.
@@ -657,7 +807,8 @@ export fn lualike_settabup(upvals: [*]Value, constants: [*]Value, val: *const Va
     if (key.type == .string) {
         if (key.payload.s) |ks| {
             const k = ks.data[0..ks.len];
-            if (env.payload.t != 0) { const t: *Table = @ptrFromInt(env.payload.t);
+            if (env.payload.t != 0) {
+                const t: *Table = @ptrFromInt(env.payload.t);
                 const owned_key = Alloc.dupe(u8, k) catch return;
                 const r = t.map.getOrPut(Alloc, owned_key) catch return;
                 if (r.found_existing) {
@@ -688,7 +839,10 @@ export fn lualike_settabup(upvals: [*]Value, constants: [*]Value, val: *const Va
 export fn lualike_setlist(_: ?*State, _: *Value, _: i32, _: i32, _: i32) void {}
 
 export fn lualike_getglobal(L: ?*State, d: *Value, name: [*:0]u8) void {
-    const key = String.init(mem.sliceTo(name, 0)) catch { lualike_pushnil(d); return; };
+    const key = String.init(mem.sliceTo(name, 0)) catch {
+        lualike_pushnil(d);
+        return;
+    };
     defer key.deref();
     var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = key } };
     lualike_getfield(L, d, &L.?.globals, &k);
@@ -705,7 +859,9 @@ export fn lualike_setglobal(L: ?*State, name: [*:0]u8, v: *const Value) void {
 /// Returns 1 if the loop body should execute, 0 to skip.
 export fn lualike_forprep(r: [*]Value, a: i32) i32 {
     const base: usize = @intCast(a);
-    const init = r[base].payload.n; const limit = r[base + 1].payload.n; const step = r[base + 2].payload.n;
+    const init = r[base].payload.n;
+    const limit = r[base + 1].payload.n;
+    const step = r[base + 2].payload.n;
     r[base + 2].payload.n = init - step; // pre-decrement loop variable
     r[base + 1].payload.n = step;
     r[base].payload.n = limit;
@@ -716,7 +872,8 @@ export fn lualike_forprep(r: [*]Value, a: i32) i32 {
 /// Returns 1 if the body should execute, 0 when done.
 export fn lualike_forloop(r: [*]Value, a: i32) i32 {
     const base: usize = @intCast(a);
-    const step = r[base + 1].payload.n; const limit = r[base].payload.n;
+    const step = r[base + 1].payload.n;
+    const limit = r[base].payload.n;
     const next = r[base + 2].payload.n + step;
     const cont = if (step > 0) next <= limit else next >= limit;
     if (cont) r[base + 2].payload.n = next;
@@ -730,7 +887,7 @@ export fn lualike_tforloop(r: [*]Value, a: i32) i32 {
 // Closure / upvalue
 /// Create a new closure: captures upvalues from `up[0..nup]` and wraps `fn_ptr` with
 /// the given constants table. The closure owns its upvalue copies via retain().
-export fn lualike_newclosure(d: *Value, fn_ptr: ?CompiledFn, up: [*]Value, nup: i32, name: ?[*:0]u8, constants: [*]Value, nconstants: i32) void {
+pub export fn lualike_newclosure(d: *Value, fn_ptr: ?CompiledFn, up: [*]Value, nup: i32, name: ?[*:0]u8, constants: [*]Value, nconstants: i32) void {
     const c = Alloc.create(Closure) catch {
         lualike_pushnil(d);
         return;
@@ -764,6 +921,8 @@ export fn lualike_newclosure(d: *Value, fn_ptr: ?CompiledFn, up: [*]Value, nup: 
         } else |_| {}
     }
     lualike_pushfunction(d, c);
+    // pushfunction retains its argument; transfer the constructor's ownership.
+    releaseClosure(c);
 }
 /// Copy upvalue `idx` from the current function's upval array into `d`.
 export fn lualike_getupval(d: *Value, up: [*]Value, idx: i32) void {
@@ -780,7 +939,7 @@ export fn lualike_setupval(up: [*]Value, idx: i32, s: *const Value) void {
 /// 2. function_ (closure) — sets up a 16-register frame, calls the compiled body
 /// 3. error — sets error state for non-function or nil-closure values
 /// Multi-return results beyond the first are written to dst[1..min(nr-1,7)].
-export fn lualike_call(L: ?*State, dst: ?*Value, fn_val: *const Value, args: [*]Value, nargs: i32) void {
+pub export fn lualike_call(L: ?*State, dst: ?*Value, fn_val: *const Value, args: [*]Value, nargs: i32) void {
     if (fn_val.type == .nativefn) {
         const cfn: NativeFn = @ptrFromInt(fn_val.payload.cfn);
         var results: [8]Value = @splat(nilV());
@@ -801,7 +960,10 @@ export fn lualike_call(L: ?*State, dst: ?*Value, fn_val: *const Value, args: [*]
         var vm = Ivm.init(L.?);
         defer vm.deinit();
         if (sc.params.len > 0) {
-            vm.push() catch { if (dst) |d| lualike_pushnil(d); return; };
+            vm.push() catch {
+                if (dst) |d| lualike_pushnil(d);
+                return;
+            };
             if (vm.cur()) |f| {
                 var i: usize = 0;
                 while (i < sc.params.len and i < @as(usize, @intCast(nargs))) {
@@ -810,10 +972,17 @@ export fn lualike_call(L: ?*State, dst: ?*Value, fn_val: *const Value, args: [*]
                     i += 1;
                 }
             }
-            const result = vm.execChunk(sc.chunk) catch { if (dst) |d| lualike_pushnil(d); return; };
+            const result = vm.execChunk(sc.chunk) catch {
+                if (dst) |d| lualike_pushnil(d);
+                return;
+            };
             if (dst) |d| lualike_copy(d, &result);
+            release(result);
         } else {
-            vm.push() catch { if (dst) |d| lualike_pushnil(d); return; };
+            vm.push() catch {
+                if (dst) |d| lualike_pushnil(d);
+                return;
+            };
             vm.execBlock(sc.chunk.stats) catch {};
             if (vm.cur()) |f| {
                 if (f.return_pending and f.return_vals.len > 0) {
@@ -873,19 +1042,19 @@ export fn lualike_select(d: *Value, args: [*]Value, nargs: i32) void {
 
 // Raw access
 /// Raw table read (no metamethods): `d = tbl[key]`.
-export fn lualike_rawget(d: *Value, tbl: *const Value, key: *const Value) void {
+pub export fn lualike_rawget(d: *Value, tbl: *const Value, key: *const Value) void {
     lualike_gettable(null, d, tbl, key);
 }
 /// Raw table write (no metamethods): `tbl[key] = val`.
-export fn lualike_rawset(tbl: *Value, key: *const Value, val: *const Value) void {
+pub export fn lualike_rawset(tbl: *Value, key: *const Value, val: *const Value) void {
     lualike_settable(null, tbl, key, val);
 }
-/// Raw equality test (no metamethods): compares types only.
-export fn lualike_rawequal(d: *Value, a: *const Value, b: *const Value) void {
-    lualike_pushboolean(d, a.type == b.type);
+/// Raw equality test (no metamethods): primitive values or reference identity.
+pub export fn lualike_rawequal(d: *Value, a: *const Value, b: *const Value) void {
+    lualike_pushboolean(d, rawEqual(a, b));
 }
 /// Raw length for strings (returns length). Returns 0 for non-strings.
-export fn lualike_rawlen(d: *Value, v: *const Value) void {
+pub export fn lualike_rawlen(d: *Value, v: *const Value) void {
     if (v.type == .string) {
         const s = v.payload.s orelse {
             lualike_pushnumber(d, 0);
@@ -900,112 +1069,6 @@ export fn lualike_rawlen(d: *Value, v: *const Value) void {
 // ===========================================================================
 // Standard library
 // ===========================================================================
-fn stdPrint(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    for (0..@as(usize, @intCast(n))) |i| {
-        if (i > 0) lualike_print(L, @ptrCast(@constCast("\t")));
-        switch (args[i].type) {
-            .string => if (args[i].payload.s) |s| lualike_print(L, @ptrCast(@constCast(s.data[0..s.len]))),
-            .number => {
-                var buf: [128]u8 = undefined;
-                const f = std.fmt.bufPrint(&buf, "{d}", .{args[i].payload.n}) catch "?";
-                buf[f.len] = 0;
-                lualike_print(L, @ptrCast(&buf));
-            },
-            .boolean => lualike_print(L, if (args[i].payload.b) @ptrCast(@constCast("true")) else @ptrCast(@constCast("false"))),
-            .nil => lualike_print(L, @ptrCast(@constCast("nil"))),
-            else => lualike_print(L, @ptrCast(@constCast("table"))),
-        }
-    }
-    lualike_print(L, @ptrCast(@constCast("\n")));
-    lualike_pushnil(&r[0]);
-    nr.* = 1;
-}
-fn stdType(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1) {
-        lualike_pushcstring(&r[0], null, @ptrCast(@constCast("nil")));
-        nr.* = 1;
-        return;
-    }
-    lualike_type_str(&r[0], &args[0]);
-    nr.* = 1;
-}
-fn stdTonumber(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type == .nil) {
-        lualike_pushnil(&r[0]);
-        nr.* = 1;
-        return;
-    }
-    if (args[0].type == .number) {
-        lualike_copy(&r[0], &args[0]);
-        nr.* = 1;
-        return;
-    }
-    if (args[0].type == .string) {
-        const s = args[0].payload.s orelse {
-            lualike_pushnil(&r[0]);
-            nr.* = 1;
-            return;
-        };
-        const trimmed = std.mem.trim(u8, s.data[0..s.len], " \t\n\r");
-        const val = std.fmt.parseFloat(f64, trimmed) catch {
-            lualike_pushnil(&r[0]);
-            nr.* = 1;
-            return;
-        };
-        lualike_pushnumber(&r[0], val);
-        nr.* = 1;
-        return;
-    }
-    lualike_pushnil(&r[0]);
-    nr.* = 1;
-}
-fn stdNext(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .table) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    if (args[0].payload.t == 0) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const t: *Table = @ptrFromInt(args[0].payload.t);
-    // If key is nil/null, return first entry; else return next entry after key
-    if (n < 2 or args[1].type == .nil) {
-        // Return first key-value pair
-        var it = t.map.iterator();
-        if (it.next()) |e| {
-            const k_str = e.key_ptr.*;
-            pushStr(&r[0], k_str);
-            lualike_copy(&r[1], e.value_ptr);
-            nr.* = 2;
-        } else {
-            lualike_pushnil(&r[0]); nr.* = 1;
-        }
-    } else {
-        var kbuf: [64]u8 = undefined;
-        const key_slice = keyToSlice(&args[1], &kbuf) catch { lualike_pushnil(&r[0]); nr.* = 1; return; };
-        var found = false;
-        var it = t.map.iterator();
-        while (it.next()) |e| {
-            const ks = e.key_ptr.*;
-            if (found) {
-                pushStr(&r[0], ks);
-                lualike_copy(&r[1], e.value_ptr);
-                nr.* = 2;
-                return;
-            }
-            if (std.mem.eql(u8, ks, key_slice)) {
-                found = true;
-            }
-        }
-        lualike_pushnil(&r[0]); nr.* = 1;
-    }
-}
-fn stdPairs(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .table) {
-        lualike_pushnil(&r[0]);
-        nr.* = 1;
-        return;
-    }
-    lualike_pushcfunction(&r[0], @intFromPtr(&stdNext), @ptrCast(@constCast("next")));
-    lualike_copy(&r[1], &args[0]);
-    lualike_pushnil(&r[2]);
-    nr.* = 3;
-}
 
 /// Register a native function in the globals table (or a library sub-table).
 fn reg(L: *State, lib: []const u8, name: []const u8, cfn: NativeFn) void {
@@ -1022,7 +1085,10 @@ fn reg(L: *State, lib: []const u8, name: []const u8, cfn: NativeFn) void {
         var lk = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = libKey } };
         var libVal: Value = undefined;
         lualike_gettable(null, &libVal, &L.globals, &lk);
-        if (libVal.type != .table) { lualike_newtable(&libVal); lualike_settable(null, &L.globals, &lk, &libVal); }
+        if (libVal.type != .table) {
+            lualike_newtable(&libVal);
+            lualike_settable(null, &L.globals, &lk, &libVal);
+        }
         lualike_settable(null, &libVal, &k, &fv);
         release(libVal);
     }
@@ -1032,1578 +1098,174 @@ fn reg(L: *State, lib: []const u8, name: []const u8, cfn: NativeFn) void {
 // Standard library implementations
 // ===========================================================================
 
-/// Generic stub native function — returns nil. Used for unimplemented stdlib functions.
-fn stdStub(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    lualike_pushnil(&r[0]); nr.* = 1;
-}
-
 /// Helper: push a string from a Zig slice into a Value.
 /// Push a Zig string slice as a new string Value via lualike_pushstring.
-fn pushStr(r: *Value, s: []const u8) void {
+pub fn pushStr(r: *Value, s: []const u8) void {
     lualike_pushstring(r, null, @ptrCast(@constCast(s.ptr)), @as(i32, @intCast(s.len)));
 }
 
-// ---------------------------------------------------------------------------
-// Base library
-// ---------------------------------------------------------------------------
-
-fn stdTostring(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    switch (args[0].type) {
-        .nil => pushStr(&r[0], "nil"),
-        .boolean => pushStr(&r[0], if (args[0].payload.b) "true" else "false"),
-        .number => {
-            var buf: [64]u8 = undefined;
-            const s = std.fmt.bufPrint(buf[0..], "{d}", .{args[0].payload.n}) catch "?";
-            if (s.len > 0) pushStr(&r[0], s) else lualike_pushnil(&r[0]);
-        },
-        .string => lualike_copy(&r[0], &args[0]),
-        .table => pushStr(&r[0], "table"),
-        .function_, .nativefn, .interpreted => pushStr(&r[0], "function"),
-    }
-    nr.* = 1;
-}
-
-fn stdError(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n >= 1 and args[0].type == .string) {
-        const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-        lualike_error(L, @ptrCast(s.data));
-    } else {
-        lualike_error(L, @ptrCast(@constCast("error")));
-    }
-    lualike_pushnil(&r[0]); nr.* = 1;
-}
-
-fn stdAssert(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or !lualike_istruthy(&args[0])) {
-        lualike_error(null, @ptrCast(@constCast("assertion failed!")));
-        lualike_pushnil(&r[0]); nr.* = 1;
-        return;
-    }
-    lualike_copy(&r[0], &args[0]);
-    nr.* = 1;
-}
-
-fn stdSelect(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    if (args[0].type == .number) {
-        var idx = @as(i64, @intFromFloat(args[0].payload.n));
-        if (idx < 0) idx = @as(i64, @intCast(n)) + idx;
-        if (idx >= 1 and idx < n) {
-            lualike_copy(&r[0], &args[@as(usize, @intCast(idx))]);
-        } else {
-            lualike_pushnil(&r[0]);
-        }
-    } else if (args[0].type == .string) {
-        // select("#", ...) returns the count
-        lualike_pushnumber(&r[0], @floatFromInt(n - 1));
-    }
-    nr.* = 1;
-}
-
-fn stdRawget(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 2) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_rawget(&r[0], &args[0], &args[1]);
-    nr.* = 1;
-}
-
-fn stdRawset(L: *State, args: [*]Value, n: i32, _: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n >= 3) lualike_rawset(&args[0], &args[1], &args[2]);
-    nr.* = 0;
-}
-
-fn stdRawequal(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 2) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_rawequal(&r[0], &args[0], &args[1]);
-    nr.* = 1;
-}
-
-fn stdRawlen(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_rawlen(&r[0], &args[0]);
-    nr.* = 1;
-}
-
-fn stdGetmetatable(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    lualike_pushnil(&r[0]); nr.* = 1;
-}
-
-fn stdSetmetatable(_: *State, args: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    lualike_copy(&r[0], &args[0]);
-    nr.* = 1;
-}
-
-fn stdIpairs(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .table) {
-        lualike_pushnil(&r[0]); nr.* = 1; return;
-    }
-    // ipairs returns iterator, table, nil (nil means "no key yet")
-    lualike_pushcfunction(&r[0], @intFromPtr(&stdNext), @ptrCast(@constCast("ipairs")));
-    lualike_copy(&r[1], &args[0]);
-    lualike_pushnil(&r[2]);
-    nr.* = 3;
+test "assert failure sets the owning state's error" {
+    const L = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(L);
+    var args = [_]Value{nilV()};
+    var result = [_]Value{nilV()};
+    var count: i32 = 0;
+    base_lib.stdAssert(L, &args, 1, &result, 1, &count);
+    try testing.expectEqual(@as(i32, 1), L.err);
+    try testing.expectEqualStrings("assertion failed!", mem.sliceTo(&L.msg, 0));
 }
 
 var _gc_alloc_bytes: usize = 0;
 var _gc_alloc_count: usize = 0;
 
-/// Default IO file handles (for io.input/io.output)
-var _io_default_input: usize = 0;
-var _io_default_output: usize = 1;
-
-fn stdCollectgarbage(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n >= 1 and args[0].type == .string) {
-        const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-        const opt = s.data[0..s.len];
-        if (std.mem.eql(u8, opt, "count")) {
-            lualike_pushnumber(&r[0], @as(f64, @floatFromInt(_gc_alloc_bytes)));
-        } else if (std.mem.eql(u8, opt, "stop") or std.mem.eql(u8, opt, "restart")) {
-            lualike_pushnil(&r[0]);
-        } else {
-            lualike_pushnil(&r[0]);
-        }
-    } else {
-        lualike_pushnil(&r[0]);
-    }
-    nr.* = 1;
+pub fn readAllocBytes() usize {
+    return _gc_alloc_bytes;
 }
-
-fn stdDofile(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    // loadfile / dofile / require — need file I/O via Zig std lib
-    // For now, read from the embedded script path or return nil
-    // TODO: implement file loading with std.fs when not in restricted env
-    _ = args; _ = n;
-    lualike_pushnil(&r[0]); nr.* = 1;
-}
-
-fn stdLoad(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const source = s.data[0..s.len];
-    var p = parser.Parser.init(source);
-    const chunk = p.parseChunk() catch { p.deinit(); lualike_pushnil(&r[0]); nr.* = 1; return; };
-    interpMakeClosure(L, &r[0], &p, chunk);
-    nr.* = 1;
-}
-
-// ---------------------------------------------------------------------------
-// String library
-// ---------------------------------------------------------------------------
-
-fn stdStringByte(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const start: usize = if (n >= 2 and args[1].type == .number) @as(usize, @intFromFloat(args[1].payload.n)) else 1;
-    const end: usize = if (n >= 3 and args[2].type == .number) @as(usize, @intFromFloat(args[2].payload.n)) else s.len;
-    if (start < 1 or start > end or end > s.len) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], @floatFromInt(s.data[start - 1]));
-    nr.* = 1;
-}
-
-fn stdStringChar(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    
-    var buf: [256]u8 = undefined;
-    var len: usize = 0;
-    for (0..@as(usize, @intCast(@min(n, 256)))) |i| {
-        if (args[i].type == .number) {
-            buf[len] = @as(u8, @intFromFloat(args[i].payload.n));
-            len += 1;
-        }
-    }
-    if (len > 0) pushStr(&r[0], buf[0..len]) else lualike_pushnil(&r[0]);
-    nr.* = 1;
-}
-
-fn stdStringSub(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const len = s.len;
-    if (n < 2 or args[1].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    var start = @as(i64, @intFromFloat(args[1].payload.n));
-    if (start < 0) start = @as(i64, @intCast(len)) + start + 1;
-    if (start < 1) start = 1;
-    const end: usize = if (n >= 3 and args[2].type == .number) blk: {
-        var e = @as(i64, @intFromFloat(args[2].payload.n));
-        if (e < 0) e = @as(i64, @intCast(len)) + e + 1;
-        break :blk @as(usize, @intCast(@max(0, @min(e, len))));
-    } else len;
-    if (start > end or start > len) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    pushStr(&r[0], s.data[@as(usize, @intCast(start - 1))..end]);
-    nr.* = 1;
-}
-
-fn stdStringReverse(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    var buf = Alloc.alloc(u8, s.len) catch { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    defer Alloc.free(buf);
-    for (0..s.len) |i| buf[i] = s.data[s.len - 1 - i];
-    pushStr(&r[0], buf[0..s.len]);
-    nr.* = 1;
-}
-
-fn stdStringRep(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 2 or args[0].type != .string or args[1].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const count = @as(usize, @intFromFloat(args[1].payload.n));
-    const total = s.len * count;
-    if (total > 1024 * 1024) { lualike_pushnil(&r[0]); nr.* = 1; return; } // safety limit
-    var buf = Alloc.alloc(u8, total) catch { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    defer Alloc.free(buf);
-    for (0..count) |i| @memcpy(buf[i * s.len .. (i + 1) * s.len], s.data[0..s.len]);
-    pushStr(&r[0], buf[0..total]);
-    nr.* = 1;
-}
-
-fn stdStringUpper(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    var buf = Alloc.alloc(u8, s.len) catch { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    defer Alloc.free(buf);
-    for (0..s.len) |i| buf[i] = std.ascii.toUpper(s.data[i]);
-    pushStr(&r[0], buf[0..s.len]);
-    nr.* = 1;
-}
-
-fn stdStringLower(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    var buf = Alloc.alloc(u8, s.len) catch { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    defer Alloc.free(buf);
-    for (0..s.len) |i| buf[i] = std.ascii.toLower(s.data[i]);
-    pushStr(&r[0], buf[0..s.len]);
-    nr.* = 1;
-}
-
-fn stdStringLen(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    lualike_pushnumber(&r[0], @floatFromInt(s.len));
-    nr.* = 1;
-}
-
-fn stdStringFind(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 2 or args[0].type != .string or args[1].type != .string) {
-        lualike_pushnil(&r[0]); nr.* = 1; return;
-    }
-    const haystack = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const needle = args[1].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const hs = haystack.data[0..haystack.len];
-    const nd = needle.data[0..needle.len];
-    if (nd.len == 0) { lualike_pushnumber(&r[0], 1); nr.* = 1; return; }
-    var start: usize = 0;
-    if (n >= 3 and args[2].type == .number) {
-        const si = @as(i64, @intFromFloat(args[2].payload.n));
-        start = if (si > 0) @as(usize, @intCast(si - 1)) else 0;
-    }
-    if (start >= hs.len) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    // Use pattern matching (handles both plain and pattern strings)
-    if (pattern.strFind(hs, nd, start)) |mr| {
-        lualike_pushnumber(&r[0], @floatFromInt(mr.start + 1));
-        lualike_pushnumber(&r[1], @floatFromInt(mr.end));
-        nr.* = 2;
-        // Push captures if any
-        if (mr.capture_count > 0) {
-            var ci: usize = 0;
-            while (ci < mr.capture_count and ci + 2 < 8) {
-                if (mr.captures[ci]) |cap| {
-                    pushStr(&r[ci + 2], cap);
-                }
-                ci += 1;
-            }
-            nr.* = 2 + @as(i32, @intCast(ci));
-        }
-    } else {
-        lualike_pushnil(&r[0]); nr.* = 1;
-    }
-}
-
 
 // ---------------------------------------------------------------------------
 // Table library
 // ---------------------------------------------------------------------------
 
-fn stdTableInsert(L: *State, args: [*]Value, n: i32, _: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 2 or args[0].type != .table) { nr.* = 0; return; }
-    if (n == 3) {
-        // table.insert(t, pos, val) — insert at position, shift others up
-        const pos = @as(i64, @intFromFloat(args[1].payload.n));
-        // Find the highest integer key
-        var max_idx: i64 = 0;
-        if (args[0].payload.t != 0) {
-            const t: *Table = @ptrFromInt(args[0].payload.t);
-            var it = t.map.iterator();
-            while (it.next()) |e| {
-                const key_str = e.key_ptr.*;
-                if (key_str.len > 0 and key_str.len <= 20) {
-                    const val = std.fmt.parseInt(i64, key_str, 10) catch continue;
-                    if (val > max_idx) max_idx = val;
-                }
-            }
-        }
-        // Shift elements from pos to end upward by 1
-        var k: i64 = max_idx;
-        while (k >= pos) : (k -= 1) {
-            var v: Value = undefined;
-            lualike_geti(null, &v, &args[0], k);
-            if (v.type != .nil) {
-                lualike_seti(null, &args[0], k + 1, &v);
-            }
-            release(v);
-        }
-        lualike_seti(null, &args[0], pos, &args[2]);
-    } else {
-        // table.insert(t, val) — append at end
-        var max_idx: i64 = 0;
-        if (args[0].payload.t != 0) {
-            const t: *Table = @ptrFromInt(args[0].payload.t);
-            var it = t.map.iterator();
-            while (it.next()) |e| {
-                const key_str = e.key_ptr.*;
-                if (key_str.len > 0 and key_str.len <= 20) {
-                    const val = std.fmt.parseInt(i64, key_str, 10) catch continue;
-                    if (val > max_idx) max_idx = val;
-                }
-            }
-        }
-        lualike_seti(null, &args[0], max_idx + 1, &args[1]);
-    }
-    nr.* = 0;
+test "gmatch iterators advance independently and terminate" {
+    const L = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(L);
+    var args = [_]Value{ nilV(), nilV() };
+    lualike_pushcstring(&args[0], L, @ptrCast(@constCast("hello world")));
+    lualike_pushcstring(&args[1], L, @ptrCast(@constCast("%a+")));
+    defer for (&args) |*arg| release(arg.*);
+    var first = [_]Value{nilV()};
+    var second = [_]Value{nilV()};
+    defer release(first[0]);
+    defer release(second[0]);
+    var count: i32 = 0;
+    string_patterns.stdStringGmatch(L, &args, 2, &first, 1, &count);
+    string_patterns.stdStringGmatch(L, &args, 2, &second, 1, &count);
+    var result = nilV();
+    defer release(result);
+    var no_args: [0]Value = .{};
+    lualike_call(L, &result, &first[0], &no_args, 0);
+    try testing.expectEqualStrings("hello", result.payload.s.?.data[0..result.payload.s.?.len]);
+    lualike_call(L, &result, &first[0], &no_args, 0);
+    try testing.expectEqualStrings("world", result.payload.s.?.data[0..result.payload.s.?.len]);
+    lualike_call(L, &result, &first[0], &no_args, 0);
+    try testing.expectEqual(Type.nil, result.type);
+    lualike_call(L, &result, &first[0], &no_args, 0);
+    try testing.expectEqual(Type.nil, result.type);
+    lualike_call(L, &result, &second[0], &no_args, 0);
+    try testing.expectEqualStrings("hello", result.payload.s.?.data[0..result.payload.s.?.len]);
 }
-
-fn stdTableRemove(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .table) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    // Find max integer key
-    var max_idx: i64 = 0;
-    if (args[0].payload.t != 0) {
-        const t: *Table = @ptrFromInt(args[0].payload.t);
-        var it = t.map.iterator();
-        while (it.next()) |e| {
-            const key_str = e.key_ptr.*;
-            if (key_str.len > 0 and key_str.len <= 20) {
-                const val = std.fmt.parseInt(i64, key_str, 10) catch continue;
-                if (val > max_idx) max_idx = val;
-            }
-        }
-    }
-    if (max_idx == 0) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-
-    const pos: i64 = if (n >= 2 and args[1].type == .number)
-        @as(i64, @intFromFloat(args[1].payload.n)) else max_idx;
-
-    // Return the removed element
-    lualike_geti(null, &r[0], &args[0], pos);
-
-    // Shift elements down
-    var k: i64 = pos;
-    while (k < max_idx) : (k += 1) {
-        var v: Value = undefined;
-        lualike_geti(null, &v, &args[0], k + 1);
-        if (v.type != .nil) {
-            lualike_seti(null, &args[0], k, &v);
-        } else {
-            lualike_seti(null, &args[0], k, &Value{ .type = .nil, ._pad = undefined, .payload = undefined });
-        }
-        release(v);
-    }
-    // Remove the last element (now duplicated)
-    var last: Value = undefined;
-    lualike_geti(null, &last, &args[0], max_idx);
-    if (last.type != .nil) {
-        lualike_pushnil(&last);
-        lualike_seti(null, &args[0], max_idx, &last);
-    }
-    release(last);
-    nr.* = 1;
-}
-
-fn stdTableConcat(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .table) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    // Get separator
-    const sep: []const u8 = if (n >= 2 and args[1].type == .string) blk: {
-        const s = args[1].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-        break :blk s.data[0..s.len];
-    } else "";
-    // Collect all string values at integer keys 1..N
-    var total_len: usize = 0;
-    var values: [256][]const u8 = undefined;
-    var count: usize = 0;
-    if (args[0].payload.t != 0) {
-        _ = @as(*Table, @ptrFromInt(args[0].payload.t));
-        var idx: i64 = 1;
-        while (count < 256) {
-            var k = Value{ .type = .number, ._pad = undefined, .payload = .{ .n = @as(f64, @floatFromInt(idx)) } };
-            var v: Value = undefined;
-            lualike_gettable(null, &v, &args[0], &k);
-            defer release(v);
-            if (v.type == .nil) break;
-            if (v.type == .string) {
-                const s = v.payload.s orelse break;
-                values[count] = s.data[0..s.len];
-                total_len += s.len;
-                count += 1;
-            } else break;
-            idx += 1;
-        }
-    }
-    if (count == 0) { pushStr(&r[0], ""); nr.* = 1; return; }
-    // Build concatenated string
-    const result_len = total_len + sep.len * (count - 1);
-    if (result_len > 1024 * 1024) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    var buf = Alloc.alloc(u8, result_len) catch { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    defer Alloc.free(buf);
-    var pos: usize = 0;
-    for (values[0..count], 0..) |v, i| {
-        if (i > 0 and sep.len > 0) { @memcpy(buf[pos..][0..sep.len], sep); pos += sep.len; }
-        @memcpy(buf[pos..][0..v.len], v); pos += v.len;
-    }
-    pushStr(&r[0], buf[0..result_len]);
-    nr.* = 1;
-}
-
-// ---------------------------------------------------------------------------
-// Math library
-// ---------------------------------------------------------------------------
-
-fn stdMathAbs(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], @abs(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathFloor(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], @floor(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathCeil(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], @ceil(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathMax(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const nn = @as(usize, @intCast(n));
-    var m = args[0].payload.n;
-    for (1..nn) |i| { if (args[i].type == .number and args[i].payload.n > m) m = args[i].payload.n; }
-    lualike_pushnumber(&r[0], m);
-    nr.* = 1;
-}
-fn stdMathMin(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const nn = @as(usize, @intCast(n));
-    var m = args[0].payload.n;
-    for (1..nn) |i| { if (args[i].type == .number and args[i].payload.n < m) m = args[i].payload.n; }
-    lualike_pushnumber(&r[0], m);
-    nr.* = 1;
-}
-fn stdMathSin(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], @sin(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathCos(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], @cos(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathTan(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], @tan(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathAsin(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], std.math.asin(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathAcos(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], std.math.acos(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathAtan(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], std.math.atan(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathAtan2(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 2 or args[0].type != .number or args[1].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], std.math.atan2(args[0].payload.n, args[1].payload.n));
-    nr.* = 1;
-}
-fn stdMathSqrt(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], @sqrt(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathLog(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], @log(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathExp(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], @exp(args[0].payload.n));
-    nr.* = 1;
-}
-fn stdMathDeg(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], args[0].payload.n * 180.0 / std.math.pi);
-    nr.* = 1;
-}
-fn stdMathRad(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], args[0].payload.n * std.math.pi / 180.0);
-    nr.* = 1;
-}
-fn stdMathFmod(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 2 or args[0].type != .number or args[1].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], @rem(args[0].payload.n, args[1].payload.n));
-    nr.* = 1;
-}
-/// Simple xorshift64 PRNG state.
-var _prng_state: u64 = 123456789;
-
-fn stdMathRandom(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    // xorshift64
-    _prng_state ^= _prng_state << 13;
-    _prng_state ^= _prng_state >> 7;
-    _prng_state ^= _prng_state << 17;
-    const raw = @as(f64, @floatFromInt(_prng_state & 0x7FFFFFFFFFFFFFFF)) / @as(f64, @floatFromInt(std.math.maxInt(u64)));
-    if (n == 0) {
-        lualike_pushnumber(&r[0], raw);
-    } else if (n == 1 and args[0].type == .number) {
-        const m = @as(i64, @intFromFloat(args[0].payload.n));
-        lualike_pushnumber(&r[0], @as(f64, @floatFromInt(@as(i64, @intFromFloat(raw * @as(f64, @floatFromInt(m)))) + 1)));
-    } else if (n >= 2 and args[0].type == .number and args[1].type == .number) {
-        const m = @as(i64, @intFromFloat(args[0].payload.n));
-        const M = @as(i64, @intFromFloat(args[1].payload.n));
-        const range = M - m + 1;
-        lualike_pushnumber(&r[0], @as(f64, @floatFromInt(m + @as(i64, @intFromFloat(raw * @as(f64, @floatFromInt(range)))))));
-    } else {
-        lualike_pushnumber(&r[0], raw);
-    }
-    nr.* = 1;
-}
-fn stdMathRandomseed(_: *State, args: [*]Value, n: i32, _: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n >= 1 and args[0].type == .number) {
-        _prng_state = @as(u64, @bitCast(args[0].payload.n));
-    }
-    nr.* = 0;
-}
-
-
-
-fn stdStringGmatch(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 2 or args[0].type != .string or args[1].type != .string) {
-        lualike_pushnil(&r[0]); nr.* = 1; return;
-    }
-    // Return iterator: match function + subject + pattern (called repeatedly)
-    lualike_pushcfunction(&r[0], @intFromPtr(&stdStringMatch), @ptrCast(@constCast("match")));
-    lualike_copy(&r[1], &args[0]);
-    lualike_copy(&r[2], &args[1]);
-    nr.* = 3;
-}
-
-fn stdStringGsub(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 3 or args[0].type != .string or args[1].type != .string) {
-        lualike_pushnil(&r[0]); nr.* = 1; return;
-    }
-    const haystack = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const needle = args[1].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const hs = haystack.data[0..haystack.len];
-    const nd = needle.data[0..needle.len];
-    const repl: []const u8 = if (n >= 3 and args[2].type == .string) blk: {
-        const s = args[2].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-        break :blk s.data[0..s.len];
-    } else "";
-    const max_repl: usize = if (n >= 4 and args[3].type == .number)
-        @as(usize, @intFromFloat(args[3].payload.n)) else std.math.maxInt(usize);
-    if (nd.len == 0) { pushStr(&r[0], hs); lualike_pushnumber(&r[1], 0); nr.* = 2; return; }
-
-    // Phase 1: collect match positions and captures
-    const MatchPos = struct { start: usize, end: usize };
-    var positions: [256]MatchPos = @splat(MatchPos{ .start = 0, .end = 0 });
-    var captures: [256][32]?[]const u8 = @splat(@as([32]?[]const u8, @splat(null)));
-    var cap_counts: [256]usize = @splat(0);
-    var match_count: usize = 0;
-    var search_pos: usize = 0;
-    while (match_count < positions.len and match_count < max_repl) {
-        if (pattern.strFind(hs, nd, search_pos)) |mr| {
-            positions[match_count] = .{ .start = mr.start, .end = mr.end };
-            cap_counts[match_count] = mr.capture_count;
-            for (0..@min(mr.capture_count, captures[0].len)) |ci| {
-                captures[match_count][ci] = mr.captures[ci];
-            }
-            match_count += 1;
-            search_pos = mr.end;
-            if (mr.end == mr.start) search_pos += 1; // empty match
-        } else break;
-    }
-
-    if (match_count == 0) {
-        lualike_copy(&r[0], &args[0]);
-        lualike_pushnumber(&r[1], 0);
-        nr.* = 2; return;
-    }
-
-    // Phase 2: calculate result size
-    var result_len: usize = 0;
-    var last_end: usize = 0;
-    for (0..match_count) |mi| {
-        result_len += positions[mi].start - last_end; // unchanged text
-        // expansion of repl with captures
-        var ri: usize = 0;
-        while (ri < repl.len) {
-            if (repl[ri] == '%' and ri + 1 < repl.len) {
-                ri += 1;
-                if (repl[ri] >= '0' and repl[ri] <= '9') {
-                    const cap_idx = if (repl[ri] == '0') @as(usize, 0) else repl[ri] - '1';
-                    if (cap_idx < cap_counts[mi]) {
-                        if (captures[mi][cap_idx]) |cap| result_len += cap.len;
-                    }
-                } else if (repl[ri] == '%') {
-                    result_len += 1; // literal '%'
-                }
-                ri += 1;
-            } else {
-                result_len += 1;
-                ri += 1;
-            }
-        }
-        last_end = positions[mi].end;
-    }
-    result_len += hs.len - last_end; // trailing text
-
-    var buf = Alloc.alloc(u8, result_len) catch { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    defer Alloc.free(buf);
-    var buf_pos: usize = 0;
-    last_end = 0;
-    for (0..match_count) |mi| {
-        // Unchanged text before match
-        const pre_len = positions[mi].start - last_end;
-        @memcpy(buf[buf_pos..][0..pre_len], hs[last_end..][0..pre_len]);
-        buf_pos += pre_len;
-        // Replacement with capture expansion
-        var ri: usize = 0;
-        while (ri < repl.len) {
-            if (repl[ri] == '%' and ri + 1 < repl.len) {
-                ri += 1;
-                if (repl[ri] >= '0' and repl[ri] <= '9') {
-                    const cap_idx = if (repl[ri] == '0') @as(usize, 0) else repl[ri] - '1';
-                    if (cap_idx < cap_counts[mi]) {
-                        if (captures[mi][cap_idx]) |cap| {
-                            @memcpy(buf[buf_pos..][0..cap.len], cap);
-                            buf_pos += cap.len;
-                        }
-                    }
-                } else if (repl[ri] == '%') {
-                    buf[buf_pos] = '%';
-                    buf_pos += 1;
-                }
-                ri += 1;
-            } else {
-                buf[buf_pos] = repl[ri];
-                buf_pos += 1;
-                ri += 1;
-            }
-        }
-        last_end = positions[mi].end;
-    }
-    // Trailing text
-    const trail_len = hs.len - last_end;
-    if (trail_len > 0) {
-        @memcpy(buf[buf_pos..][0..trail_len], hs[last_end..][0..trail_len]);
-        buf_pos += trail_len;
-    }
-    const remaining = hs[search_pos..];
-    if (remaining.len > 0) { @memcpy(buf[buf_pos..][0..remaining.len], remaining); buf_pos += remaining.len; }
-    pushStr(&r[0], buf[0..buf_pos]);
-    lualike_pushnumber(&r[1], @floatFromInt(match_count));
-    nr.* = 2;
-}
-
-fn stdTableSort(L: *State, args: [*]Value, n: i32, _: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .table) { nr.* = 0; return; }
-    const has_comp = (n >= 2 and args[1].type == .function_);
-
-    // Collect all integer-keyed values into a list
-    var count: usize = 0;
-    var values: [1024]Value = @splat(nilV());
-    if (args[0].payload.t != 0) {
-        var idx: i64 = 1;
-        while (count < values.len) {
-            var k = Value{ .type = .number, ._pad = undefined, .payload = .{ .n = @as(f64, @floatFromInt(idx)) } };
-            var v: Value = undefined;
-            lualike_gettable(null, &v, &args[0], &k);
-            if (v.type == .nil) { release(v); break; }
-            values[count] = v;
-            count += 1;
-            idx += 1;
-        }
-    }
-    if (count < 2) {
-        for (0..count) |i| release(values[i]);
-        nr.* = 0; return;
-    }
-
-    // Insertion sort with optional comparator
-    var i: usize = 1;
-    while (i < count) : (i += 1) {
-        var j: usize = i;
-        while (j > 0) {
-            var less: bool = undefined;
-            if (has_comp) {
-                // Call comparator(args[1], values[j-1], values[j])
-                var comp_args: [2]Value = .{ values[j - 1], values[j] };
-                var comp_result: Value = undefined;
-                const saved_err = L.err;
-                L.err = 0;
-                lualike_call(L, &comp_result, &args[1], &comp_args, 2);
-                if (L.err != 0) {
-                    L.err = saved_err;
-                    for (0..count) |ri| release(values[ri]);
-                    nr.* = 0; return;
-                }
-                L.err = saved_err;
-                less = lualike_istruthy(&comp_result);
-                release(comp_result);
-            } else {
-                // Default: numeric comparison
-                less = (values[j - 1].type == .number and values[j].type == .number and
-                    values[j - 1].payload.n > values[j].payload.n);
-            }
-            if (!less) break;
-            const tmp = values[j - 1];
-            values[j - 1] = values[j];
-            values[j] = tmp;
-            j -= 1;
-        }
-        i += 1;
-    }
-
-    // Write back
-    for (0..count) |idx| {
-        const vi = @as(i64, @intCast(idx + 1));
-        lualike_seti(null, &args[0], vi, &values[idx]);
-        release(values[idx]);
-    }
-    nr.* = 0;
-}
-
-fn stdMathModf(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const v = args[0].payload.n;
-    lualike_pushnumber(&r[0], @trunc(v));
-    lualike_pushnumber(&r[1], v - @trunc(v));
-    nr.* = 2;
-}
-
-fn stdMathTointeger(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const v = args[0].payload.n;
-    const i = @as(i64, @intFromFloat(v));
-    if (@as(f64, @floatFromInt(i)) == v) {
-        lualike_pushnumber(&r[0], @floatFromInt(i));
-    } else {
-        lualike_pushnil(&r[0]);
-    }
-    nr.* = 1;
-}
-
-fn stdMathType(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    if (args[0].type == .number) {
-        const v = args[0].payload.n;
-        const i = @as(i64, @intFromFloat(v));
-        if (@as(f64, @floatFromInt(i)) == v) {
-            pushStr(&r[0], "integer");
-        } else {
-            pushStr(&r[0], "float");
-        }
-    } else {
-        lualike_pushnil(&r[0]);
-    }
-    nr.* = 1;
-}
-
-fn stdMathUlt(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 2 or args[0].type != .number or args[1].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const a = @as(u64, @bitCast(args[0].payload.n));
-    const b = @as(u64, @bitCast(args[1].payload.n));
-    lualike_pushboolean(&r[0], a < b);
-    nr.* = 1;
-}
-
-
-fn stdTableMove(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 4 or args[0].type != .table) { nr.* = 0; return; }
-    const src_tbl = &args[0];
-    var dst_tbl = src_tbl;
-    var src_start: i64 = 1;
-    var src_end: i64 = 0;
-    var dst_start: i64 = 1;
-    if (n >= 2 and args[1].type == .number) src_start = @as(i64, @intFromFloat(args[1].payload.n));
-    if (n >= 3 and args[2].type == .number) src_end = @as(i64, @intFromFloat(args[2].payload.n));
-    if (n >= 4 and args[3].type == .number) dst_start = @as(i64, @intFromFloat(args[3].payload.n));
-    if (n >= 5 and args[4].type == .table) dst_tbl = &args[4];
-    // Copy elements from src[src_start..src_end] to dst[dst_start..]
-    if (src_end >= src_start) {
-        const count = src_end - src_start + 1;
-        // Copy in order or reverse depending on overlap
-        if (dst_tbl == src_tbl and dst_start < src_start) {
-            // Copy from end to start to avoid overwriting
-            var k: i64 = count - 1;
-            while (k >= 0) : (k -= 1) {
-                var v: Value = undefined;
-                lualike_geti(null, &v, src_tbl, src_start + k);
-                lualike_seti(null, dst_tbl, dst_start + k, &v);
-                release(v);
-            }
-        } else {
-            for (0..@as(usize, @intCast(count))) |k| {
-                var v: Value = undefined;
-                lualike_geti(null, &v, src_tbl, src_start + @as(i64, @intCast(k)));
-                lualike_seti(null, dst_tbl, dst_start + @as(i64, @intCast(k)), &v);
-                release(v);
-            }
-        }
-    }
-    lualike_copy(&r[0], dst_tbl);
-    nr.* = 1;
-}
-
-fn stdTablePack(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    lualike_newtable(&r[0]);
-    for (0..@as(usize, @intCast(n))) |i| {
-        lualike_seti(null, &r[0], @as(i64, @intCast(i + 1)), &args[i]);
-    }
-    // Set 'n' field to the number of packed elements
-    // (For now, skip the 'n' field since we don't need it for basic usage)
-    nr.* = 1;
-}
-
-fn stdTableUnpack(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    var start: i64 = 1;
-    var end_val: i64 = -1; // -1 means "to end"
-    if (n >= 2 and args[1].type == .number) start = @as(i64, @intFromFloat(args[1].payload.n));
-    if (n >= 3 and args[2].type == .number) end_val = @as(i64, @intFromFloat(args[2].payload.n));
-    // Find end by scanning
-    if (end_val < 0) {
-        end_val = start;
-        while (true) {
-            var v: Value = undefined;
-            lualike_geti(null, &v, &args[0], end_val);
-            defer release(v);
-            if (v.type == .nil) { end_val -= 1; break; }
-            end_val += 1;
-            if (end_val - start > 1024) { end_val = start - 1; break; } // safety limit
-        }
-    }
-    var count: usize = 0;
-    var idx = start;
-    while (idx <= end_val) : (idx += 1) {
-        var v: Value = undefined;
-        lualike_geti(null, &v, &args[0], idx);
-        if (v.type != .nil and count < 256) {
-            lualike_copy(&r[count], &v);
-            count += 1;
-        }
-        release(v);
-    }
-    nr.* = @as(i32, @intCast(count));
-}
-
-fn stdTableCreate(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    _ = n;
-    _ = args;
-    lualike_newtable(&r[0]);
-    nr.* = 1;
-}
-
-fn stdStringPack(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const fmt = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const fmt_str = fmt.data[0..fmt.len];
-    // Simple pack: only supports I (i32), i (i64), s (string), c (char), B (byte)
-    var buf: [1024]u8 = undefined;
-    var buf_pos: usize = 0;
-    var arg_idx: usize = 1;
-    var i: usize = 0;
-    while (i < fmt_str.len and buf_pos < buf.len) {
-        const spec = fmt_str[i];
-        i += 1;
-        if (spec == ' ') continue;
-        // Skip numeric prefixes
-        if (spec >= '0' and spec <= '9') { while (i < fmt_str.len and fmt_str[i] >= '0' and fmt_str[i] <= '9') { i += 1; } continue; }
-        if (spec == 'I') { // i32 (4 bytes)
-            if (arg_idx < @as(usize, @intCast(n)) and args[arg_idx].type == .number) {
-                const val = @as(u32, @intFromFloat(args[arg_idx].payload.n));
-                if (buf_pos + 4 <= buf.len) { std.mem.writeInt(u32, buf[buf_pos..][0..4], val, std.builtin.Endian.little); buf_pos += 4; }
-            }
-            arg_idx += 1;
-        } else if (spec == 'i') { // i64 (8 bytes)
-            if (arg_idx < @as(usize, @intCast(n)) and args[arg_idx].type == .number) {
-                const val = @as(u64, @bitCast(args[arg_idx].payload.n));
-                if (buf_pos + 8 <= buf.len) { std.mem.writeInt(u64, buf[buf_pos..][0..8], val, std.builtin.Endian.little); buf_pos += 8; }
-            }
-            arg_idx += 1;
-        } else if (spec == 'B') { // byte (1 byte)
-            if (arg_idx < @as(usize, @intCast(n)) and args[arg_idx].type == .number) {
-                if (buf_pos < buf.len) { buf[buf_pos] = @as(u8, @intFromFloat(args[arg_idx].payload.n)); buf_pos += 1; }
-            }
-            arg_idx += 1;
-        } else if (spec == 'c') { // char
-            if (arg_idx < @as(usize, @intCast(n)) and args[arg_idx].type == .string) {
-                if (args[arg_idx].payload.s) |s| {
-                    const copy_len = @min(s.len, buf.len - buf_pos);
-                    @memcpy(buf[buf_pos..][0..copy_len], s.data[0..copy_len]);
-                    buf_pos += copy_len;
-                }
-            }
-            arg_idx += 1;
-        } else if (spec == 's') { // string (size-prefixed)
-            if (arg_idx < @as(usize, @intCast(n)) and args[arg_idx].type == .string) {
-                if (args[arg_idx].payload.s) |s| {
-                    const slen = @as(u32, @intCast(s.len));
-                    if (buf_pos + 4 + s.len <= buf.len) {
-                        std.mem.writeInt(u32, buf[buf_pos..][0..4], slen, std.builtin.Endian.little);
-                        buf_pos += 4;
-                        @memcpy(buf[buf_pos..][0..s.len], s.data[0..s.len]);
-                        buf_pos += s.len;
-                    }
-                }
-            }
-            arg_idx += 1;
-        } else if (spec == 'x') { // padding byte
-            if (buf_pos < buf.len) { buf[buf_pos] = 0; buf_pos += 1; }
-        }
-    }
-    if (buf_pos > 0) pushStr(&r[0], buf[0..buf_pos]) else lualike_pushnil(&r[0]);
-    nr.* = 1;
-}
-
-fn stdStringUnpack(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const data = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const fmt_str: []const u8 = if (n >= 2 and args[1].type == .string) blk: {
-        const fs = args[1].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-        break :blk fs.data[0..fs.len];
-    } else "";
-    const bytes = data.data[0..data.len];
-    var res_count: usize = 0;
-    var byte_pos: usize = 0;
-    var i: usize = 0;
-    while (i < fmt_str.len and byte_pos < bytes.len and res_count < 256) {
-        const spec = fmt_str[i];
-        i += 1;
-        if (spec == ' ') continue;
-        if (spec == 'I') {
-            if (byte_pos + 4 <= bytes.len) {
-                const val = std.mem.readInt(u32, bytes[byte_pos..][0..4], .little);
-                lualike_pushnumber(&r[res_count], @as(f64, @floatFromInt(val)));
-                byte_pos += 4; res_count += 1;
-            }
-        } else if (spec == 'i') {
-            if (byte_pos + 8 <= bytes.len) {
-                const val = std.mem.readInt(u64, bytes[byte_pos..][0..8], .little);
-                lualike_pushnumber(&r[res_count], @as(f64, @bitCast(val)));
-                byte_pos += 8; res_count += 1;
-            }
-        } else if (spec == 'B') {
-            if (byte_pos < bytes.len) {
-                lualike_pushnumber(&r[res_count], @as(f64, @floatFromInt(bytes[byte_pos])));
-                byte_pos += 1; res_count += 1;
-            }
-        } else if (spec == 's') {
-            if (byte_pos + 4 <= bytes.len) {
-                const slen = std.mem.readInt(u32, bytes[byte_pos..][0..4], .little);
-                byte_pos += 4;
-                if (byte_pos + slen <= bytes.len) {
-                    pushStr(&r[res_count], bytes[byte_pos..][0..slen]);
-                    byte_pos += slen; res_count += 1;
-                }
-            }
-        } else if (spec == 'x') {
-            if (byte_pos < bytes.len) byte_pos += 1;
-        }
-    }
-    lualike_pushnumber(&r[res_count], @as(f64, @floatFromInt(byte_pos)));
-    res_count += 1;
-    nr.* = @as(i32, @intCast(res_count));
-}
-
-fn stdStringPacksize(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const fmt = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    var size: usize = 0;
-    var i: usize = 0;
-    const fmt_str = fmt.data[0..fmt.len];
-    while (i < fmt_str.len) {
-        const spec = fmt_str[i];
-        i += 1;
-        if (spec == ' ') continue;
-        if (spec == 'I') { size += 4; }
-        if (spec == 'i') { size += 8; }
-        if (spec == 'B') { size += 1; }
-        if (spec == 'x') { size += 1; }
-        if (spec == 'c') { size += 1; }
-        if (spec == 's') { size += 4; }
-    }
-    lualike_pushnumber(&r[0], @as(f64, @floatFromInt(size)));
-    nr.* = 1;
-}
-
-fn stdStringDump(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    lualike_pushnil(&r[0]); nr.* = 1;
-}
-
-// ===========================================================================
-// Debug library
-// ===========================================================================
-
-fn stdDebugTraceback(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    // Return error message if available, or a generic traceback
-    if (n >= 1 and args[0].type == .string) {
-        const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-        pushStr(&r[0], s.data[0..s.len]);
-    } else if (L.msg[0] != 0) {
-        pushStr(&r[0], L.msg[0..std.mem.indexOfScalar(u8, L.msg[0..], 0) orelse 256]);
-    } else {
-        pushStr(&r[0], "[string \"...\"]:0: (no error)");
-    }
-    nr.* = 1;
-}
-
-// ===========================================================================
-// UTF8 library
-// ===========================================================================
-
-fn stdUtf8Char(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const cp = @as(u21, @intFromFloat(args[0].payload.n));
-    var buf: [4]u8 = undefined;
-    const len = std.unicode.utf8Encode(cp, &buf) catch {
-        lualike_pushnil(&r[0]); nr.* = 1; return;
-    };
-    pushStr(&r[0], buf[0..len]);
-    nr.* = 1;
-}
-
-fn stdUtf8Len(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const bytes = s.data[0..s.len];
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch break;
-        i += len;
-        count += 1;
-    }
-    if (i != bytes.len) { lualike_pushnil(&r[0]); nr.* = 1; return; } // invalid UTF-8
-    lualike_pushnumber(&r[0], @as(f64, @floatFromInt(count)));
-    nr.* = 1;
-}
-
-fn stdUtf8Codes(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    // Return an iterator function for code points
-    // For simplicity, just return the first code point as a single result
-    _ = L;
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const bytes = s.data[0..s.len];
-    if (bytes.len == 0) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const seq_len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch {
-        lualike_pushnil(&r[0]); nr.* = 1; return;
-    };
-    if (seq_len > bytes.len) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const cp = std.unicode.utf8Decode(bytes[0..seq_len]) catch {
-        lualike_pushnil(&r[0]); nr.* = 1; return;
-    };
-    lualike_pushnumber(&r[0], @as(f64, @floatFromInt(cp)));
-    nr.* = 1;
-}
-
-// ===========================================================================
-// IO library — uses C stdio via extern (available because -lc is linked)
-// ===========================================================================
-
-const std_c_fopen: *const fn ([*:0]u8, [*:0]u8) callconv(.c) ?*anyopaque =
-    @ptrCast(&@extern(*anyopaque, .{ .name = "fopen" }).*);
-const std_c_fclose: *const fn (*anyopaque) callconv(.c) i32 =
-    @ptrCast(&@extern(*anyopaque, .{ .name = "fclose" }).*);
-const std_c_fgets: *const fn ([*]u8, i32, *anyopaque) callconv(.c) ?[*]u8 =
-    @ptrCast(&@extern(*anyopaque, .{ .name = "fgets" }).*);
-const std_c_fwrite: *const fn ([*]u8, usize, usize, *anyopaque) callconv(.c) usize =
-    @ptrCast(&@extern(*anyopaque, .{ .name = "fwrite" }).*);
-const std_c_fprintf: *const fn (*anyopaque, [*:0]u8, ...) callconv(.c) i32 =
-    @ptrCast(&@extern(*anyopaque, .{ .name = "fprintf" }).*);
-const std_c_fflush: *const fn (*anyopaque) callconv(.c) i32 =
-    @ptrCast(&@extern(*anyopaque, .{ .name = "fflush" }).*);
-
-// We use fdopen for stdin/stdout/stderr (available via -lc).
-const std_c_fdopen: *const fn (i32, [*:0]u8) callconv(.c) ?*anyopaque =
-    @ptrCast(&@extern(*anyopaque, .{ .name = "fdopen" }).*);
-fn _io_fdopen(fd: i32) *anyopaque {
-    const mode: [*:0]u8 = if (fd == 0) @ptrCast(@constCast("r")) else @ptrCast(@constCast("w"));
-    return std_c_fdopen(fd, mode) orelse @ptrFromInt(@as(usize, @intCast(fd)));
-}
-fn _io_get(h: usize) *anyopaque {
-    if (h <= 2) return _io_fdopen(@as(i32, @intCast(h)));
-    return @ptrFromInt(h);
-}
-
-fn stdIoOpen(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    var path_buf: [1024]u8 = undefined;
-    const path_len = @min(s.len, path_buf.len - 1);
-    @memcpy(path_buf[0..path_len], s.data[0..path_len]);
-    path_buf[path_len] = 0;
-    const mode_p: [*:0]u8 = if (n >= 2 and args[1].type == .string) blk: {
-        const ms = args[1].payload.s orelse break :blk @ptrCast(@constCast("r"));
-        if (std.mem.eql(u8, ms.data[0..ms.len], "w")) break :blk @ptrCast(@constCast("w"));
-        if (std.mem.eql(u8, ms.data[0..ms.len], "a")) break :blk @ptrCast(@constCast("a"));
-        break :blk @ptrCast(@constCast("r"));
-    } else @ptrCast(@constCast("r"));
-    if (std_c_fopen(@ptrCast(&path_buf), mode_p)) |f| {
-        lualike_pushnumber(&r[0], @as(f64, @floatFromInt(@intFromPtr(f))));
-    } else {
-        lualike_pushnil(&r[0]);
-    }
-    nr.* = 1;
-}
-fn stdIoClose(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n >= 1 and args[0].type == .number) {
-        const h = @as(usize, @intFromFloat(args[0].payload.n));
-        if (h != 0) {
-            _ = std_c_fclose(@ptrFromInt(h));
-        }
-    }
-    lualike_pushboolean(&r[0], true); nr.* = 1;
-}
-
-fn stdIoRead(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    const h = _io_get(if (n >= 1 and args[0].type == .number)
-        @as(usize, @intFromFloat(args[0].payload.n)) else 0);
-    var buf: [4096]u8 = undefined;
-    if (std_c_fgets(@ptrCast(&buf), @as(i32, @intCast(buf.len)), h)) |_| {
-        const len = std.mem.indexOfScalar(u8, buf[0..], 0) orelse buf.len;
-        const trim = if (len > 0 and buf[len - 1] == 10) len - 1 else len;
-        pushStr(&r[0], buf[0..trim]);
-    } else {
-        lualike_pushnil(&r[0]);
-    }
-    nr.* = 1;
-}
-
-fn stdIoWrite(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    var arg_start: usize = 0;
-    const h = _io_get(if (n >= 1 and args[0].type == .number) blk: {
-        arg_start = 1;
-        break :blk @as(usize, @intFromFloat(args[0].payload.n));
-    } else 1);
-    var written: usize = 0;
-    for (arg_start..@as(usize, @intCast(n))) |i| {
-        if (args[i].type == .string) {
-            if (args[i].payload.s) |s| {
-                written += std_c_fwrite(s.data, 1, s.len, h);
-            }
-        } else if (args[i].type == .number) {
-            var fmt_buf: [64]u8 = undefined;
-            const fmt_s = std.fmt.bufPrint(&fmt_buf, "{d}", .{args[i].payload.n}) catch "";
-            fmt_buf[fmt_s.len] = 0;
-            _ = std_c_fprintf(h, @ptrCast(&fmt_buf));
-            written += fmt_s.len;
-        }
-    }
-    lualike_pushnumber(&r[0], @as(f64, @floatFromInt(written)));
-    nr.* = 1;
-}
-
-fn stdIoFlush(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    const h = _io_get(if (n >= 1 and args[0].type == .number)
-        @as(usize, @intFromFloat(args[0].payload.n)) else 1);
-    _ = std_c_fflush(h);
-    lualike_pushboolean(&r[0], true); nr.* = 1;
-}
-
-fn stdIoLines(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n >= 1 and args[0].type == .string) {
-        const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-        var path_buf: [1024]u8 = undefined;
-        const path_len = @min(s.len, path_buf.len - 1);
-        @memcpy(path_buf[0..path_len], s.data[0..path_len]);
-        path_buf[path_len] = 0;
-        if (std_c_fopen(@ptrCast(&path_buf), @ptrCast(@constCast("r")))) |f| {
-            lualike_pushcfunction(&r[0], @intFromPtr(&stdIoRead), @ptrCast(@constCast("read")));
-            lualike_pushnumber(&r[1], @as(f64, @floatFromInt(@intFromPtr(f))));
-            nr.* = 2; return;
-        }
-    }
-    lualike_pushnil(&r[0]); nr.* = 1;
-}
-
-fn stdIoInput(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n >= 1 and args[0].type == .number) {
-        _io_default_input = @as(usize, @intFromFloat(args[0].payload.n));
-    } else if (n >= 1 and args[0].type == .string) {
-        // Open file for reading and set as default input
-        const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-        var path_buf: [1024]u8 = undefined;
-        const path_len = @min(s.len, path_buf.len - 1);
-        @memcpy(path_buf[0..path_len], s.data[0..path_len]);
-        path_buf[path_len] = 0;
-        if (std_c_fopen(@ptrCast(&path_buf), @ptrCast(@constCast("r")))) |f| {
-            _io_default_input = @intFromPtr(f);
-        }
-    }
-    lualike_pushnumber(&r[0], @as(f64, @floatFromInt(_io_default_input)));
-    nr.* = 1;
-}
-fn stdIoOutput(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n >= 1 and args[0].type == .number) {
-        _io_default_output = @as(usize, @intFromFloat(args[0].payload.n));
-    } else if (n >= 1 and args[0].type == .string) {
-        const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-        var path_buf: [1024]u8 = undefined;
-        const path_len = @min(s.len, path_buf.len - 1);
-        @memcpy(path_buf[0..path_len], s.data[0..path_len]);
-        path_buf[path_len] = 0;
-        if (std_c_fopen(@ptrCast(&path_buf), @ptrCast(@constCast("w")))) |f| {
-            _io_default_output = @intFromPtr(f);
-        }
-    }
-    lualike_pushnumber(&r[0], @as(f64, @floatFromInt(_io_default_output)));
-    nr.* = 1;
-}
-fn stdIoPopen(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void { lualike_pushnil(&r[0]); nr.* = 1; }
-fn stdIoTmpfile(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void { lualike_pushnil(&r[0]); nr.* = 1; }
-fn stdIoType(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void { pushStr(&r[0], "file"); nr.* = 1; }
 
 // ===========================================================================
 // OS library
 // ===========================================================================
 
-fn stdOsClock(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    var ts: std.c.timespec = undefined;
-    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
-    const sec = @as(f64, @floatFromInt(ts.sec));
-    const nsec = @as(f64, @floatFromInt(ts.nsec));
-    lualike_pushnumber(&r[0], sec + nsec / 1000000000.0);
-    nr.* = 1;
-}
-
-fn stdOsDate(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    var ts: std.c.timespec = undefined;
-    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.REALTIME, &ts);
-    var buf: [64]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{}", .{ts.sec}) catch {
-        lualike_pushnil(&r[0]); nr.* = 1; return;
-    };
-    pushStr(&r[0], s);
-    nr.* = 1;
-}
-
-fn stdOsTime(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    var ts: std.c.timespec = undefined;
-    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.REALTIME, &ts);
-    lualike_pushnumber(&r[0], @as(f64, @floatFromInt(ts.sec)));
-    nr.* = 1;
-}
-
-fn stdOsDifftime(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 2 or args[0].type != .number or args[1].type != .number) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    lualike_pushnumber(&r[0], args[0].payload.n - args[1].payload.n);
-    nr.* = 1;
-}
-
-fn stdOsExit(_: *State, args: [*]Value, n: i32, _: [*]Value, _: i32, _: *i32) callconv(.c) void {
-    const code: u8 = if (n >= 1 and args[0].type == .number) @as(u8, @intFromFloat(args[0].payload.n)) else 0;
-    std.process.exit(code);
-}
-
-fn stdOsGetenv(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const name = s.data[0..s.len];
-    var buf: [4096]u8 = undefined;
-    if (name.len >= buf.len) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    @memcpy(buf[0..name.len], name);
-    buf[name.len] = 0;
-    if (std_c_getenv(@ptrCast(&buf))) |val| {
-        lualike_pushcstring(&r[0], null, val);
-    } else {
-        lualike_pushnil(&r[0]);
-    }
-    nr.* = 1;
-}
-
-fn stdOsTmpname(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    pushStr(&r[0], "/tmp/lualike_XXXXXX"); nr.* = 1;
-}
-
-fn stdOsExecute(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const s = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    // Use system() from libc (available via -lc)
-    var buf: [4096]u8 = undefined;
-    const cmd_len = @min(s.len, buf.len - 1);
-    @memcpy(buf[0..cmd_len], s.data[0..cmd_len]);
-    buf[cmd_len] = 0;
-    const std_c_system: *const fn ([*:0]u8) callconv(.c) i32 =
-        @ptrCast(&@extern(*anyopaque, .{ .name = "system" }).*);
-    const result = std_c_system(@ptrCast(&buf));
-    lualike_pushnumber(&r[0], @as(f64, @floatFromInt(result)));
-    nr.* = 1;
-}
-
-fn stdPcall(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    if (n < 1) { lualike_pushboolean(&r[0], false); nr.* = 1; return; }
-    const saved_err = L.err;
-    L.err = 0;
-    L.msg[0] = 0;
-    var result: Value = undefined;
-    const pcall_args: [*]Value = if (n > 1) args + 1 else undefined;
-    lualike_call(L, &result, &args[0], pcall_args, @as(i32, @intCast(n - 1)));
-    if (L.err != 0) {
-        lualike_pushboolean(&r[0], false);
-        lualike_pushcstring(&r[1], L, @ptrCast(@constCast(&L.msg)));
-        nr.* = 2;
-        L.err = 0;
-    } else {
-        lualike_pushboolean(&r[0], true);
-        lualike_copy(&r[1], &result);
-        nr.* = 2;
-    }
-    release(result);
-    _ = saved_err;
-}
-
-fn stdStringMatch(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 2 or args[0].type != .string or args[1].type != .string) {
-        lualike_pushnil(&r[0]); nr.* = 1; return;
-    }
-    const haystack = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const needle = args[1].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const hs = haystack.data[0..haystack.len];
-    const nd = needle.data[0..needle.len];
-    if (nd.len == 0) { pushStr(&r[0], hs); nr.* = 1; return; }
-    const start: usize = if (n >= 3 and args[2].type == .number) blk: {
-        const si = @as(i64, @intFromFloat(args[2].payload.n));
-        break :blk if (si > 0) @as(usize, @intCast(si - 1)) else 0;
-    } else 0;
-    if (start >= hs.len) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    if (pattern.strMatch(hs, nd, start)) |mr| {
-        if (mr.capture_count > 0) {
-            var ci: usize = 0;
-            while (ci < mr.capture_count and ci < 8) {
-                if (mr.captures[ci]) |cap| {
-                    pushStr(&r[ci], cap);
-                }
-                ci += 1;
-            }
-            nr.* = @as(i32, @intCast(ci));
-        } else {
-            pushStr(&r[0], hs[mr.start..mr.end]);
-            nr.* = 1;
-        }
-    } else {
-        lualike_pushnil(&r[0]); nr.* = 1;
-    }
-}
-
-fn stdStringFormat(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-    _ = L;
-    if (n < 1 or args[0].type != .string) { lualike_pushnil(&r[0]); nr.* = 1; return; }
-    const fmt = args[0].payload.s orelse { lualike_pushnil(&r[0]); nr.* = 1; return; };
-    const fmt_str = fmt.data[0..fmt.len];
-    var buf: [1024]u8 = undefined;
-    var buf_pos: usize = 0;
-    var arg_idx: usize = 1;
-    var i: usize = 0;
-    while (i < fmt_str.len and buf_pos < buf.len) {
-        if (fmt_str[i] == '%' and i + 1 < fmt_str.len) {
-            const spec = fmt_str[i + 1];
-            i += 2;
-            if (arg_idx < @as(usize, @intCast(n))) {
-                const arg = &args[arg_idx];
-                arg_idx += 1;
-                if (spec == 'd' and arg.type == .number) {
-                    const s = std.fmt.bufPrint(buf[buf_pos..], "{d}", .{@as(i64, @intFromFloat(arg.payload.n))}) catch break;
-                    buf_pos += s.len;
-                } else if (spec == 'f' and arg.type == .number) {
-                    const s = std.fmt.bufPrint(buf[buf_pos..], "{d:.6}", .{arg.payload.n}) catch break;
-                    buf_pos += s.len;
-                } else if (spec == 's') {
-                    if (arg.type == .string) {
-                        if (arg.payload.s) |as| {
-                            const copy_len = @min(as.len, buf.len - buf_pos);
-                            @memcpy(buf[buf_pos..][0..copy_len], as.data[0..copy_len]);
-                            buf_pos += copy_len;
-                        }
-                    } else if (arg.type == .number) {
-                        const s = std.fmt.bufPrint(buf[buf_pos..], "{d}", .{arg.payload.n}) catch break;
-                        buf_pos += s.len;
-                    } else if (arg.type == .boolean) {
-                        const s = if (arg.payload.b) "true" else "false";
-                        const copy_len = @min(@as(usize, s.len), buf.len - buf_pos);
-                        @memcpy(buf[buf_pos..][0..copy_len], s[0..copy_len]);
-                        buf_pos += copy_len;
-                    }
-                } else if (spec == '%') {
-                    if (buf_pos < buf.len) { buf[buf_pos] = '%'; buf_pos += 1; }
-                }
-            } else {
-                if (buf_pos < buf.len) { buf[buf_pos] = '%'; buf_pos += 1; }
-                if (buf_pos < buf.len) { buf[buf_pos] = spec; buf_pos += 1; }
-            }
-        } else {
-            if (buf_pos < buf.len) { buf[buf_pos] = fmt_str[i]; buf_pos += 1; }
-            i += 1;
-        }
-    }
-    if (buf_pos > 0) pushStr(&r[0], buf[0..buf_pos]) else lualike_pushnil(&r[0]);
-    nr.* = 1;
-}
-
 // ===========================================================================
 // Stdlib registration
 // ===========================================================================
 
-export fn lualike_openlibs(L: *State) void {
+pub export fn lualike_openlibs(L: *State) void {
     // Base library
-    reg(L, "", "print", stdPrint);
-    reg(L, "", "type", stdType);
-    reg(L, "", "tonumber", stdTonumber);
-    reg(L, "", "next", stdNext);
-    reg(L, "", "pairs", stdPairs);
-    reg(L, "", "ipairs", stdIpairs);
-    reg(L, "", "select", stdSelect);
-    reg(L, "", "error", stdError);
-    reg(L, "", "pcall", stdPcall);
-    reg(L, "", "xpcall", stdPcall);
-    reg(L, "", "assert", stdAssert);
-    reg(L, "", "tostring", stdTostring);
-    reg(L, "", "rawget", stdRawget);
-    reg(L, "", "rawset", stdRawset);
-    reg(L, "", "rawequal", stdRawequal);
-    reg(L, "", "rawlen", stdRawlen);
-    reg(L, "", "getmetatable", stdGetmetatable);
-    reg(L, "", "setmetatable", stdSetmetatable);
-    reg(L, "", "dofile", stdDofile);
-    reg(L, "", "load", stdLoad);
-    reg(L, "", "loadfile", stdDofile);
-    reg(L, "", "require", stdDofile);
-    reg(L, "", "collectgarbage", stdCollectgarbage);
+    reg(L, "", "print", base_lib.stdPrint);
+    reg(L, "", "type", base_lib.stdType);
+    reg(L, "", "tonumber", base_lib.stdTonumber);
+    reg(L, "", "next", base_lib.stdNext);
+    reg(L, "", "pairs", base_lib.stdPairs);
+    reg(L, "", "ipairs", base_lib.stdIpairs);
+    reg(L, "", "select", base_lib.stdSelect);
+    reg(L, "", "error", base_lib.stdError);
+    reg(L, "", "pcall", base_lib.stdPcall);
+    reg(L, "", "xpcall", base_lib.stdPcall);
+    reg(L, "", "assert", base_lib.stdAssert);
+    reg(L, "", "tostring", base_lib.stdTostring);
+    reg(L, "", "rawget", base_lib.stdRawget);
+    reg(L, "", "rawset", base_lib.stdRawset);
+    reg(L, "", "rawequal", base_lib.stdRawequal);
+    reg(L, "", "rawlen", base_lib.stdRawlen);
+    reg(L, "", "getmetatable", base_lib.stdGetmetatable);
+    reg(L, "", "setmetatable", base_lib.stdSetmetatable);
+    reg(L, "", "dofile", base_lib.stdDofile);
+    reg(L, "", "load", base_lib.stdLoad);
+    reg(L, "", "loadfile", base_lib.stdDofile);
+    reg(L, "", "require", package_lib.stdRequire);
+    reg(L, "", "collectgarbage", base_lib.stdCollectgarbage);
 
     // String library
-    reg(L, "string", "byte", stdStringByte);
-    reg(L, "string", "char", stdStringChar);
-    reg(L, "string", "sub", stdStringSub);
-    reg(L, "string", "upper", stdStringUpper);
-    reg(L, "string", "lower", stdStringLower);
-    reg(L, "string", "reverse", stdStringReverse);
-    reg(L, "string", "rep", stdStringRep);
-    reg(L, "string", "len", stdStringLen);
-    reg(L, "string", "find", stdStringFind);
-    reg(L, "string", "match", stdStringMatch);
-    reg(L, "string", "gmatch", stdStringGmatch);
-    reg(L, "string", "gsub", stdStringGsub);
-    reg(L, "string", "format", stdStringFormat);
-    reg(L, "string", "pack", stdStringPack);
-    reg(L, "string", "unpack", stdStringUnpack);
-    reg(L, "string", "packsize", stdStringPacksize);
-    reg(L, "string", "dump", stdStringDump);
+    reg(L, "string", "byte", string_lib.stdStringByte);
+    reg(L, "string", "char", string_lib.stdStringChar);
+    reg(L, "string", "sub", string_lib.stdStringSub);
+    reg(L, "string", "upper", string_lib.stdStringUpper);
+    reg(L, "string", "lower", string_lib.stdStringLower);
+    reg(L, "string", "reverse", string_lib.stdStringReverse);
+    reg(L, "string", "rep", string_lib.stdStringRep);
+    reg(L, "string", "len", string_lib.stdStringLen);
+    reg(L, "string", "find", string_lib.stdStringFind);
+    reg(L, "string", "match", string_patterns.stdStringMatch);
+    reg(L, "string", "gmatch", string_patterns.stdStringGmatch);
+    reg(L, "string", "gsub", string_patterns.stdStringGsub);
+    reg(L, "string", "format", string_lib.stdStringFormat);
+    reg(L, "string", "pack", string_lib.stdStringPack);
+    reg(L, "string", "unpack", string_lib.stdStringUnpack);
+    reg(L, "string", "packsize", string_lib.stdStringPacksize);
+    reg(L, "string", "dump", string_lib.stdStringDump);
 
     // Table library
-    reg(L, "table", "insert", stdTableInsert);
-    reg(L, "table", "remove", stdTableRemove);
-    reg(L, "table", "concat", stdTableConcat);
-    reg(L, "table", "sort", stdTableSort);
-    reg(L, "table", "move", stdTableMove);
-    reg(L, "table", "pack", stdTablePack);
-    reg(L, "table", "unpack", stdTableUnpack);
-    reg(L, "table", "create", stdTableCreate);
+    reg(L, "table", "insert", table_lib.stdTableInsert);
+    reg(L, "table", "remove", table_lib.stdTableRemove);
+    reg(L, "table", "concat", table_lib.stdTableConcat);
+    reg(L, "table", "sort", table_lib.stdTableSort);
+    reg(L, "table", "move", table_lib.stdTableMove);
+    reg(L, "table", "pack", table_lib.stdTablePack);
+    reg(L, "table", "unpack", table_lib.stdTableUnpack);
+    reg(L, "table", "create", table_lib.stdTableCreate);
 
     // Math library
-    reg(L, "math", "abs", stdMathAbs);
-    reg(L, "math", "floor", stdMathFloor);
-    reg(L, "math", "ceil", stdMathCeil);
-    reg(L, "math", "max", stdMathMax);
-    reg(L, "math", "min", stdMathMin);
-    reg(L, "math", "sin", stdMathSin);
-    reg(L, "math", "cos", stdMathCos);
-    reg(L, "math", "tan", stdMathTan);
-    reg(L, "math", "asin", stdMathAsin);
-    reg(L, "math", "acos", stdMathAcos);
-    reg(L, "math", "atan", stdMathAtan);
-    reg(L, "math", "atan2", stdMathAtan2);
-    reg(L, "math", "sqrt", stdMathSqrt);
-    reg(L, "math", "log", stdMathLog);
-    reg(L, "math", "exp", stdMathExp);
-    reg(L, "math", "random", stdMathRandom);
-    reg(L, "math", "randomseed", stdMathRandomseed);
-    reg(L, "math", "deg", stdMathDeg);
-    reg(L, "math", "rad", stdMathRad);
-    reg(L, "math", "fmod", stdMathFmod);
-    reg(L, "math", "modf", stdMathModf);
-    reg(L, "math", "tointeger", stdMathTointeger);
-    reg(L, "math", "type", stdMathType);
-    reg(L, "math", "ult", stdMathUlt);
+    reg(L, "math", "abs", math_lib.stdMathAbs);
+    reg(L, "math", "floor", math_lib.stdMathFloor);
+    reg(L, "math", "ceil", math_lib.stdMathCeil);
+    reg(L, "math", "max", math_lib.stdMathMax);
+    reg(L, "math", "min", math_lib.stdMathMin);
+    reg(L, "math", "sin", math_lib.stdMathSin);
+    reg(L, "math", "cos", math_lib.stdMathCos);
+    reg(L, "math", "tan", math_lib.stdMathTan);
+    reg(L, "math", "asin", math_lib.stdMathAsin);
+    reg(L, "math", "acos", math_lib.stdMathAcos);
+    reg(L, "math", "atan", math_lib.stdMathAtan);
+    reg(L, "math", "atan2", math_lib.stdMathAtan2);
+    reg(L, "math", "sqrt", math_lib.stdMathSqrt);
+    reg(L, "math", "log", math_lib.stdMathLog);
+    reg(L, "math", "exp", math_lib.stdMathExp);
+    reg(L, "math", "random", math_lib.stdMathRandom);
+    reg(L, "math", "randomseed", math_lib.stdMathRandomseed);
+    reg(L, "math", "deg", math_lib.stdMathDeg);
+    reg(L, "math", "rad", math_lib.stdMathRad);
+    reg(L, "math", "fmod", math_lib.stdMathFmod);
+    reg(L, "math", "modf", math_lib.stdMathModf);
+    reg(L, "math", "tointeger", math_lib.stdMathTointeger);
+    reg(L, "math", "type", math_lib.stdMathType);
+    reg(L, "math", "ult", math_lib.stdMathUlt);
 
     // IO library (sub-table)
-    reg(L, "io", "close", stdIoClose);
-    reg(L, "io", "flush", stdIoFlush);
-    reg(L, "io", "input", stdIoInput);
-    reg(L, "io", "lines", stdIoLines);
-    reg(L, "io", "open", stdIoOpen);
-    reg(L, "io", "output", stdIoOutput);
-    reg(L, "io", "popen", stdIoPopen);
-    reg(L, "io", "read", stdIoRead);
-    reg(L, "io", "tmpfile", stdIoTmpfile);
-    reg(L, "io", "type", stdIoType);
-    reg(L, "io", "write", stdIoWrite);
+    reg(L, "io", "close", io_lib.stdIoClose);
+    reg(L, "io", "flush", io_lib.stdIoFlush);
+    reg(L, "io", "input", io_lib.stdIoInput);
+    reg(L, "io", "lines", io_lib.stdIoLines);
+    reg(L, "io", "open", io_lib.stdIoOpen);
+    reg(L, "io", "output", io_lib.stdIoOutput);
+    reg(L, "io", "popen", io_lib.stdIoPopen);
+    reg(L, "io", "read", io_lib.stdIoRead);
+    reg(L, "io", "tmpfile", io_lib.stdIoTmpfile);
+    reg(L, "io", "type", io_lib.stdIoType);
+    reg(L, "io", "write", io_lib.stdIoWrite);
 
     // OS library (table with clock, date, time, difftime, exit, getenv, tmpname)
-    reg(L, "os", "clock", stdOsClock);
-    reg(L, "os", "date", stdOsDate);
-    reg(L, "os", "time", stdOsTime);
-    reg(L, "os", "difftime", stdOsDifftime);
-    reg(L, "os", "exit", stdOsExit);
-    reg(L, "os", "getenv", stdOsGetenv);
-    reg(L, "os", "tmpname", stdOsTmpname);
-    reg(L, "os", "execute", stdOsExecute);
+    reg(L, "os", "clock", os_lib.stdOsClock);
+    reg(L, "os", "date", os_lib.stdOsDate);
+    reg(L, "os", "time", os_lib.stdOsTime);
+    reg(L, "os", "difftime", os_lib.stdOsDifftime);
+    reg(L, "os", "exit", os_lib.stdOsExit);
+    reg(L, "os", "getenv", os_lib.stdOsGetenv);
+    reg(L, "os", "tmpname", os_lib.stdOsTmpname);
+    reg(L, "os", "execute", os_lib.stdOsExecute);
 
     // Constants
     {
@@ -2669,7 +1331,7 @@ export fn lualike_openlibs(L: *State) void {
     }
 
     // Debug library
-    reg(L, "debug", "traceback", stdDebugTraceback);
+    reg(L, "debug", "traceback", debug_lib.stdDebugTraceback);
     {
         var v: Value = undefined;
         lualike_pushcstring(&v, null, @ptrCast(@constCast("LuaLike 0.3")));
@@ -2685,19 +1347,29 @@ export fn lualike_openlibs(L: *State) void {
     }
 
     // UTF8 library — basic functions
-    reg(L, "utf8", "char", stdUtf8Char);
-    reg(L, "utf8", "len", stdUtf8Len);
-    reg(L, "utf8", "codes", stdUtf8Codes);
+    reg(L, "utf8", "char", utf8_lib.stdUtf8Char);
+    reg(L, "utf8", "len", utf8_lib.stdUtf8Len);
+    reg(L, "utf8", "codes", utf8_lib.stdUtf8Codes);
 
-    // Coroutine / Package — empty namespace tables
-    inline for (.{"coroutine", "package"}) |ns| {
-        var t: Value = undefined;
-        lualike_newtable(&t);
-        const key = String.init(ns) catch { release(t); return; };
-        var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = key } };
-        lualike_setfield(null, &L.globals, &k, &t);
-        release(t);
+    // Coroutine / Package namespace tables
+    inline for (.{ "coroutine", "package" }) |ns| {
+        var existing = nilV();
+        lualike_getfield_c(null, &existing, &L.globals, @ptrCast(@constCast(ns)));
+        if (existing.type != .table) {
+            var t = nilV();
+            lualike_newtable(&t);
+            const key = String.init(ns) catch {
+                release(t);
+                release(existing);
+                return;
+            };
+            var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = key } };
+            lualike_setfield(null, &L.globals, &k, &t);
+            release(t);
+        }
+        release(existing);
     }
+    package_lib.open(L);
 }
 
 // ===========================================================================
@@ -2706,6 +1378,7 @@ export fn lualike_openlibs(L: *State) void {
 
 /// An arena-allocated parsed chunk kept alive for the interpreter.
 const SavedChunk = struct {
+    owner: *State,
     arena: std.heap.ArenaAllocator,
     chunk: parser.Chunk,
     params: [][]const u8,
@@ -2720,6 +1393,7 @@ const IFlag = struct {
     locals: std.StringHashMapUnmanaged(Value),
     break_pending: bool = false,
     return_pending: bool = false,
+    return_storage: [256]Value = @splat(nilV()),
     return_vals: []const Value = &.{},
 
     fn init() IFlag {
@@ -2727,7 +1401,11 @@ const IFlag = struct {
     }
     fn deinit(self: *IFlag) void {
         var it = self.locals.iterator();
-        while (it.next()) |e| { Alloc.free(e.key_ptr.*); release(e.value_ptr.*); }
+        while (it.next()) |e| {
+            Alloc.free(e.key_ptr.*);
+            release(e.value_ptr.*);
+        }
+        for (self.return_vals) |v| release(v);
         self.locals.deinit(Alloc);
     }
     fn set(self: *IFlag, name: []const u8, v: Value) !void {
@@ -2750,12 +1428,16 @@ const Ivm = struct {
     L: *State,
     frames: std.ArrayList(IFlag) = .{ .items = &.{}, .capacity = 0 },
 
-    fn init(L: *State) Ivm { return .{ .L = L }; }
+    fn init(L: *State) Ivm {
+        return .{ .L = L };
+    }
     fn deinit(self: *Ivm) void {
         for (self.frames.items) |*f| f.deinit();
         self.frames.deinit(Alloc);
     }
-    fn push(self: *Ivm) !void { try self.frames.append(Alloc, IFlag.init()); }
+    fn push(self: *Ivm) !void {
+        try self.frames.append(Alloc, IFlag.init());
+    }
     fn pop(self: *Ivm) void {
         if (self.frames.items.len == 0) return;
         self.frames.items[self.frames.items.len - 1].deinit();
@@ -2766,46 +1448,86 @@ const Ivm = struct {
         return &self.frames.items[self.frames.items.len - 1];
     }
 
-    fn execBlock(self: *Ivm, ss: []const *parser.Stat) std.mem.Allocator.Error!void {
+    fn execBlock(self: *Ivm, ss: []const *parser.Stat) anyerror!void {
         for (ss) |s| {
+            if (self.L.err != 0) return error.RuntimeFailure;
             try self.execStat(s);
+            if (self.L.err != 0) return error.RuntimeFailure;
             if (self.cur()) |f| if (f.return_pending or f.break_pending) return;
         }
     }
 
-    fn execChunk(self: *Ivm, c: parser.Chunk) std.mem.Allocator.Error!Value {
-        self.execBlock(c.stats) catch {};
-        if (self.cur()) |f| if (f.return_pending and f.return_vals.len > 0) return f.return_vals[0];
+    fn execChunk(self: *Ivm, c: parser.Chunk) anyerror!Value {
+        try self.execBlock(c.stats);
+        if (self.cur()) |f| if (f.return_pending and f.return_vals.len > 0) {
+            retain(f.return_vals[0]);
+            return f.return_vals[0];
+        };
         return nilV();
     }
 
-    fn execStat(self: *Ivm, st: *const parser.Stat) std.mem.Allocator.Error!void {
+    fn execStat(self: *Ivm, st: *const parser.Stat) anyerror!void {
         switch (st.*) {
-            .ret_stmt => |r| {
-                var buf: [256]Value = @splat(nilV());
-                var n: usize = 0;
-                for (r.vals) |v| { if (n >= 256) break; buf[n] = try self.eval(v); n += 1; }
-                if (self.cur()) |f| { f.return_pending = true; f.return_vals = buf[0..n]; }
+            .goto_stmt, .label_stmt => {
+                setErrorBytes(self.L, "goto/label execution is unsupported");
+                return error.UnsupportedGoto;
             },
-            .break_stmt => { if (self.cur()) |f| f.break_pending = true; },
-            .expr_call => |c| { const r = try self.eval(c); release(r); },
+            .global_decl => {
+                setErrorBytes(self.L, "global declaration execution is unsupported");
+                return error.UnsupportedGlobalDeclaration;
+            },
+            .ret_stmt => |r| {
+                var n: usize = 0;
+                if (self.cur()) |f| {
+                    for (f.return_vals) |v| release(v);
+                    f.return_vals = &.{};
+                    for (r.vals) |v| {
+                        if (n >= f.return_storage.len) break;
+                        f.return_storage[n] = try self.eval(v);
+                        retain(f.return_storage[n]);
+                        n += 1;
+                    }
+                    f.return_vals = f.return_storage[0..n];
+                    f.return_pending = true;
+                }
+            },
+            .break_stmt => {
+                if (self.cur()) |f| f.break_pending = true;
+            },
+            .expr_call => |c| {
+                const r = try self.eval(c);
+                release(r);
+            },
             .local_assign => |la| {
+                for (la.attributes) |attribute| {
+                    if (attribute != .none) {
+                        setErrorBytes(self.L, "local attribute execution is unsupported");
+                        return error.UnsupportedLocalAttribute;
+                    }
+                }
                 var buf: [256]Value = @splat(nilV());
                 var n: usize = 0;
-                for (la.vals) |v| { if (n >= 256) break; buf[n] = try self.eval(v); n += 1; }
+                for (la.vals) |v| {
+                    if (n >= 256) break;
+                    buf[n] = try self.eval(v);
+                    n += 1;
+                }
                 if (self.cur()) |f| for (la.names, 0..) |nm, i| try f.set(nm, if (i < n) buf[i] else nilV());
             },
             .assign => |a| {
                 var buf: [256]Value = @splat(nilV());
                 var n: usize = 0;
-                for (a.vals) |v| { if (n >= 256) break; buf[n] = try self.eval(v); n += 1; }
+                for (a.vals) |v| {
+                    if (n >= 256) break;
+                    buf[n] = try self.eval(v);
+                    n += 1;
+                }
                 for (a.vars, 0..) |ve, i| try self.setVar(ve, if (i < n) buf[i] else nilV());
             },
             .if_stmt => |is| {
                 const c = try self.eval(is.cond);
                 defer release(c);
-                if (lualike_toboolean(&c)) try self.execBlock(is.then_block)
-                else if (is.else_block) |eb| try self.execBlock(eb);
+                if (lualike_toboolean(&c)) try self.execBlock(is.then_block) else if (is.else_block) |eb| try self.execBlock(eb);
                 if (self.cur()) |f| if (f.return_pending or f.break_pending) return;
             },
             .while_stmt => |w| while (true) {
@@ -2813,40 +1535,71 @@ const Ivm = struct {
                 defer release(c);
                 if (!lualike_toboolean(&c)) break;
                 try self.execBlock(w.body);
-                if (self.cur()) |f| { if (f.break_pending) { f.break_pending = false; break; } if (f.return_pending) return; }
+                if (self.cur()) |f| {
+                    if (f.break_pending) {
+                        f.break_pending = false;
+                        break;
+                    }
+                    if (f.return_pending) return;
+                }
             },
             .repeat_stmt => |r| while (true) {
                 try self.execBlock(r.body);
-                if (self.cur()) |f| { if (f.break_pending) { f.break_pending = false; break; } if (f.return_pending) return; }
+                if (self.cur()) |f| {
+                    if (f.break_pending) {
+                        f.break_pending = false;
+                        break;
+                    }
+                    if (f.return_pending) return;
+                }
                 const c = try self.eval(r.cond);
                 defer release(c);
                 if (lualike_toboolean(&c)) break;
             },
             .for_stmt => |fs| {
-                const sv = try self.eval(fs.start); defer release(sv);
-                const ev = try self.eval(fs.end); defer release(ev);
+                const sv = try self.eval(fs.start);
+                defer release(sv);
+                const ev = try self.eval(fs.end);
+                defer release(ev);
                 var stp: f64 = 1.0;
-                if (fs.step) |s| { const sv2 = try self.eval(s); defer release(sv2); stp = lualike_tonumber(&sv2); }
+                if (fs.step) |s| {
+                    const sv2 = try self.eval(s);
+                    defer release(sv2);
+                    stp = lualike_tonumber(&sv2);
+                }
                 var i = lualike_tonumber(&sv);
                 const end = lualike_tonumber(&ev);
                 if (self.cur()) |f| while ((stp >= 0 and i <= end) or (stp < 0 and i >= end)) {
                     try f.set(fs.var_name, .{ .type = .number, ._pad = undefined, .payload = .{ .n = i } });
                     try self.execBlock(fs.body);
-                    if (f.break_pending) { f.break_pending = false; break; }
+                    if (f.break_pending) {
+                        f.break_pending = false;
+                        break;
+                    }
                     if (f.return_pending) return;
                     i += stp;
                 };
             },
             .foreach_stmt => |fe| {
+                if (fe.iter_exprs.len != 1) {
+                    setErrorBytes(self.L, "multiple iterator expression execution is unsupported");
+                    return error.UnsupportedIteratorExpressions;
+                }
                 // Use evalMulti to capture all return values of the iterator expression
                 var iter_results: [3]Value = @splat(nilV());
-                const niter = try self.evalMulti(fe.iter, iter_results[0..]);
+                const niter = try self.evalMulti(fe.iter_exprs[0], iter_results[0..]);
                 defer for (iter_results[0..niter]) |*v| release(v.*);
                 var f: Value = if (niter > 0) iter_results[0] else nilV();
                 var s: Value = if (niter > 1) iter_results[1] else nilV();
                 var var_k: Value = if (niter > 2) iter_results[2] else nilV();
-                retain(f); retain(s); retain(var_k);
-                defer { release(f); release(s); release(var_k); }
+                retain(f);
+                retain(s);
+                retain(var_k);
+                defer {
+                    release(f);
+                    release(s);
+                    release(var_k);
+                }
                 if (self.cur()) |fr| {
                     // If no function returned, try 'next' global
                     if (f.type != .function_ and f.type != .nativefn and f.type != .interpreted) {
@@ -2859,15 +1612,23 @@ const Ivm = struct {
                     }
                     // If no state, use a global lookup or the function itself
                     if (s.type == .nil) {
-                        s = f; retain(f);
+                        s = f;
+                        retain(f);
                     }
                     while (true) {
                         var call_args: [2]Value = .{ s, var_k };
-                        retain(s); retain(var_k);
+                        retain(s);
+                        retain(var_k);
+                        defer {
+                            release(call_args[0]);
+                            release(call_args[1]);
+                        }
                         var res: [2]Value = @splat(nilV());
-                        const nres = self.callMulti(f, call_args[0..2], res[0..]);
-                        release(call_args[0]); release(call_args[1]);
-                        if (nres < 1 or res[0].type == .nil) { defer for (res[0..nres]) |*v| release(v.*); break; }
+                        const nres = try self.callMulti(f, call_args[0..2], res[0..]);
+                        if (nres < 1 or res[0].type == .nil) {
+                            defer for (res[0..nres]) |*v| release(v.*);
+                            break;
+                        }
                         defer for (res[0..nres]) |*v| release(v.*);
                         if (fe.iter_vars.len >= 1) {
                             try fr.set(fe.iter_vars[0], res[0]);
@@ -2876,7 +1637,10 @@ const Ivm = struct {
                             try fr.set(fe.iter_vars[1], res[1]);
                         }
                         try self.execBlock(fe.body);
-                        if (fr.break_pending) { fr.break_pending = false; break; }
+                        if (fr.break_pending) {
+                            fr.break_pending = false;
+                            break;
+                        }
                         if (fr.return_pending) return;
                         var_k = res[0];
                         retain(var_k);
@@ -2884,12 +1648,69 @@ const Ivm = struct {
                 }
             },
             .block => |b| try self.execBlock(b),
-            .func_def => {},
-            .local_func_def => {},
+            .func_def => |fd| {
+                if (fd.explicit_global) {
+                    setErrorBytes(self.L, "global declaration execution is unsupported");
+                    return error.UnsupportedGlobalDeclaration;
+                }
+                if (fd.name_fields.len != 0 or fd.method_name != null) {
+                    setErrorBytes(self.L, "qualified function declaration execution is unsupported");
+                    return error.UnsupportedQualifiedFunction;
+                }
+                try self.checkVarargBinding(fd.vararg_name);
+                const closure = self.makeInterpreted(fd.params, fd.body) orelse return;
+                const key = String.init(fd.name) catch {
+                    release(closure);
+                    return;
+                };
+                var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = key } };
+                defer release(k);
+                lualike_setfield(null, &self.L.globals, &k, &closure);
+                release(closure);
+            },
+            .local_func_def => |fd| {
+                try self.checkVarargBinding(fd.vararg_name);
+                const closure = self.makeInterpreted(fd.params, fd.body) orelse return;
+                if (self.cur()) |frame| {
+                    frame.set(fd.name, closure) catch {};
+                }
+                release(closure);
+            },
         }
     }
 
-    fn setVar(self: *Ivm, ve: *const parser.Exp, v: Value) std.mem.Allocator.Error!void {
+    fn checkVarargBinding(self: *Ivm, name: ?[]const u8) error{UnsupportedNamedVararg}!void {
+        if (name != null) {
+            setErrorBytes(self.L, "named vararg execution is unsupported");
+            return error.UnsupportedNamedVararg;
+        }
+    }
+
+    fn makeInterpreted(self: *Ivm, params: [][]const u8, body: []*parser.Stat) ?Value {
+        const sc = Alloc.create(SavedChunk) catch return null;
+        sc.* = .{ .owner = self.L, .arena = std.heap.ArenaAllocator.init(Alloc), .chunk = .{ .stats = &.{} }, .params = &.{} };
+        sc.params = sc.arena.allocator().dupe([]const u8, params) catch {
+            sc.arena.deinit();
+            Alloc.destroy(sc);
+            return null;
+        };
+        sc.chunk.stats = sc.arena.allocator().dupe(*parser.Stat, body) catch {
+            sc.arena.deinit();
+            Alloc.destroy(sc);
+            return null;
+        };
+        var idx: usize = 0;
+        while (idx < MAX_SAVED and saved_chunks[idx] != null) idx += 1;
+        if (idx >= MAX_SAVED) {
+            sc.arena.deinit();
+            Alloc.destroy(sc);
+            return null;
+        }
+        saved_chunks[idx] = sc;
+        return Value{ .type = .interpreted, ._pad = undefined, .payload = .{ .t = @intFromPtr(sc) } };
+    }
+
+    fn setVar(self: *Ivm, ve: *const parser.Exp, v: Value) anyerror!void {
         switch (ve.*) {
             .var_name => |nm| {
                 if (self.cur()) |f| {
@@ -2903,22 +1724,44 @@ const Ivm = struct {
                 defer release(k);
                 lualike_setfield(null, &self.L.globals, &k, &v);
             },
-            .index => |ix| { var o = try self.eval(ix.obj); defer release(o); const k = try self.eval(ix.key); defer release(k); lualike_setfield(null, &o, &k, &v); },
-            .dot => |d| { var o = try self.eval(d.obj); defer release(o); const ks = String.init(d.key) catch return; var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = ks } }; defer release(k); lualike_setfield(null, &o, &k, &v); },
+            .index => |ix| {
+                var o = try self.eval(ix.obj);
+                defer release(o);
+                const k = try self.eval(ix.key);
+                defer release(k);
+                lualike_setfield(null, &o, &k, &v);
+            },
+            .dot => |d| {
+                var o = try self.eval(d.obj);
+                defer release(o);
+                const ks = String.init(d.key) catch return;
+                var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = ks } };
+                defer release(k);
+                lualike_setfield(null, &o, &k, &v);
+            },
             else => {},
         }
     }
 
     /// Call a function and return multiple results into `buf`. Returns count.
-    fn callMulti(self: *Ivm, fv: Value, args: []Value, buf: []Value) usize {
+    fn callMulti(self: *Ivm, fv: Value, args: []Value, buf: []Value) anyerror!usize {
         if (fv.type == .nativefn) {
             const nbuf = @min(buf.len, 8);
             var tmp: [8]Value = @splat(nilV());
+            defer for (&tmp) |value| release(value);
             const cfn: NativeFn = @ptrFromInt(fv.payload.cfn);
             var nr: i32 = 0;
             cfn(self.L, args.ptr, @intCast(args.len), &tmp, @intCast(nbuf), &nr);
+            if (self.L.err != 0) return error.RuntimeFailure;
+            if (nr < 0 or nr > tmp.len) {
+                setErrorBytes(self.L, "invalid native result count");
+                return error.RuntimeFailure;
+            }
             const n = @min(@as(usize, @intCast(nr)), buf.len);
-            for (0..n) |i| { buf[i] = tmp[i]; retain(buf[i]); }
+            for (0..n) |i| {
+                buf[i] = tmp[i];
+                retain(buf[i]);
+            }
             return n;
         }
         if (fv.type == .function_) {
@@ -2926,11 +1769,19 @@ const Ivm = struct {
             if (c.fn_ptr) |cfn| {
                 var regs: [16]Value = @splat(nilV());
                 const na = @min(args.len, @as(usize, 16));
-                for (0..na) |i| { regs[i] = args[i]; retain(regs[i]); }
+                for (0..na) |i| {
+                    regs[i] = args[i];
+                    retain(regs[i]);
+                }
+                defer for (&regs) |value| release(value);
                 var ev: [1]Value = @splat(nilV());
                 cfn(self.L, &regs, 16, c.upvals, c.nupvals, &ev, 0, c.constants, c.nconstants);
+                if (self.L.err != 0) return error.RuntimeFailure;
                 const n = @min(@as(usize, 1), buf.len);
-                if (n > 0) { buf[0] = regs[0]; retain(buf[0]); }
+                if (n > 0) {
+                    buf[0] = regs[0];
+                    retain(buf[0]);
+                }
                 return n;
             }
         }
@@ -2938,23 +1789,44 @@ const Ivm = struct {
             const sc: *SavedChunk = @ptrFromInt(fv.payload.t);
             self.push() catch return 0;
             for (sc.params, 0..) |p, i| {
-                if (i < args.len) { retain(args[i]); self.cur().?.set(p, args[i]) catch {}; }
+                if (i < args.len) {
+                    retain(args[i]);
+                    self.cur().?.set(p, args[i]) catch {};
+                }
             }
             const r = self.execChunk(sc.chunk) catch nilV();
             self.pop();
-            if (buf.len > 0) { buf[0] = r; retain(buf[0]); }
+            if (self.L.err != 0) {
+                release(r);
+                return error.RuntimeFailure;
+            }
+            if (buf.len > 0) {
+                buf[0] = r;
+                retain(buf[0]);
+            }
+            release(r);
             return 1;
         }
-        return 0;
+        setErrorBytes(self.L, "attempt to call a non-function value");
+        return error.RuntimeFailure;
     }
 
-    fn call(self: *Ivm, fv: Value, args: []Value) std.mem.Allocator.Error!Value {
+    fn call(self: *Ivm, fv: Value, args: []Value) anyerror!Value {
         if (fv.type == .nativefn) {
             const cfn: NativeFn = @ptrFromInt(fv.payload.cfn);
             var rr: [8]Value = @splat(nilV());
+            defer for (&rr) |value| release(value);
             var nr: i32 = 0;
             cfn(self.L, args.ptr, @intCast(args.len), &rr, 8, &nr);
-            if (nr > 0) return rr[0];
+            if (self.L.err != 0) return error.RuntimeFailure;
+            if (nr < 0 or nr > rr.len) {
+                setErrorBytes(self.L, "invalid native result count");
+                return error.RuntimeFailure;
+            }
+            if (nr > 0) {
+                retain(rr[0]);
+                return rr[0];
+            }
             return nilV();
         }
         if (fv.type == .function_) {
@@ -2962,10 +1834,15 @@ const Ivm = struct {
             if (c.fn_ptr) |cfn| {
                 var regs: [16]Value = @splat(nilV());
                 const na = @min(@as(usize, @intCast(args.len)), @as(usize, 16));
-                for (0..na) |i| { regs[i] = args[i]; retain(regs[i]); }
+                for (0..na) |i| {
+                    regs[i] = args[i];
+                    retain(regs[i]);
+                }
                 defer for (&regs) |*r| release(r.*);
                 var ev: [1]Value = @splat(nilV());
                 cfn(self.L, &regs, 16, c.upvals, c.nupvals, &ev, 0, c.constants, c.nconstants);
+                if (self.L.err != 0) return error.RuntimeFailure;
+                retain(regs[0]);
                 return regs[0];
             }
         }
@@ -2973,13 +1850,17 @@ const Ivm = struct {
             const sc: *SavedChunk = @ptrFromInt(fv.payload.t);
             self.push() catch return nilV();
             for (sc.params, 0..) |p, i| {
-                if (i < args.len) { retain(args[i]); self.cur().?.set(p, args[i]) catch {}; }
+                if (i < args.len) {
+                    retain(args[i]);
+                    self.cur().?.set(p, args[i]) catch {};
+                }
             }
             const r = self.execChunk(sc.chunk);
             self.pop();
             return r;
         }
-        return nilV();
+        setErrorBytes(self.L, "attempt to call a non-function value");
+        return error.RuntimeFailure;
     }
 
     /// Evaluate an expression, returning multiple results into `buf`.
@@ -2987,22 +1868,37 @@ const Ivm = struct {
     fn evalMulti(self: *Ivm, e: *const parser.Exp, buf: []Value) !usize {
         switch (e.*) {
             .call => |c| {
-                const fv = try self.eval(c.func); defer release(fv);
+                const fv = try self.eval(c.func);
+                defer release(fv);
                 var aa: [256]Value = @splat(nilV());
                 var n: usize = 0;
-                for (c.args) |a| { if (n >= 256) break; aa[n] = try self.eval(a); n += 1; }
+                for (c.args) |a| {
+                    if (n >= 256) break;
+                    aa[n] = try self.eval(a);
+                    n += 1;
+                }
                 defer for (aa[0..n]) |*a| release(a.*);
                 return self.callMulti(fv, aa[0..n], buf);
             },
             .method_call => |m| {
-                var o = try self.eval(m.obj); defer release(o);
+                var o = try self.eval(m.obj);
+                defer release(o);
                 const ks = String.init(m.method) catch return 0;
-                var mk = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = ks } }; defer release(mk);
-                var mv: Value = undefined; lualike_getfield(null, &mv, &o, &mk); defer release(mv);
+                var mk = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = ks } };
+                defer release(mk);
+                var mv: Value = undefined;
+                lualike_getfield(null, &mv, &o, &mk);
+                defer release(mv);
                 var aa: [256]Value = undefined;
                 var n: usize = 0;
-                aa[n] = o; retain(o); n += 1;
-                for (m.args) |a| { if (n >= 256) break; aa[n] = try self.eval(a); n += 1; }
+                aa[n] = o;
+                retain(o);
+                n += 1;
+                for (m.args) |a| {
+                    if (n >= 256) break;
+                    aa[n] = try self.eval(a);
+                    n += 1;
+                }
                 defer for (aa[0..n]) |*a| release(a.*);
                 return self.callMulti(mv, aa[0..n], buf);
             },
@@ -3018,13 +1914,38 @@ const Ivm = struct {
 
     fn eval(self: *Ivm, e: *const parser.Exp) !Value {
         switch (e.*) {
+            .vararg => {
+                self.L.err = 1;
+                const message = "vararg execution is unsupported";
+                @memcpy(self.L.msg[0..message.len], message);
+                self.L.msg[message.len] = 0;
+                return error.UnsupportedVarargExecution;
+            },
             .nil_literal => return nilV(),
-            .bool_literal => |b| { var v: Value = undefined; lualike_pushboolean(&v, b); return v; },
-            .number_literal => |n| { var v: Value = undefined; lualike_pushnumber(&v, n); return v; },
-            .integer_literal => |i| { var v: Value = undefined; lualike_pushinteger(&v, i); return v; },
-            .string_literal => |s| { const str = String.init(s) catch return nilV(); return Value{ .type = .string, ._pad = undefined, .payload = .{ .s = str } }; },
+            .bool_literal => |b| {
+                var v: Value = undefined;
+                lualike_pushboolean(&v, b);
+                return v;
+            },
+            .number_literal => |n| {
+                var v: Value = undefined;
+                lualike_pushnumber(&v, n);
+                return v;
+            },
+            .integer_literal => |i| {
+                var v: Value = undefined;
+                lualike_pushinteger(&v, i);
+                return v;
+            },
+            .string_literal => |s| {
+                const str = String.init(s) catch return nilV();
+                return Value{ .type = .string, ._pad = undefined, .payload = .{ .s = str } };
+            },
             .var_name => |nm| {
-                if (self.cur()) |f| if (f.get(nm)) |v| return v;
+                if (self.cur()) |f| if (f.get(nm)) |v| {
+                    retain(v);
+                    return v;
+                };
                 const ks = String.init(nm) catch return nilV();
                 var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = ks } };
                 defer release(k);
@@ -3038,17 +1959,31 @@ const Ivm = struct {
                 var r: Value = undefined;
                 switch (u.op) {
                     .minus => lualike_unm(null, &r, &rh),
-                    .not_op => { lualike_pushboolean(&r, !lualike_toboolean(&rh)); },
+                    .not_op => {
+                        lualike_pushboolean(&r, !lualike_toboolean(&rh));
+                    },
                     .len => lualike_len(null, &r, &rh),
                     .bnot => lualike_bnot(&r, &rh),
                 }
                 return r;
             },
             .binop => |b| {
-                if (b.op == .and_op) { const lh = try self.eval(b.lhs); defer release(lh); if (!lualike_toboolean(&lh)) return lh; return self.eval(b.rhs); }
-                if (b.op == .or_op) { const lh = try self.eval(b.lhs); defer release(lh); if (lualike_toboolean(&lh)) return lh; return self.eval(b.rhs); }
-                const lh = try self.eval(b.lhs); defer release(lh);
-                const rh = try self.eval(b.rhs); defer release(rh);
+                if (b.op == .and_op) {
+                    const lh = try self.eval(b.lhs);
+                    defer release(lh);
+                    if (!lualike_toboolean(&lh)) return lh;
+                    return self.eval(b.rhs);
+                }
+                if (b.op == .or_op) {
+                    const lh = try self.eval(b.lhs);
+                    defer release(lh);
+                    if (lualike_toboolean(&lh)) return lh;
+                    return self.eval(b.rhs);
+                }
+                const lh = try self.eval(b.lhs);
+                defer release(lh);
+                const rh = try self.eval(b.rhs);
+                defer release(rh);
                 var r: Value = undefined;
                 switch (b.op) {
                     .add => lualike_add(null, &r, &lh, &rh),
@@ -3069,16 +2004,24 @@ const Ivm = struct {
                     .le => lualike_le(null, &r, &lh, &rh),
                     .ge => lualike_le(null, &r, &rh, &lh),
                     .eq => lualike_eq(null, &r, &lh, &rh),
-                    .ne => { lualike_eq(null, &r, &lh, &rh); r.payload.b = !r.payload.b; },
+                    .ne => {
+                        lualike_eq(null, &r, &lh, &rh);
+                        r.payload.b = !r.payload.b;
+                    },
                     .and_op, .or_op => unreachable,
                 }
                 return r;
             },
             .call => |c| {
-                const fv = try self.eval(c.func); defer release(fv);
+                const fv = try self.eval(c.func);
+                defer release(fv);
                 var aa: [256]Value = @splat(nilV());
                 var n: usize = 0;
-                for (c.args) |a| { if (n >= 256) break; aa[n] = try self.eval(a); n += 1; }
+                for (c.args) |a| {
+                    if (n >= 256) break;
+                    aa[n] = try self.eval(a);
+                    n += 1;
+                }
                 defer for (aa[0..n]) |*a| release(a.*);
                 return try self.call(fv, aa[0..n]);
             },
@@ -3088,13 +2031,18 @@ const Ivm = struct {
                 var idx: i64 = 1;
                 for (t.fields) |fe| switch (fe.*) {
                     .field => |f| {
-                        const k = try self.eval(f.key); defer release(k);
-                        const v = try self.eval(f.value); defer release(v);
+                        const k = try self.eval(f.key);
+                        defer release(k);
+                        const v = try self.eval(f.value);
+                        defer release(v);
                         lualike_setfield(null, &tv, &k, &v);
                     },
                     else => {
-                        const v = try self.eval(fe); defer release(v);
-                        var k: Value = undefined; lualike_pushnumber(&k, @as(f64, @floatFromInt(idx))); defer release(k);
+                        const v = try self.eval(fe);
+                        defer release(v);
+                        var k: Value = undefined;
+                        lualike_pushnumber(&k, @as(f64, @floatFromInt(idx)));
+                        defer release(k);
                         lualike_setfield(null, &tv, &k, &v);
                         idx += 1;
                     },
@@ -3103,58 +2051,445 @@ const Ivm = struct {
             },
             .field => return nilV(),
             .index => |ix| {
-                const o = try self.eval(ix.obj); defer release(o);
-                const k = try self.eval(ix.key); defer release(k);
-                var r: Value = undefined; lualike_getfield(null, &r, &o, &k); return r;
+                const o = try self.eval(ix.obj);
+                defer release(o);
+                const k = try self.eval(ix.key);
+                defer release(k);
+                var r: Value = undefined;
+                lualike_getfield(null, &r, &o, &k);
+                return r;
             },
             .dot => |d| {
-                const o = try self.eval(d.obj); defer release(o);
+                const o = try self.eval(d.obj);
+                defer release(o);
                 const ks = String.init(d.key) catch return nilV();
-                var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = ks } }; defer release(k);
-                var r: Value = undefined; lualike_getfield(null, &r, &o, &k); return r;
+                var k = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = ks } };
+                defer release(k);
+                var r: Value = undefined;
+                lualike_getfield(null, &r, &o, &k);
+                return r;
             },
             .method_call => |m| {
-                const o = try self.eval(m.obj); defer release(o);
+                const o = try self.eval(m.obj);
+                defer release(o);
                 const ks = String.init(m.method) catch return nilV();
-                var mk = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = ks } }; defer release(mk);
-                var mv: Value = undefined; lualike_getfield(null, &mv, &o, &mk); defer release(mv);
+                var mk = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = ks } };
+                defer release(mk);
+                var mv: Value = undefined;
+                lualike_getfield(null, &mv, &o, &mk);
+                defer release(mv);
                 var aa: [256]Value = undefined;
                 var n: usize = 0;
-                aa[n] = o; retain(o); n += 1;
-                for (m.args) |a| { if (n >= 256) break; aa[n] = try self.eval(a); n += 1; }
+                aa[n] = o;
+                retain(o);
+                n += 1;
+                for (m.args) |a| {
+                    if (n >= 256) break;
+                    aa[n] = try self.eval(a);
+                    n += 1;
+                }
                 defer for (aa[0..n]) |*a| release(a.*);
                 return try self.call(mv, aa[0..n]);
             },
             .function => |f| {
-                const sc = Alloc.create(SavedChunk) catch return nilV();
-                sc.* = .{ .arena = std.heap.ArenaAllocator.init(Alloc), .chunk = .{ .stats = &.{} }, .params = &.{} };
-                sc.params = sc.arena.allocator().dupe([]const u8, f.params) catch { Alloc.destroy(sc); return nilV(); };
-                sc.chunk.stats = sc.arena.allocator().dupe(*parser.Stat, f.body) catch { sc.arena.deinit(); Alloc.destroy(sc); return nilV(); };
-                var idx: usize = 0;
-                while (idx < MAX_SAVED and saved_chunks[idx] != null) idx += 1;
-                if (idx >= MAX_SAVED) { sc.arena.deinit(); Alloc.destroy(sc); return nilV(); }
-                saved_chunks[idx] = sc;
-                return Value{ .type = .interpreted, ._pad = undefined, .payload = .{ .t = @intFromPtr(sc) } };
+                try self.checkVarargBinding(f.vararg_name);
+                return self.makeInterpreted(f.params, f.body) orelse nilV();
             },
         }
     }
 };
 
 /// Create an interpreted closure from a parsed chunk.
-fn interpMakeClosure(_: *State, dst: *Value, p: *parser.Parser, chunk: parser.Chunk) void {
-    const sc = Alloc.create(SavedChunk) catch { p.deinit(); lualike_pushnil(dst); return; };
-    sc.* = .{ .arena = p.arena, .chunk = chunk, .params = &.{} };
+pub fn interpMakeClosure(owner: *State, dst: *Value, p: *parser.Parser, chunk: parser.Chunk) void {
+    const sc = Alloc.create(SavedChunk) catch {
+        p.deinit();
+        lualike_pushnil(dst);
+        return;
+    };
+    sc.* = .{ .owner = owner, .arena = p.arena, .chunk = chunk, .params = &.{} };
     var idx: usize = 0;
     while (idx < MAX_SAVED and saved_chunks[idx] != null) idx += 1;
-    if (idx >= MAX_SAVED) { sc.arena.deinit(); Alloc.destroy(sc); lualike_pushnil(dst); return; }
+    if (idx >= MAX_SAVED) {
+        sc.arena.deinit();
+        Alloc.destroy(sc);
+        lualike_pushnil(dst);
+        return;
+    }
     saved_chunks[idx] = sc;
     dst.* = Value{ .type = .interpreted, ._pad = undefined, .payload = .{ .t = @intFromPtr(sc) } };
+}
+
+/// Small ownership-safe execution facade for native-asset clients.
+const RtSession = struct {
+    state: *State,
+    vm: Ivm,
+    result: Value = nilV(),
+    error_message: [256]u8 = [_]u8{0} ** 256,
+    source_arenas: std.ArrayList(std.heap.ArenaAllocator) = .empty,
+
+    fn destroy(self: *RtSession) void {
+        release(self.result);
+        self.vm.deinit();
+        lualike_freestate(self.state);
+        for (self.source_arenas.items) |*arena| arena.deinit();
+        self.source_arenas.deinit(Alloc);
+        Alloc.destroy(self);
+    }
+
+    fn setError(self: *RtSession, message: []const u8) void {
+        const n = @min(message.len, self.error_message.len - 1);
+        @memcpy(self.error_message[0..n], message[0..n]);
+        self.error_message[n] = 0;
+    }
+};
+
+export fn rt_session_create() ?*anyopaque {
+    const state = lualike_newstate() orelse return null;
+    state.err = 0;
+    const session = Alloc.create(RtSession) catch {
+        lualike_freestate(state);
+        return null;
+    };
+    session.* = .{
+        .state = state,
+        .vm = Ivm.init(state),
+    };
+    session.vm.push() catch {
+        lualike_freestate(state);
+        Alloc.destroy(session);
+        return null;
+    };
+    return @ptrCast(session);
+}
+
+export fn rt_session_destroy(handle: ?*anyopaque) void {
+    const session: *RtSession = @ptrCast(@alignCast(handle orelse return));
+    session.destroy();
+}
+
+/// Execute a chunk and retain one scalar result. Return codes: 0 success,
+/// 1 parse/execution failure, 2 unsupported result type.
+export fn rt_session_execute(handle: *anyopaque, source: [*]const u8, len: usize) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    release(session.result);
+    session.result = nilV();
+    session.error_message[0] = 0;
+    session.state.err = 0;
+    if (session.vm.cur()) |frame| {
+        for (frame.return_vals) |v| release(v);
+        frame.return_vals = &.{};
+        frame.return_pending = false;
+        frame.break_pending = false;
+    }
+
+    var parsed = parser.Parser.init(source[0..len]);
+    const chunk = parsed.parseChunk() catch |err| {
+        var message: [256]u8 = undefined;
+        const detail = std.fmt.bufPrint(&message, "Lua parse failed at line {d}, byte {d}: {s}", .{
+            parsed.lexer.line, parsed.lexer.pos, @errorName(err),
+        }) catch "Lua parse failed";
+        session.setError(detail);
+        parsed.deinit();
+        return 1;
+    };
+    const chunks_before = ownedChunkCount(session.state);
+    const result = session.vm.execChunk(chunk) catch {
+        if (ownedChunkCount(session.state) != chunks_before) {
+            session.source_arenas.append(Alloc, parsed.arena) catch parsed.deinit();
+        } else parsed.deinit();
+        session.setError(if (session.state.err != 0) mem.sliceTo(&session.state.msg, 0) else "Lua execution failed");
+        return 1;
+    };
+    if (session.state.err != 0) {
+        release(result);
+        session.setError(mem.sliceTo(&session.state.msg, 0));
+        return 1;
+    }
+    if (ownedChunkCount(session.state) != chunks_before) {
+        session.source_arenas.append(Alloc, parsed.arena) catch {
+            parsed.deinit();
+            session.setError("out of memory");
+            return 1;
+        };
+    } else parsed.deinit();
+    if (result.type != .nil and result.type != .boolean and result.type != .number and result.type != .string) {
+        release(result);
+        session.setError("unsupported result type");
+        return 2;
+    }
+    session.result = result;
+    return 0;
+}
+
+
+fn ownedChunkCount(owner: *State) usize {
+    var count: usize = 0;
+    for (saved_chunks) |maybe_chunk| {
+        if (maybe_chunk) |chunk| {
+            if (chunk.owner == owner) count += 1;
+        }
+    }
+    return count;
+}
+
+export fn rt_session_result_type(handle: *anyopaque) u32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    return @intFromEnum(session.result.type);
+}
+export fn rt_session_number(handle: *anyopaque) f64 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    return if (session.result.type == .number) session.result.payload.n else 0;
+}
+export fn rt_session_boolean(handle: *anyopaque) bool {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    return session.result.type == .boolean and session.result.payload.b;
+}
+export fn rt_session_string(handle: *anyopaque) ?[*]const u8 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    if (session.result.type != .string) return null;
+    const string = session.result.payload.s orelse return null;
+    return string.data;
+}
+export fn rt_session_string_length(handle: *anyopaque) usize {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    if (session.result.type != .string) return 0;
+    const string = session.result.payload.s orelse return 0;
+    return string.len;
+}
+export fn rt_session_error(handle: *anyopaque) [*:0]const u8 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    return @ptrCast(&session.error_message);
 }
 
 // ===========================================================================
 // Tests
 // ===========================================================================
 const testing = std.testing;
+
+test "extracted string library exposes its native callback" {
+    const state = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(state);
+    var args: [1]Value = @splat(nilV());
+    var results: [1]Value = @splat(nilV());
+    lualike_pushstring(&args[0], null, @constCast("aBc"), 3);
+    var result_count: i32 = 0;
+    string_lib.stdStringUpper(state, &args, 1, &results, 1, &result_count);
+    defer release(args[0]);
+    defer release(results[0]);
+    try testing.expectEqual(@as(i32, 1), result_count);
+    try testing.expectEqualStrings("ABC", results[0].payload.s.?.data[0..results[0].payload.s.?.len]);
+}
+
+test "extracted string format callback formats numeric arguments" {
+    const state = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(state);
+    var args: [2]Value = @splat(nilV());
+    var results: [1]Value = @splat(nilV());
+    lualike_pushstring(&args[0], null, @constCast("value=%d"), 8);
+    lualike_pushnumber(&args[1], 42);
+    var result_count: i32 = 0;
+    string_lib.stdStringFormat(state, &args, 2, &results, 1, &result_count);
+    defer release(args[0]);
+    defer release(results[0]);
+    try testing.expectEqual(@as(i32, 1), result_count);
+    try testing.expectEqualStrings("value=42", results[0].payload.s.?.data[0..results[0].payload.s.?.len]);
+}
+
+test "extracted string pack callbacks round-trip a byte" {
+    const state = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(state);
+    var pack_args: [2]Value = @splat(nilV());
+    var packed_values: [1]Value = @splat(nilV());
+    lualike_pushstring(&pack_args[0], null, @constCast("B"), 1);
+    lualike_pushnumber(&pack_args[1], 65);
+    var packed_count: i32 = 0;
+    string_lib.stdStringPack(state, &pack_args, 2, &packed_values, 1, &packed_count);
+    defer release(pack_args[0]);
+    defer release(packed_values[0]);
+    try testing.expectEqual(@as(i32, 1), packed_count);
+    try testing.expectEqual(@as(usize, 1), packed_values[0].payload.s.?.len);
+    try testing.expectEqual(@as(u8, 65), packed_values[0].payload.s.?.data[0]);
+
+    var unpack_args: [2]Value = @splat(nilV());
+    var unpacked: [2]Value = @splat(nilV());
+    lualike_copy(&unpack_args[0], &packed_values[0]);
+    lualike_pushstring(&unpack_args[1], null, @constCast("B"), 1);
+    var unpacked_count: i32 = 0;
+    string_lib.stdStringUnpack(state, &unpack_args, 2, &unpacked, 2, &unpacked_count);
+    defer release(unpack_args[0]);
+    defer release(unpack_args[1]);
+    defer release(unpacked[0]);
+    defer release(unpacked[1]);
+    try testing.expectEqual(@as(i32, 2), unpacked_count);
+    try testing.expectEqual(@as(f64, 65), unpacked[0].payload.n);
+    try testing.expectEqual(@as(f64, 1), unpacked[1].payload.n);
+}
+
+test "session executes and preserves scalar results" {
+    const handle = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(handle);
+    const source = "return 6 * 7";
+    try testing.expectEqual(@as(i32, 0), rt_session_execute(handle, source.ptr, source.len));
+    try testing.expectEqual(@as(u32, 2), rt_session_result_type(handle));
+    try testing.expectEqual(@as(f64, 42), rt_session_number(handle));
+}
+
+test "session does not silently ignore parsed declaration attributes" {
+    const handle = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(handle);
+    for ([_][]const u8{
+        "global<const> *",
+        "local x<const> = 1",
+        "local t = {}; function t.f() end",
+        "local function f(...args) end",
+        "return function(...args) end",
+        "for k in next, {} do end",
+        "goto finish; ::finish::",
+    }) |source| {
+        try testing.expectEqual(@as(i32, 1), rt_session_execute(handle, source.ptr, source.len));
+        try testing.expect(mem.indexOf(u8, mem.span(rt_session_error(handle)), "unsupported") != null);
+    }
+}
+
+test "session propagates native call errors before evaluating outer calls" {
+    const handle = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(handle);
+    const source = "assert(error('original'))";
+    try testing.expectEqual(@as(i32, 1), rt_session_execute(handle, source.ptr, source.len));
+    try testing.expectEqualStrings("original", mem.span(rt_session_error(handle)));
+    const protected = "return pcall(function() error('expected') end)";
+    try testing.expectEqual(@as(i32, 0), rt_session_execute(handle, protected.ptr, protected.len));
+    try testing.expectEqual(false, rt_session_boolean(handle));
+}
+
+test "equality compares values and object identity rather than tags" {
+    var result = nilV();
+    const yes = Value{ .type = .boolean, .payload = .{ .b = true } };
+    const no = Value{ .type = .boolean, .payload = .{ .b = false } };
+    lualike_eq(null, &result, &yes, &no);
+    try testing.expect(!result.payload.b);
+    const one = Value{ .type = .number, .payload = .{ .n = 1 } };
+    const two = Value{ .type = .number, .payload = .{ .n = 2 } };
+    lualike_rawequal(&result, &one, &two);
+    try testing.expect(!result.payload.b);
+    const nan = Value{ .type = .number, .payload = .{ .n = std.math.nan(f64) } };
+    try testing.expect(!rawEqual(&nan, &nan));
+
+    var left = nilV();
+    var right = nilV();
+    defer release(left);
+    defer release(right);
+    lualike_pushcstring(&left, null, @ptrCast(@constCast("same")));
+    lualike_pushcstring(&right, null, @ptrCast(@constCast("different")));
+    try testing.expect(!rawEqual(&left, &right));
+    lualike_pushcstring(&right, null, @ptrCast(@constCast("same")));
+    try testing.expect(rawEqual(&left, &right));
+    lualike_newtable(&left);
+    lualike_newtable(&right);
+    try testing.expect(!rawEqual(&left, &right));
+    var alias = nilV();
+    defer release(alias);
+    lualike_copy(&alias, &left);
+    try testing.expect(rawEqual(&left, &alias));
+}
+
+test "copy retains a nested source before releasing its owning table" {
+    var root = nilV();
+    var child = nilV();
+    defer release(root);
+    lualike_newtable(&root);
+    lualike_pushcstring(&child, null, @ptrCast(@constCast("payload")));
+    lualike_setfield_c(null, &root, @ptrCast(@constCast("key")), &child);
+    lualike_release(&child);
+    const table: *Table = @ptrFromInt(root.payload.t);
+    lualike_copy(&root, table.map.getPtr("key").?);
+    try testing.expectEqualStrings("payload", root.payload.s.?.data[0..root.payload.s.?.len]);
+    try testing.expectEqual(@as(u32, 1), root.payload.s.?.refcount);
+}
+
+test "table assignment supports an aliased source entry" {
+    var root = nilV();
+    var child = nilV();
+    var key = nilV();
+    defer release(root);
+    defer release(key);
+    lualike_newtable(&root);
+    lualike_pushcstring(&child, null, @ptrCast(@constCast("payload")));
+    lualike_pushcstring(&key, null, @ptrCast(@constCast("key")));
+    lualike_settable(null, &root, &key, &child);
+    lualike_release(&child);
+    const table: *Table = @ptrFromInt(root.payload.t);
+    lualike_settable(null, &root, &key, table.map.getPtr("key").?);
+    const value = table.map.get("key").?;
+    try testing.expectEqualStrings("payload", value.payload.s.?.data[0..value.payload.s.?.len]);
+    try testing.expectEqual(@as(u32, 1), value.payload.s.?.refcount);
+}
+
+test "session executes long-bracket strings" {
+    const handle = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(handle);
+    const source = "return [=[\r\nfirst\r\nsecond]=]";
+    try testing.expectEqual(@as(i32, 0), rt_session_execute(handle, source.ptr, source.len));
+    const text = rt_session_string(handle).?;
+    try testing.expectEqualStrings("first\nsecond", text[0..rt_session_string_length(handle)]);
+}
+
+test "session retains globals and closures across executions" {
+    const handle = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(handle);
+    const define = "function later() return 42 end";
+    try testing.expectEqual(@as(i32, 0), rt_session_execute(handle, define.ptr, define.len));
+    const invoke = "return later()";
+    try testing.expectEqual(@as(i32, 0), rt_session_execute(handle, invoke.ptr, invoke.len));
+    try testing.expectEqual(@as(f64, 42), rt_session_number(handle));
+}
+
+test "session preserves globals between numeric loop chunks" {
+    const handle = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(handle);
+    const first = "counter = 0; for i = 1, 3 do counter = counter + i end; return counter";
+    try testing.expectEqual(@as(i32, 0), rt_session_execute(handle, first.ptr, first.len));
+    try testing.expectEqual(@as(f64, 6), rt_session_number(handle));
+    const second = "counter = counter + 1; return counter";
+    try testing.expectEqual(@as(i32, 0), rt_session_execute(handle, second.ptr, second.len));
+    try testing.expectEqual(@as(f64, 7), rt_session_number(handle));
+}
+
+test "session reports parse errors and remains usable" {
+    const handle = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(handle);
+    const invalid = "return (";
+    try testing.expectEqual(@as(i32, 1), rt_session_execute(handle, invalid.ptr, invalid.len));
+    try testing.expect(rt_session_error(handle)[0] != 0);
+    const valid = "return true";
+    try testing.expectEqual(@as(i32, 0), rt_session_execute(handle, valid.ptr, valid.len));
+    try testing.expectEqual(@as(u32, 1), rt_session_result_type(handle));
+    try testing.expect(rt_session_boolean(handle));
+}
+
+test "session copies returned strings and rejects compound results" {
+    const handle = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(handle);
+    const text = "return 'persist'";
+    try testing.expectEqual(@as(i32, 0), rt_session_execute(handle, text.ptr, text.len));
+    const data = rt_session_string(handle).?;
+    try testing.expectEqualStrings("persist", data[0..rt_session_string_length(handle)]);
+    const compound = "return {}";
+    try testing.expectEqual(@as(i32, 2), rt_session_execute(handle, compound.ptr, compound.len));
+}
+
+test "session supports repeated execution and closure cleanup" {
+    var iteration: usize = 0;
+    while (iteration < 80) : (iteration += 1) {
+        const handle = rt_session_create() orelse return error.OutOfMemory;
+        const define = "function later() return 9 end";
+        try testing.expectEqual(@as(i32, 0), rt_session_execute(handle, define.ptr, define.len));
+        const invoke = "return later()";
+        try testing.expectEqual(@as(i32, 0), rt_session_execute(handle, invoke.ptr, invoke.len));
+        try testing.expectEqual(@as(f64, 9), rt_session_number(handle));
+        rt_session_destroy(handle);
+    }
+}
 
 // Test that lualike_newstate creates a valid state and lualike_freestate cleans it up
 test "state lifecycle" {
@@ -3286,9 +2621,9 @@ test "table — overwrite" {
 
 test "for loop — iterations count" {
     var r: [5]Value = @splat(nilV());
-    r[1].payload.n = 1;   // start
-    r[2].payload.n = 5;   // limit
-    r[3].payload.n = 1;   // step
+    r[1].payload.n = 1; // start
+    r[2].payload.n = 5; // limit
+    r[3].payload.n = 1; // step
     _ = lualike_forprep(&r, 1);
     var count: i32 = 0;
     while (lualike_forloop(&r, 1) != 0) {
@@ -3312,7 +2647,7 @@ test "call native function via lualike_call" {
     const L = lualike_newstate() orelse return error.NoState;
     defer lualike_freestate(L);
     var fn_val: Value = undefined;
-    lualike_pushcfunction(&fn_val, @intFromPtr(&stdType), @ptrCast(@constCast("type")));
+    lualike_pushcfunction(&fn_val, @intFromPtr(&base_lib.stdType), @ptrCast(@constCast("type")));
     defer release(fn_val);
     var args: [1]Value = undefined;
     lualike_pushnumber(&args[0], 42);
@@ -3346,7 +2681,7 @@ test "load — return expression" {
     fn_args[0] = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = src_str } };
     var r: [1]Value = @splat(nilV());
     var nr: i32 = 0;
-    stdLoad(L, &fn_args, 1, &r, 1, &nr);
+    base_lib.stdLoad(L, &fn_args, 1, &r, 1, &nr);
     try testing.expectEqual(@as(i32, 1), nr);
     try testing.expect(r[0].type == .interpreted);
 
@@ -3366,7 +2701,7 @@ test "load — arithmetic" {
     var fn_args: [1]Value = .{Value{ .type = .string, ._pad = undefined, .payload = .{ .s = src_str } }};
     var r: [1]Value = @splat(nilV());
     var nr: i32 = 0;
-    stdLoad(L, &fn_args, 1, &r, 1, &nr);
+    base_lib.stdLoad(L, &fn_args, 1, &r, 1, &nr);
     try testing.expectEqual(@as(i32, 1), nr);
 
     var call_result: [1]Value = @splat(nilV());
@@ -3384,7 +2719,7 @@ test "load — if statement" {
     var fn_args: [1]Value = .{Value{ .type = .string, ._pad = undefined, .payload = .{ .s = src_str } }};
     var r: [1]Value = @splat(nilV());
     var nr: i32 = 0;
-    stdLoad(L, &fn_args, 1, &r, 1, &nr);
+    base_lib.stdLoad(L, &fn_args, 1, &r, 1, &nr);
     try testing.expectEqual(@as(i32, 1), nr);
 
     var call_result: [1]Value = @splat(nilV());
@@ -3402,7 +2737,7 @@ test "load — local variables" {
     var fn_args: [1]Value = .{Value{ .type = .string, ._pad = undefined, .payload = .{ .s = src_str } }};
     var r: [1]Value = @splat(nilV());
     var nr: i32 = 0;
-    stdLoad(L, &fn_args, 1, &r, 1, &nr);
+    base_lib.stdLoad(L, &fn_args, 1, &r, 1, &nr);
     try testing.expectEqual(@as(i32, 1), nr);
 
     var call_result: [1]Value = @splat(nilV());
@@ -3420,7 +2755,7 @@ test "load — while loop" {
     var fn_args: [1]Value = .{Value{ .type = .string, ._pad = undefined, .payload = .{ .s = src_str } }};
     var r: [1]Value = @splat(nilV());
     var nr: i32 = 0;
-    stdLoad(L, &fn_args, 1, &r, 1, &nr);
+    base_lib.stdLoad(L, &fn_args, 1, &r, 1, &nr);
     try testing.expectEqual(@as(i32, 1), nr);
 
     var call_result: [1]Value = @splat(nilV());
@@ -3438,7 +2773,7 @@ test "load — table constructor" {
     var fn_args: [1]Value = .{Value{ .type = .string, ._pad = undefined, .payload = .{ .s = src_str } }};
     var r: [1]Value = @splat(nilV());
     var nr: i32 = 0;
-    stdLoad(L, &fn_args, 1, &r, 1, &nr);
+    base_lib.stdLoad(L, &fn_args, 1, &r, 1, &nr);
     try testing.expectEqual(@as(i32, 1), nr);
 
     var call_result: [1]Value = @splat(nilV());
@@ -3455,7 +2790,7 @@ test "load — print call" {
     var fn_args: [1]Value = .{Value{ .type = .string, ._pad = undefined, .payload = .{ .s = src_str } }};
     var r: [1]Value = @splat(nilV());
     var nr: i32 = 0;
-    stdLoad(L, &fn_args, 1, &r, 1, &nr);
+    base_lib.stdLoad(L, &fn_args, 1, &r, 1, &nr);
     try testing.expectEqual(@as(i32, 1), nr);
 
     var call_result: [1]Value = @splat(nilV());
@@ -3473,7 +2808,7 @@ test "load — generic for pairs" {
     var fn_args: [1]Value = .{Value{ .type = .string, ._pad = undefined, .payload = .{ .s = src_str } }};
     var r: [1]Value = @splat(nilV());
     var nr: i32 = 0;
-    stdLoad(L, &fn_args, 1, &r, 1, &nr);
+    base_lib.stdLoad(L, &fn_args, 1, &r, 1, &nr);
     try testing.expectEqual(@as(i32, 1), nr);
     try testing.expect(r[0].type == .interpreted);
 
@@ -3492,7 +2827,7 @@ test "load — string.gmatch" {
     var fn_args: [1]Value = .{Value{ .type = .string, ._pad = undefined, .payload = .{ .s = src_str } }};
     var r: [1]Value = @splat(nilV());
     var nr: i32 = 0;
-    stdLoad(L, &fn_args, 1, &r, 1, &nr);
+    base_lib.stdLoad(L, &fn_args, 1, &r, 1, &nr);
     try testing.expectEqual(@as(i32, 1), nr);
 
     var call_result: [1]Value = @splat(nilV());

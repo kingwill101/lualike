@@ -18,18 +18,70 @@ const AllocError = std.mem.Allocator.Error;
 // ===========================================================================
 
 pub const TokenType = enum(u8) {
-    eof, name, number, string, integer,
-    and_kw, break_kw, do_kw, else_kw, elseif_kw, end_kw,
-    false_kw, for_kw, function_kw, goto_kw, if_kw, in_kw,
-    local_kw, nil_kw, not_kw, or_kw, repeat_kw, return_kw,
-    then_kw, true_kw, until_kw, while_kw,
-    plus, minus, star, slash, caret, percent, hash,
-    lt, gt, eq, le, ge, ne, amp, pipe, tilde, lshift, rshift,
-    slash_slash, assign, lparen, rparen, lbrac, rbrac,
-    lbrace, rbrace, semicolon, colon, comma, dot, dotdot, dotdotdot,
+    eof,
+    name,
+    number,
+    string,
+    integer,
+    and_kw,
+    break_kw,
+    do_kw,
+    else_kw,
+    elseif_kw,
+    end_kw,
+    false_kw,
+    for_kw,
+    function_kw,
+    global_kw,
+    goto_kw,
+    if_kw,
+    in_kw,
+    local_kw,
+    nil_kw,
+    not_kw,
+    or_kw,
+    repeat_kw,
+    return_kw,
+    then_kw,
+    true_kw,
+    until_kw,
+    while_kw,
+    plus,
+    minus,
+    star,
+    slash,
+    caret,
+    percent,
+    hash,
+    lt,
+    gt,
+    eq,
+    le,
+    ge,
+    ne,
+    amp,
+    pipe,
+    tilde,
+    lshift,
+    rshift,
+    slash_slash,
+    assign,
+    lparen,
+    rparen,
+    lbrac,
+    rbrac,
+    lbrace,
+    rbrace,
+    semicolon,
+    colon,
+    double_colon,
+    comma,
+    dot,
+    dotdot,
+    dotdotdot,
 };
 
-pub const Token = struct { kind: TokenType, start: usize, end: usize, line: u32 };
+pub const Token = struct { kind: TokenType, start: usize, end: usize, line: u32, is_long_string: bool = false };
 
 // ===========================================================================
 // Lexer
@@ -41,29 +93,38 @@ pub const Lexer = struct {
     line: u32 = 1,
     start: usize = 0,
 
-    pub fn init(source: []const u8) Lexer { return .{ .source = source }; }
+    pub fn init(source: []const u8) Lexer {
+        return .{ .source = source };
+    }
 
-    pub fn next(self: *Lexer) (error{UnexpectedChar, UnterminatedString}!Token) {
-        self.skipSpace();
+    pub fn next(self: *Lexer) (error{ UnexpectedChar, UnterminatedString }!Token) {
+        try self.skipSpace();
         self.start = self.pos;
         const prev_line = self.line;
         if (self.pos >= self.source.len) return .{ .kind = .eof, .start = self.start, .end = self.pos, .line = prev_line };
         const c = self.source[self.pos];
-        if (isDigit(c)) return self.readNumber();
+        if (isDigit(c) or (c == '.' and self.pos + 1 < self.source.len and isDigit(self.source[self.pos + 1]))) return self.readNumber();
         if (isAlpha(c) or c == '_') return self.readNameOrKeyword();
         if (c == '\'' or c == '"') return self.readShortString();
+        if (c == '[') {
+            if (longBracketLevel(self.source, self.pos)) |level| return self.readLongString(level);
+        }
         self.pos += 1;
         if (c == '+') return .{ .kind = .plus, .start = self.start, .end = self.pos, .line = prev_line };
         if (c == '-') {
             if (self.pos < self.source.len and self.source[self.pos] == '-') {
-                self.skipComment();
+                self.pos += 1;
+                try self.skipComment();
                 return self.next();
             }
             return .{ .kind = .minus, .start = self.start, .end = self.pos, .line = prev_line };
         }
         if (c == '*') return .{ .kind = .star, .start = self.start, .end = self.pos, .line = prev_line };
         if (c == '/') {
-            if (self.pos < self.source.len and self.source[self.pos] == '/') { self.pos += 1; return .{ .kind = .slash_slash, .start = self.start, .end = self.pos, .line = prev_line }; }
+            if (self.pos < self.source.len and self.source[self.pos] == '/') {
+                self.pos += 1;
+                return .{ .kind = .slash_slash, .start = self.start, .end = self.pos, .line = prev_line };
+            }
             return .{ .kind = .slash, .start = self.start, .end = self.pos, .line = prev_line };
         }
         if (c == '^') return .{ .kind = .caret, .start = self.start, .end = self.pos, .line = prev_line };
@@ -77,32 +138,62 @@ pub const Lexer = struct {
         if (c == '}') return .{ .kind = .rbrace, .start = self.start, .end = self.pos, .line = prev_line };
         if (c == ',') return .{ .kind = .comma, .start = self.start, .end = self.pos, .line = prev_line };
         if (c == ';') return .{ .kind = .semicolon, .start = self.start, .end = self.pos, .line = prev_line };
-        if (c == ':') return .{ .kind = .colon, .start = self.start, .end = self.pos, .line = prev_line };
+        if (c == ':') {
+            if (self.pos < self.source.len and self.source[self.pos] == ':') {
+                self.pos += 1;
+                return .{ .kind = .double_colon, .start = self.start, .end = self.pos, .line = prev_line };
+            }
+            return .{ .kind = .colon, .start = self.start, .end = self.pos, .line = prev_line };
+        }
         if (c == '&') return .{ .kind = .amp, .start = self.start, .end = self.pos, .line = prev_line };
         if (c == '|') return .{ .kind = .pipe, .start = self.start, .end = self.pos, .line = prev_line };
-        if (c == '\n') { self.line += 1; return self.next(); }
+        if (c == '\n') {
+            self.line += 1;
+            return self.next();
+        }
         if (c == '=') {
-            if (self.pos < self.source.len and self.source[self.pos] == '=') { self.pos += 1; return .{ .kind = .eq, .start = self.start, .end = self.pos, .line = prev_line }; }
+            if (self.pos < self.source.len and self.source[self.pos] == '=') {
+                self.pos += 1;
+                return .{ .kind = .eq, .start = self.start, .end = self.pos, .line = prev_line };
+            }
             return .{ .kind = .assign, .start = self.start, .end = self.pos, .line = prev_line };
         }
         if (c == '<') {
-            if (self.pos < self.source.len and self.source[self.pos] == '<') { self.pos += 1; return .{ .kind = .lshift, .start = self.start, .end = self.pos, .line = prev_line }; }
-            if (self.pos < self.source.len and self.source[self.pos] == '=') { self.pos += 1; return .{ .kind = .le, .start = self.start, .end = self.pos, .line = prev_line }; }
+            if (self.pos < self.source.len and self.source[self.pos] == '<') {
+                self.pos += 1;
+                return .{ .kind = .lshift, .start = self.start, .end = self.pos, .line = prev_line };
+            }
+            if (self.pos < self.source.len and self.source[self.pos] == '=') {
+                self.pos += 1;
+                return .{ .kind = .le, .start = self.start, .end = self.pos, .line = prev_line };
+            }
             return .{ .kind = .lt, .start = self.start, .end = self.pos, .line = prev_line };
         }
         if (c == '>') {
-            if (self.pos < self.source.len and self.source[self.pos] == '>') { self.pos += 1; return .{ .kind = .rshift, .start = self.start, .end = self.pos, .line = prev_line }; }
-            if (self.pos < self.source.len and self.source[self.pos] == '=') { self.pos += 1; return .{ .kind = .ge, .start = self.start, .end = self.pos, .line = prev_line }; }
+            if (self.pos < self.source.len and self.source[self.pos] == '>') {
+                self.pos += 1;
+                return .{ .kind = .rshift, .start = self.start, .end = self.pos, .line = prev_line };
+            }
+            if (self.pos < self.source.len and self.source[self.pos] == '=') {
+                self.pos += 1;
+                return .{ .kind = .ge, .start = self.start, .end = self.pos, .line = prev_line };
+            }
             return .{ .kind = .gt, .start = self.start, .end = self.pos, .line = prev_line };
         }
         if (c == '~') {
-            if (self.pos < self.source.len and self.source[self.pos] == '=') { self.pos += 1; return .{ .kind = .ne, .start = self.start, .end = self.pos, .line = prev_line }; }
+            if (self.pos < self.source.len and self.source[self.pos] == '=') {
+                self.pos += 1;
+                return .{ .kind = .ne, .start = self.start, .end = self.pos, .line = prev_line };
+            }
             return .{ .kind = .tilde, .start = self.start, .end = self.pos, .line = prev_line };
         }
         if (c == '.') {
             if (self.pos < self.source.len and self.source[self.pos] == '.') {
                 self.pos += 1;
-                if (self.pos < self.source.len and self.source[self.pos] == '.') { self.pos += 1; return .{ .kind = .dotdotdot, .start = self.start, .end = self.pos, .line = prev_line }; }
+                if (self.pos < self.source.len and self.source[self.pos] == '.') {
+                    self.pos += 1;
+                    return .{ .kind = .dotdotdot, .start = self.start, .end = self.pos, .line = prev_line };
+                }
                 return .{ .kind = .dotdot, .start = self.start, .end = self.pos, .line = prev_line };
             }
             if (self.pos < self.source.len and isDigit(self.source[self.pos])) return self.readNumber();
@@ -111,62 +202,110 @@ pub const Lexer = struct {
         return error.UnexpectedChar;
     }
 
-    fn skipSpace(self: *Lexer) void {
+    fn skipSpace(self: *Lexer) error{UnterminatedString}!void {
         while (self.pos < self.source.len) {
             const c = self.source[self.pos];
-            if (c == ' ' or c == '\t' or c == '\r') { self.pos += 1; }
-            else if (c == '\n') { self.line += 1; self.pos += 1; }
-            else if (c == '-' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '-') {
+            if (c == ' ' or c == '\t' or c == '\r') {
+                self.pos += 1;
+            } else if (c == '\n') {
+                self.line += 1;
+                self.pos += 1;
+            } else if (c == '-' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '-') {
                 self.pos += 2;
-                if (self.pos + 1 < self.source.len and self.source[self.pos] == '[' and self.source[self.pos + 1] == '[') {
-                    self.pos += 2;
-                    while (self.pos + 1 < self.source.len) {
-                        if (self.source[self.pos] == ']' and self.source[self.pos + 1] == ']') { self.pos += 2; break; }
-                        if (self.source[self.pos] == '\n') self.line += 1;
-                        self.pos += 1;
-                    }
-                } else {
-                    while (self.pos < self.source.len and self.source[self.pos] != '\n') self.pos += 1;
-                }
+                try self.skipComment();
             } else break;
         }
     }
 
-    fn skipComment(self: *Lexer) void {
-        if (self.pos + 1 < self.source.len and self.source[self.pos] == '[' and self.source[self.pos + 1] == '[') {
-            self.pos += 2;
-            while (self.pos + 1 < self.source.len) {
-                if (self.source[self.pos] == ']' and self.source[self.pos + 1] == ']') { self.pos += 2; return; }
-                if (self.source[self.pos] == '\n') self.line += 1;
-                self.pos += 1;
-            }
+    fn skipComment(self: *Lexer) error{UnterminatedString}!void {
+        if (longBracketLevel(self.source, self.pos)) |level| {
+            self.pos += level + 2;
+            _ = try self.scanLongBracket(level);
         } else {
             while (self.pos < self.source.len and self.source[self.pos] != '\n') self.pos += 1;
         }
     }
 
-    fn readNumber(self: *Lexer) (error{}!Token) {
-        const prev = self.line;
-        if (self.source[self.pos] == '0' and self.pos + 1 < self.source.len and (self.source[self.pos + 1] == 'x' or self.source[self.pos + 1] == 'X')) {
-            self.pos += 2;
-            while (self.pos < self.source.len and isHexDigit(self.source[self.pos])) self.pos += 1;
-            return .{ .kind = .integer, .start = self.start, .end = self.pos, .line = prev };
-        }
-        var is_float = false;
+    fn scanLongBracket(self: *Lexer, level: usize) error{UnterminatedString}!usize {
         while (self.pos < self.source.len) {
-            const c = self.source[self.pos];
-            if (isDigit(c)) {
-                self.pos += 1;
-            } else if (c == '.' and !is_float) {
-                is_float = true; self.pos += 1;
-            } else if (c == 'e' or c == 'E') {
-                is_float = true; self.pos += 1;
-                if (self.pos < self.source.len and (self.source[self.pos] == '+' or self.source[self.pos] == '-')) self.pos += 1;
-            } else {
-                break;
+            if (longCloseAt(self.source, self.pos, level)) {
+                const content_end = self.pos;
+                self.pos += level + 2;
+                return content_end;
             }
+            if (self.source[self.pos] == '\n' or self.source[self.pos] == '\r') {
+                const newline = self.source[self.pos];
+                self.line += 1;
+                self.pos += 1;
+                if (self.pos < self.source.len and self.source[self.pos] != newline and
+                    (self.source[self.pos] == '\n' or self.source[self.pos] == '\r')) self.pos += 1;
+                continue;
+            }
+            self.pos += 1;
         }
-        return .{ .kind = if (is_float) .number else .integer, .start = self.start, .end = self.pos, .line = prev };
+        return error.UnterminatedString;
+    }
+
+    fn readLongString(self: *Lexer, level: usize) error{UnterminatedString}!Token {
+        const prev = self.line;
+        self.pos += level + 2;
+        var content_start = self.pos;
+        if (content_start < self.source.len and (self.source[content_start] == '\n' or self.source[content_start] == '\r')) {
+            const newline = self.source[content_start];
+            content_start += 1;
+            if (content_start < self.source.len and self.source[content_start] != newline and
+                (self.source[content_start] == '\n' or self.source[content_start] == '\r')) content_start += 1;
+            self.line += 1;
+        }
+        self.pos = content_start;
+        const content_end = try self.scanLongBracket(level);
+        return .{ .kind = .string, .start = content_start, .end = content_end, .line = prev, .is_long_string = true };
+    }
+
+    fn readNumber(self: *Lexer) (error{UnexpectedChar}!Token) {
+        const prev = self.line;
+        const hex = self.source[self.pos] == '0' and self.pos + 1 < self.source.len and (self.source[self.pos + 1] == 'x' or self.source[self.pos + 1] == 'X');
+        if (hex) {
+            self.pos += 2;
+            var digits: usize = 0;
+            while (self.pos < self.source.len and isHexDigit(self.source[self.pos])) : (self.pos += 1) digits += 1;
+            var float = false;
+            if (self.pos < self.source.len and self.source[self.pos] == '.') {
+                if (self.pos + 1 < self.source.len and self.source[self.pos + 1] == '.') return error.UnexpectedChar;
+                float = true;
+                self.pos += 1;
+                while (self.pos < self.source.len and isHexDigit(self.source[self.pos])) : (self.pos += 1) digits += 1;
+            }
+            if (digits == 0) return error.UnexpectedChar;
+            if (self.pos < self.source.len and (self.source[self.pos] == 'p' or self.source[self.pos] == 'P')) {
+                float = true;
+                self.pos += 1;
+                if (self.pos < self.source.len and (self.source[self.pos] == '+' or self.source[self.pos] == '-')) self.pos += 1;
+                const exp_start = self.pos;
+                while (self.pos < self.source.len and isDigit(self.source[self.pos])) self.pos += 1;
+                if (exp_start == self.pos) return error.UnexpectedChar;
+            }
+            if (self.pos + 1 < self.source.len and self.source[self.pos] == '.' and self.source[self.pos + 1] == '.') return error.UnexpectedChar;
+            return .{ .kind = if (float) .number else .integer, .start = self.start, .end = self.pos, .line = prev };
+        }
+        var float = self.source[self.pos] == '.';
+        if (float) self.pos += 1;
+        while (self.pos < self.source.len and isDigit(self.source[self.pos])) self.pos += 1;
+        if (!float and self.pos < self.source.len and self.source[self.pos] == '.' and !(self.pos + 1 < self.source.len and self.source[self.pos + 1] == '.')) {
+            float = true;
+            self.pos += 1;
+            while (self.pos < self.source.len and isDigit(self.source[self.pos])) self.pos += 1;
+        }
+        if (self.pos < self.source.len and (self.source[self.pos] == 'e' or self.source[self.pos] == 'E')) {
+            float = true;
+            self.pos += 1;
+            if (self.pos < self.source.len and (self.source[self.pos] == '+' or self.source[self.pos] == '-')) self.pos += 1;
+            const exp_start = self.pos;
+            while (self.pos < self.source.len and isDigit(self.source[self.pos])) self.pos += 1;
+            if (exp_start == self.pos) return error.UnexpectedChar;
+        }
+        if (self.pos + 1 < self.source.len and self.source[self.pos] == '.' and self.source[self.pos + 1] == '.') return error.UnexpectedChar;
+        return .{ .kind = if (float) .number else .integer, .start = self.start, .end = self.pos, .line = prev };
     }
 
     fn readNameOrKeyword(self: *Lexer) Token {
@@ -181,20 +320,77 @@ pub const Lexer = struct {
         const prev = self.line;
         self.pos += 1;
         while (self.pos < self.source.len) {
-            if (self.source[self.pos] == '\\') { self.pos += 1; if (self.pos < self.source.len) { if (self.source[self.pos] == '\n') self.line += 1; self.pos += 1; } }
-            else if (self.source[self.pos] == quote) { self.pos += 1; return .{ .kind = .string, .start = self.start, .end = self.pos, .line = prev }; }
-            else { if (self.source[self.pos] == '\n') self.line += 1; self.pos += 1; }
+            if (self.source[self.pos] == '\\') {
+                self.pos += 1;
+                if (self.pos < self.source.len) {
+                    if (self.source[self.pos] == '\n') self.line += 1;
+                    self.pos += 1;
+                }
+            } else if (self.source[self.pos] == quote) {
+                self.pos += 1;
+                return .{ .kind = .string, .start = self.start, .end = self.pos, .line = prev };
+            } else {
+                if (self.source[self.pos] == '\n') self.line += 1;
+                self.pos += 1;
+            }
         }
         return error.UnterminatedString;
     }
 
-    pub fn slice(self: *Lexer, token: Token) []const u8 { return self.source[token.start..token.end]; }
+    pub fn slice(self: *Lexer, token: Token) []const u8 {
+        return self.source[token.start..token.end];
+    }
 };
 
-fn isDigit(c: u8) bool { return c >= '0' and c <= '9'; }
-fn isAlpha(c: u8) bool { return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z'); }
-fn isAlphaNum(c: u8) bool { return isDigit(c) or isAlpha(c); }
-fn isHexDigit(c: u8) bool { return isDigit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F'); }
+fn longBracketLevel(source: []const u8, start: usize) ?usize {
+    if (start >= source.len or source[start] != '[') return null;
+    var i = start + 1;
+    while (i < source.len and source[i] == '=') : (i += 1) {}
+    if (i < source.len and source[i] == '[') return i - start - 1;
+    return null;
+}
+
+fn longCloseAt(source: []const u8, start: usize, level: usize) bool {
+    if (start >= source.len or source[start] != ']') return false;
+    var i = start + 1;
+    var count: usize = 0;
+    while (i < source.len and source[i] == '=' and count < level) : (i += 1) count += 1;
+    return count == level and i < source.len and source[i] == ']';
+}
+
+fn isDigit(c: u8) bool {
+    return c >= '0' and c <= '9';
+}
+fn isAlpha(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z');
+}
+fn isAlphaNum(c: u8) bool {
+    return isDigit(c) or isAlpha(c);
+}
+fn isHexDigit(c: u8) bool {
+    return isDigit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
+}
+
+fn parseLuaFloat(text: []const u8) error{InvalidNumber}!f64 {
+    if (text.len < 2 or text[0] != '0' or (text[1] != 'x' and text[1] != 'X'))
+        return std.fmt.parseFloat(f64, text) catch error.InvalidNumber;
+    var i: usize = 2;
+    var value: f64 = 0;
+    while (i < text.len and text[i] != '.' and text[i] != 'p' and text[i] != 'P') : (i += 1) {
+        value = value * 16 + @as(f64, @floatFromInt(std.fmt.charToDigit(text[i], 16) catch return error.InvalidNumber));
+    }
+    if (i < text.len and text[i] == '.') {
+        i += 1;
+        var place: f64 = 1.0 / 16.0;
+        while (i < text.len and text[i] != 'p' and text[i] != 'P') : (i += 1) {
+            value += @as(f64, @floatFromInt(std.fmt.charToDigit(text[i], 16) catch return error.InvalidNumber)) * place;
+            place /= 16.0;
+        }
+    }
+    if (i >= text.len or (text[i] != 'p' and text[i] != 'P')) return value;
+    const exponent = std.fmt.parseInt(i32, text[i + 1 ..], 10) catch return error.InvalidNumber;
+    return value * std.math.pow(f64, 2.0, @floatFromInt(exponent));
+}
 
 fn kwType(name: []const u8) ?TokenType {
     if (name.len == 2) {
@@ -217,6 +413,7 @@ fn kwType(name: []const u8) ?TokenType {
         if (mem.eql(u8, name, "goto")) return .goto_kw;
     }
     if (name.len == 6) {
+        if (mem.eql(u8, name, "global")) return .global_kw;
         if (mem.eql(u8, name, "elseif")) return .elseif_kw;
         if (mem.eql(u8, name, "repeat")) return .repeat_kw;
         if (mem.eql(u8, name, "return")) return .return_kw;
@@ -240,11 +437,27 @@ fn kwType(name: []const u8) ?TokenType {
 
 pub const UnOp = enum { minus, not_op, len, bnot };
 pub const BinOp = enum {
-    add, sub, mul, div, mod, pow, idiv,
-    band, bor, bxor, shl, shr,
+    add,
+    sub,
+    mul,
+    div,
+    mod,
+    pow,
+    idiv,
+    band,
+    bor,
+    bxor,
+    shl,
+    shr,
     concat,
-    lt, gt, le, ge, eq, ne,
-    and_op, or_op,
+    lt,
+    gt,
+    le,
+    ge,
+    eq,
+    ne,
+    and_op,
+    or_op,
 };
 
 /// Expression node — allocated via Parser arena.
@@ -254,6 +467,7 @@ pub const Exp = union(enum) {
     number_literal: f64,
     integer_literal: i64,
     string_literal: []const u8,
+    vararg,
     var_name: []const u8,
     unop: struct { op: UnOp, rhs: *Exp },
     binop: struct { op: BinOp, lhs: *Exp, rhs: *Exp },
@@ -263,31 +477,51 @@ pub const Exp = union(enum) {
     index: struct { obj: *Exp, key: *Exp },
     dot: struct { obj: *Exp, key: []const u8 },
     method_call: struct { obj: *Exp, method: []const u8, args: []*Exp },
-    function: struct { params: [][]const u8, body: []*Stat },
+    function: struct { params: [][]const u8, is_vararg: bool, body: []*Stat, vararg_name: ?[]const u8 = null },
 };
+
+pub const Attribute = enum { none, constant, close };
 
 /// Statement node — allocated via Parser arena.
 pub const Stat = union(enum) {
     assign: struct { vars: []*Exp, vals: []*Exp },
-    local_assign: struct { names: [][]const u8, vals: []*Exp },
+    local_assign: struct { names: [][]const u8, vals: []*Exp, attributes: []Attribute = &.{} },
+    global_decl: struct {
+        default_attribute: Attribute,
+        is_wildcard: bool,
+        names: [][]const u8,
+        attributes: []Attribute,
+        vals: []*Exp,
+    },
     expr_call: *Exp,
     block: []*Stat,
     if_stmt: struct { cond: *Exp, then_block: []*Stat, else_block: ?[]*Stat },
     while_stmt: struct { cond: *Exp, body: []*Stat },
     repeat_stmt: struct { body: []*Stat, cond: *Exp },
     for_stmt: struct { var_name: []const u8, start: *Exp, end: *Exp, step: ?*Exp, body: []*Stat },
-    foreach_stmt: struct { iter_vars: [][]const u8, iter: *Exp, body: []*Stat },
+    foreach_stmt: struct { iter_vars: [][]const u8, iter_exprs: []*Exp, body: []*Stat },
     ret_stmt: struct { vals: []*Exp },
     break_stmt,
-    func_def: struct { name: []const u8, params: [][]const u8, body: []*Stat },
-    local_func_def: struct { name: []const u8, params: [][]const u8, body: []*Stat },
+    goto_stmt: []const u8,
+    label_stmt: []const u8,
+    func_def: struct {
+        name: []const u8,
+        name_fields: [][]const u8 = &.{},
+        method_name: ?[]const u8 = null,
+        params: [][]const u8,
+        is_vararg: bool,
+        vararg_name: ?[]const u8 = null,
+        body: []*Stat,
+        explicit_global: bool = false,
+    },
+    local_func_def: struct { name: []const u8, params: [][]const u8, is_vararg: bool, body: []*Stat, vararg_name: ?[]const u8 = null },
 };
 
 /// A parsed chunk (top-level block of statements).
 pub const Chunk = struct { stats: []*Stat };
 
 // Parser error set — explicit to break mutual-recursion inference loops.
-const PErr = AllocError || error{ParseError, UnexpectedChar, UnterminatedString};
+const PErr = AllocError || error{ ParseError, UnexpectedChar, UnterminatedString };
 
 // ===========================================================================
 // Parser
@@ -300,6 +534,7 @@ pub const Parser = struct {
     peek_tok: Token = undefined,
     has_peek: bool = false,
     is_at_end: bool = false,
+    vararg_allowed: bool = true,
 
     pub fn init(source: []const u8) Parser {
         return Parser{
@@ -314,7 +549,7 @@ pub const Parser = struct {
 
     // -------- token helpers --------
 
-    fn nextT(self: *Parser) (error{UnterminatedString, UnexpectedChar}!Token) {
+    fn nextT(self: *Parser) (error{ UnterminatedString, UnexpectedChar }!Token) {
         if (self.is_at_end) return .{ .kind = .eof, .start = self.lexer.pos, .end = self.lexer.pos, .line = self.lexer.line };
         if (self.has_peek) {
             self.has_peek = false;
@@ -325,7 +560,7 @@ pub const Parser = struct {
         return self.tok;
     }
 
-    fn peekT(self: *Parser) (error{UnterminatedString, UnexpectedChar}!Token) {
+    fn peekT(self: *Parser) (error{ UnterminatedString, UnexpectedChar }!Token) {
         if (self.is_at_end) return .{ .kind = .eof, .start = self.lexer.pos, .end = self.lexer.pos, .line = self.lexer.line };
         if (!self.has_peek) {
             self.peek_tok = try self.lexer.next();
@@ -338,6 +573,30 @@ pub const Parser = struct {
     fn expect(self: *Parser, kind: TokenType) PErr!void {
         const t = try self.nextT();
         if (t.kind != kind) return error.ParseError;
+    }
+
+    fn stringValue(self: *Parser, token: Token) AllocError![]const u8 {
+        var raw = self.lexer.slice(token);
+        const is_short = !token.is_long_string;
+        if (is_short and raw.len >= 2) raw = raw[1 .. raw.len - 1];
+        var out = try self.arena.allocator().alloc(u8, raw.len);
+        var len: usize = 0;
+        var i: usize = 0;
+        while (i < raw.len) : (i += 1) {
+            if (raw[i] == '\r') {
+                out[len] = '\n';
+                len += 1;
+                if (i + 1 < raw.len and raw[i + 1] == '\n') i += 1;
+            } else if (raw[i] == '\n') {
+                out[len] = '\n';
+                len += 1;
+                if (i + 1 < raw.len and raw[i + 1] == '\r') i += 1;
+            } else {
+                out[len] = raw[i];
+                len += 1;
+            }
+        }
+        return out[0..len];
     }
 
     fn tryConsume(self: *Parser, kind: TokenType) bool {
@@ -399,11 +658,17 @@ pub const Parser = struct {
         while (true) {
             const t = try self.peekT();
             if (t.kind == .eof) break;
+            if (t.kind == .semicolon) {
+                _ = try self.nextT();
+                continue;
+            }
             if (t.kind == .return_kw) {
-                buf[len] = try self.parseReturn(); len += 1;
+                buf[len] = try self.parseReturn();
+                len += 1;
                 break;
             }
-            buf[len] = try self.parseStat(); len += 1;
+            buf[len] = try self.parseStat();
+            len += 1;
         }
         return Chunk{ .stats = try self.allocStats(buf[0..len]) };
     }
@@ -418,8 +683,11 @@ pub const Parser = struct {
             .repeat_kw => self.parseRepeat(),
             .for_kw => self.parseFor(),
             .local_kw => self.parseLocal(),
+            .global_kw => self.parseGlobal(),
             .function_kw => self.parseTopFuncDef(),
             .break_kw => self.parseBreak(),
+            .goto_kw => self.parseGoto(),
+            .double_colon => self.parseLabel(),
             .do_kw => self.parseDoBlock(),
             .return_kw => self.parseReturn(),
             .semicolon => blk: {
@@ -446,43 +714,36 @@ pub const Parser = struct {
         while (true) {
             const t = try self.peekT();
             if (isBlockEnd(t.kind)) break;
-            buf[len] = try self.parseStat(); len += 1;
+            if (t.kind == .semicolon) {
+                _ = try self.nextT();
+                continue;
+            }
+            buf[len] = try self.parseStat();
+            len += 1;
         }
         return self.allocStats(buf[0..len]);
     }
 
     fn parseIf(self: *Parser) PErr!*Stat {
         _ = try self.nextT();
+        const statement = try self.parseIfBranch();
+        try self.expect(.end_kw);
+        return statement;
+    }
+
+    // `if` and every `elseif` share a condition/body rule. Only the outer
+    // statement consumes `end`, regardless of the number of branches.
+    fn parseIfBranch(self: *Parser) PErr!*Stat {
         const cond = try self.parseExp();
         try self.expect(.then_kw);
         const then_block = try self.parseBlock();
         var else_block: ?[]*Stat = null;
         if (self.tryConsume(.elseif_kw)) {
-            const elseif_cond = try self.parseExp();
-            try self.expect(.then_kw);
-            const elseif_then = try self.parseBlock();
-            if (self.tryConsume(.else_kw)) {
-                const else_body = try self.parseBlock();
-                try self.expect(.end_kw);
-                const inner = try self.allocStat(Stat{
-                    .if_stmt = .{ .cond = elseif_cond, .then_block = elseif_then, .else_block = else_body },
-                });
-                else_block = try self.allocStats(&[_]*Stat{inner});
-            } else {
-                try self.expect(.end_kw);
-                const inner = try self.allocStat(Stat{
-                    .if_stmt = .{ .cond = elseif_cond, .then_block = elseif_then, .else_block = null },
-                });
-                else_block = try self.allocStats(&[_]*Stat{inner});
-            }
-            return self.allocStat(Stat{
-                .if_stmt = .{ .cond = cond, .then_block = then_block, .else_block = else_block },
-            });
-        }
-        if (self.tryConsume(.else_kw)) {
+            const branch = try self.parseIfBranch();
+            else_block = try self.allocStats(&[_]*Stat{branch});
+        } else if (self.tryConsume(.else_kw)) {
             else_block = try self.parseBlock();
         }
-        try self.expect(.end_kw);
         return self.allocStat(Stat{
             .if_stmt = .{ .cond = cond, .then_block = then_block, .else_block = else_block },
         });
@@ -535,20 +796,22 @@ pub const Parser = struct {
             // generic for: for n1, n2, ... in iter do
             var vbuf: [64][]const u8 = undefined;
             var vlen: usize = 0;
-            vbuf[vlen] = var_name; vlen += 1;
+            vbuf[vlen] = var_name;
+            vlen += 1;
             while (self.tryConsume(.comma)) {
                 const v = try self.nextT();
                 if (v.kind != .name) return error.ParseError;
-                vbuf[vlen] = self.lexer.slice(v); vlen += 1;
+                vbuf[vlen] = self.lexer.slice(v);
+                vlen += 1;
             }
             try self.expect(.in_kw);
-            const iter = try self.parseExp();
+            const iter = try self.parseExpList();
             try self.expect(.do_kw);
             const body = try self.parseBlock();
             try self.expect(.end_kw);
             return self.allocStat(Stat{ .foreach_stmt = .{
                 .iter_vars = try self.allocNames(vbuf[0..vlen]),
-                .iter = iter,
+                .iter_exprs = iter,
                 .body = body,
             } });
         }
@@ -556,31 +819,98 @@ pub const Parser = struct {
 
     fn parseLocal(self: *Parser) PErr!*Stat {
         _ = try self.nextT();
-        const t = try self.nextT();
-        if (t.kind == .function_kw) {
+        if (self.tryConsume(.function_kw)) {
             const name_tok = try self.nextT();
             if (name_tok.kind != .name) return error.ParseError;
             const fn_name = self.lexer.slice(name_tok);
             const params = try self.parseParams();
+            const outer_vararg_allowed = self.vararg_allowed;
+            self.vararg_allowed = params.is_vararg;
+            defer self.vararg_allowed = outer_vararg_allowed;
             const body = try self.parseBlock();
             try self.expect(.end_kw);
-            return self.allocStat(Stat{ .local_func_def = .{ .name = fn_name, .params = params, .body = body } });
+            return self.allocStat(Stat{ .local_func_def = .{ .name = fn_name, .params = params.names, .is_vararg = params.is_vararg, .vararg_name = params.vararg_name, .body = body } });
         }
-        if (t.kind != .name) return error.ParseError;
-        var nbuf: [256][]const u8 = undefined;
-        var nlen: usize = 0;
-        nbuf[nlen] = self.lexer.slice(t); nlen += 1;
-        while (self.tryConsume(.comma)) {
-            const v = try self.nextT();
-            if (v.kind != .name) return error.ParseError;
-            nbuf[nlen] = self.lexer.slice(v); nlen += 1;
+        const default_attribute = try self.parseAttribute();
+        const declaration = try self.parseAttributedNames();
+        for (declaration.attributes) |*attribute| {
+            if (attribute.* == .none) attribute.* = default_attribute;
         }
         var vals: []*Exp = &[_]*Exp{};
         if (self.tryConsume(.assign)) {
             vals = try self.parseExpList();
         }
         return self.allocStat(Stat{ .local_assign = .{
-            .names = try self.allocNames(nbuf[0..nlen]),
+            .names = declaration.names,
+            .vals = vals,
+            .attributes = declaration.attributes,
+        } });
+    }
+
+    const AttributedNames = struct { names: [][]const u8, attributes: []Attribute };
+
+    fn parseAttributedNames(self: *Parser) PErr!AttributedNames {
+        var names: [256][]const u8 = undefined;
+        var attributes: [256]Attribute = undefined;
+        var count: usize = 0;
+        while (true) {
+            if (count == names.len) return error.ParseError;
+            const name = try self.nextT();
+            if (name.kind != .name) return error.ParseError;
+            names[count] = self.lexer.slice(name);
+            attributes[count] = try self.parseAttribute();
+            count += 1;
+            if (!self.tryConsume(.comma)) break;
+        }
+        return .{
+            .names = try self.allocNames(names[0..count]),
+            .attributes = try self.allocSlice(Attribute, attributes[0..count]),
+        };
+    }
+
+    fn parseAttribute(self: *Parser) PErr!Attribute {
+        if (!self.tryConsume(.lt)) return .none;
+        const attribute = try self.nextT();
+        if (attribute.kind != .name) return error.ParseError;
+        const name = self.lexer.slice(attribute);
+        const result: Attribute = if (mem.eql(u8, name, "const"))
+            .constant
+        else if (mem.eql(u8, name, "close"))
+            .close
+        else
+            return error.ParseError;
+        try self.expect(.gt);
+        return result;
+    }
+
+    fn parseGlobal(self: *Parser) PErr!*Stat {
+        _ = try self.nextT();
+        if (self.isNext(.function_kw)) {
+            const declaration = try self.parseTopFuncDef();
+            // Explicit global declarations introduce one name, not a table field.
+            if (declaration.*.func_def.name_fields.len != 0 or declaration.*.func_def.method_name != null) return error.ParseError;
+            declaration.*.func_def.explicit_global = true;
+            return declaration;
+        }
+        const default_attribute = try self.parseAttribute();
+        if (self.tryConsume(.star)) {
+            return self.allocStat(.{ .global_decl = .{
+                .default_attribute = default_attribute,
+                .is_wildcard = true,
+                .names = &.{},
+                .attributes = &.{},
+                .vals = &.{},
+            } });
+        }
+        // As in the Dart AST, `global none` is retained as a named declaration;
+        // interpreting the declaration policy belongs to semantic analysis.
+        const declaration = try self.parseAttributedNames();
+        const vals: []*Exp = if (self.tryConsume(.assign)) try self.parseExpList() else &.{};
+        return self.allocStat(.{ .global_decl = .{
+            .default_attribute = default_attribute,
+            .is_wildcard = false,
+            .names = declaration.names,
+            .attributes = declaration.attributes,
             .vals = vals,
         } });
     }
@@ -590,15 +920,53 @@ pub const Parser = struct {
         const name_tok = try self.nextT();
         if (name_tok.kind != .name) return error.ParseError;
         const fn_name = self.lexer.slice(name_tok);
+        var fields: std.ArrayList([]const u8) = .empty;
+        while (self.tryConsume(.dot)) {
+            const field = try self.nextT();
+            if (field.kind != .name) return error.ParseError;
+            try fields.append(self.arena.allocator(), self.lexer.slice(field));
+        }
+        var method: ?[]const u8 = null;
+        if (self.tryConsume(.colon)) {
+            const field = try self.nextT();
+            if (field.kind != .name) return error.ParseError;
+            method = self.lexer.slice(field);
+        }
         const params = try self.parseParams();
+        const outer_vararg_allowed = self.vararg_allowed;
+        self.vararg_allowed = params.is_vararg;
+        defer self.vararg_allowed = outer_vararg_allowed;
         const body = try self.parseBlock();
         try self.expect(.end_kw);
-        return self.allocStat(Stat{ .func_def = .{ .name = fn_name, .params = params, .body = body } });
+        return self.allocStat(Stat{ .func_def = .{
+            .name = fn_name,
+            .name_fields = try fields.toOwnedSlice(self.arena.allocator()),
+            .method_name = method,
+            .params = params.names,
+            .is_vararg = params.is_vararg,
+            .vararg_name = params.vararg_name,
+            .body = body,
+        } });
     }
 
     fn parseBreak(self: *Parser) PErr!*Stat {
         _ = try self.nextT();
         return self.allocStat(Stat{ .break_stmt = {} });
+    }
+
+    fn parseGoto(self: *Parser) PErr!*Stat {
+        _ = try self.nextT();
+        const name = try self.nextT();
+        if (name.kind != .name) return error.ParseError;
+        return self.allocStat(.{ .goto_stmt = self.lexer.slice(name) });
+    }
+
+    fn parseLabel(self: *Parser) PErr!*Stat {
+        _ = try self.nextT();
+        const name = try self.nextT();
+        if (name.kind != .name) return error.ParseError;
+        try self.expect(.double_colon);
+        return self.allocStat(.{ .label_stmt = self.lexer.slice(name) });
     }
 
     fn parseDoBlock(self: *Parser) PErr!*Stat {
@@ -608,20 +976,36 @@ pub const Parser = struct {
         return self.allocStat(Stat{ .block = body });
     }
 
-    fn parseParams(self: *Parser) PErr![][]const u8 {
+    const Params = struct { names: [][]const u8, is_vararg: bool, vararg_name: ?[]const u8 };
+
+    fn parseParams(self: *Parser) PErr!Params {
         try self.expect(.lparen);
-        var buf: [64][]const u8 = undefined;
-        var len: usize = 0;
+        var names: std.ArrayList([]const u8) = .empty;
+        var is_vararg = false;
+        var vararg_name: ?[]const u8 = null;
         while (true) {
             const t = try self.peekT();
             if (t.kind == .rparen) break;
+            if (t.kind == .dotdotdot) {
+                _ = try self.nextT();
+                is_vararg = true;
+                if (self.isNext(.name)) {
+                    const name = try self.nextT();
+                    vararg_name = self.lexer.slice(name);
+                }
+                break;
+            }
             const name_tok = try self.nextT();
             if (name_tok.kind != .name) return error.ParseError;
-            buf[len] = self.lexer.slice(name_tok); len += 1;
+            try names.append(self.arena.allocator(), self.lexer.slice(name_tok));
             if (!self.tryConsume(.comma)) break;
         }
         try self.expect(.rparen);
-        return self.allocNames(buf[0..len]);
+        return .{
+            .names = try names.toOwnedSlice(self.arena.allocator()),
+            .is_vararg = is_vararg,
+            .vararg_name = vararg_name,
+        };
     }
 
     fn parseAssignOrCall(self: *Parser) PErr!*Stat {
@@ -635,9 +1019,11 @@ pub const Parser = struct {
         if (t.kind == .comma) {
             var vbuf: [256]*Exp = undefined;
             var vlen: usize = 0;
-            vbuf[vlen] = lhs; vlen += 1;
+            vbuf[vlen] = lhs;
+            vlen += 1;
             while (self.tryConsume(.comma)) {
-                vbuf[vlen] = try self.parsePrefixExp(); vlen += 1;
+                vbuf[vlen] = try self.parsePrefixExp();
+                vlen += 1;
             }
             try self.expect(.assign);
             const vals = try self.parseExpList();
@@ -649,14 +1035,15 @@ pub const Parser = struct {
     // -------- expressions --------
 
     fn parseExp(self: *Parser) PErr!*Exp {
-        if (self.isNext(.function_kw)) {
-            return self.parseFuncExp();
-        }
         return self.parseSubExp(0);
     }
 
     fn parseSubExp(self: *Parser, min_prec: usize) PErr!*Exp {
-        var lhs = try self.parseUnary();
+        return self.parseBinopRest(try self.parseUnary(), min_prec);
+    }
+
+    fn parseBinopRest(self: *Parser, initial: *Exp, min_prec: usize) PErr!*Exp {
+        var lhs = initial;
         while (true) {
             const t = try self.peekT();
             const binop = tokenToBinop(t.kind) orelse break;
@@ -671,10 +1058,22 @@ pub const Parser = struct {
 
     fn parseUnary(self: *Parser) PErr!*Exp {
         const t = try self.peekT();
-        if (t.kind == .minus) { _ = try self.nextT(); return try self.allocExp(Exp{ .unop = .{ .op = .minus, .rhs = try self.parseUnary() } }); }
-        if (t.kind == .not_kw) { _ = try self.nextT(); return try self.allocExp(Exp{ .unop = .{ .op = .not_op, .rhs = try self.parseUnary() } }); }
-        if (t.kind == .hash) { _ = try self.nextT(); return try self.allocExp(Exp{ .unop = .{ .op = .len, .rhs = try self.parseUnary() } }); }
-        if (t.kind == .tilde) { _ = try self.nextT(); return try self.allocExp(Exp{ .unop = .{ .op = .bnot, .rhs = try self.parseUnary() } }); }
+        if (t.kind == .minus) {
+            _ = try self.nextT();
+            return try self.allocExp(Exp{ .unop = .{ .op = .minus, .rhs = try self.parseUnary() } });
+        }
+        if (t.kind == .not_kw) {
+            _ = try self.nextT();
+            return try self.allocExp(Exp{ .unop = .{ .op = .not_op, .rhs = try self.parseUnary() } });
+        }
+        if (t.kind == .hash) {
+            _ = try self.nextT();
+            return try self.allocExp(Exp{ .unop = .{ .op = .len, .rhs = try self.parseUnary() } });
+        }
+        if (t.kind == .tilde) {
+            _ = try self.nextT();
+            return try self.allocExp(Exp{ .unop = .{ .op = .bnot, .rhs = try self.parseUnary() } });
+        }
         return self.parsePrimary();
     }
 
@@ -685,19 +1084,32 @@ pub const Parser = struct {
         if (t.kind == .false_kw) return self.allocExp(Exp{ .bool_literal = false });
         if (t.kind == .number) {
             const slice = self.lexer.slice(t);
-            const val = std.fmt.parseFloat(f64, slice) catch 0.0;
+            const val = parseLuaFloat(slice) catch return error.ParseError;
             return self.allocExp(Exp{ .number_literal = val });
         }
         if (t.kind == .integer) {
             const slice = self.lexer.slice(t);
-            const val = std.fmt.parseInt(i64, slice, 10) catch 0;
+            var val: i64 = undefined;
+            if (slice.len > 2 and slice[0] == '0' and (slice[1] == 'x' or slice[1] == 'X')) {
+                var bits: u64 = 0;
+                for (slice[2..]) |c| bits = bits *% 16 +% @as(u64, std.fmt.charToDigit(c, 16) catch return error.ParseError);
+                val = @bitCast(bits);
+            } else {
+                val = std.fmt.parseInt(i64, slice, 10) catch |err| switch (err) {
+                    error.Overflow => return self.allocExp(.{
+                        .number_literal = parseLuaFloat(slice) catch return error.ParseError,
+                    }),
+                    else => return error.ParseError,
+                };
+            }
             return self.allocExp(Exp{ .integer_literal = val });
         }
         if (t.kind == .string) {
-            const slice = self.lexer.slice(t);
-            const inner = slice[1 .. slice.len - 1];
-            const copy = try self.arena.allocator().dupe(u8, inner);
-            return self.allocExp(Exp{ .string_literal = copy });
+            return self.allocExp(Exp{ .string_literal = try self.stringValue(t) });
+        }
+        if (t.kind == .dotdotdot) {
+            if (!self.vararg_allowed) return error.ParseError;
+            return self.allocExp(Exp{ .vararg = {} });
         }
         if (t.kind == .name) {
             const name = self.lexer.slice(t);
@@ -707,7 +1119,7 @@ pub const Parser = struct {
         if (t.kind == .lparen) {
             const exp = try self.parseExp();
             try self.expect(.rparen);
-            return exp;
+            return self.parseSuffix(exp);
         }
         if (t.kind == .lbrace) return self.parseTableConstructor();
         if (t.kind == .function_kw) return self.parseFuncExp();
@@ -755,7 +1167,8 @@ pub const Parser = struct {
             while (true) {
                 const n = try self.peekT();
                 if (n.kind == .rparen) break;
-                buf[len] = try self.parseExp(); len += 1;
+                buf[len] = try self.parseExp();
+                len += 1;
                 if (!self.tryConsume(.comma)) break;
             }
             try self.expect(.rparen);
@@ -768,7 +1181,7 @@ pub const Parser = struct {
         }
         if (t.kind == .string) {
             _ = try self.nextT();
-            const val = try self.allocExp(Exp{ .string_literal = self.lexer.slice(t) });
+            const val = try self.allocExp(Exp{ .string_literal = try self.stringValue(t) });
             return self.allocExps(&[_]*Exp{val});
         }
         return error.ParseError;
@@ -793,9 +1206,11 @@ pub const Parser = struct {
     fn parseExpList(self: *Parser) PErr![]*Exp {
         var buf: [256]*Exp = undefined;
         var len: usize = 0;
-        buf[len] = try self.parseExp(); len += 1;
+        buf[len] = try self.parseExp();
+        len += 1;
         while (self.tryConsume(.comma)) {
-            buf[len] = try self.parseExp(); len += 1;
+            buf[len] = try self.parseExp();
+            len += 1;
         }
         return self.allocExps(buf[0..len]);
     }
@@ -813,46 +1228,68 @@ pub const Parser = struct {
                 try self.expect(.rbrac);
                 try self.expect(.assign);
                 const val = try self.parseExp();
-                buf[len] = try self.allocExp(Exp{ .field = .{ .key = key, .value = val } }); len += 1;
+                buf[len] = try self.allocExp(Exp{ .field = .{ .key = key, .value = val } });
+                len += 1;
             } else if (t.kind == .name) {
                 const name_tok = try self.nextT();
                 const name = self.lexer.slice(name_tok);
                 if (self.tryConsume(.assign)) {
                     const key = try self.allocExp(Exp{ .string_literal = name });
                     const val = try self.parseExp();
-                    buf[len] = try self.allocExp(Exp{ .field = .{ .key = key, .value = val } }); len += 1;
+                    buf[len] = try self.allocExp(Exp{ .field = .{ .key = key, .value = val } });
+                    len += 1;
                 } else {
-                    // variable name as expression
-                    buf[len] = try self.allocExp(Exp{ .var_name = name }); len += 1;
+                    // A bare name may begin a call or indexed expression in a field.
+                    const expression = try self.parseSuffix(try self.allocExp(Exp{ .var_name = name }));
+                    buf[len] = try self.parseBinopRest(expression, 0);
+                    len += 1;
                 }
             } else {
-                buf[len] = try self.parseExp(); len += 1;
+                buf[len] = try self.parseExp();
+                len += 1;
             }
             if (self.tryConsume(.comma) or self.tryConsume(.semicolon)) continue;
+            if ((try self.peekT()).kind != .rbrace) return error.ParseError;
         }
         try self.expect(.rbrace);
         return self.allocExp(Exp{ .table = .{ .fields = try self.allocExps(buf[0..len]) } });
     }
 
     fn parseFuncExp(self: *Parser) PErr!*Exp {
-        _ = try self.nextT();
+        // parsePrimary has already consumed the function keyword.
         const params = try self.parseParams();
+        const outer_vararg_allowed = self.vararg_allowed;
+        self.vararg_allowed = params.is_vararg;
+        defer self.vararg_allowed = outer_vararg_allowed;
         const body = try self.parseBlock();
         try self.expect(.end_kw);
-        return self.allocExp(Exp{ .function = .{ .params = params, .body = body } });
+        return self.allocExp(Exp{ .function = .{ .params = params.names, .is_vararg = params.is_vararg, .vararg_name = params.vararg_name, .body = body } });
     }
 };
 
 fn tokenToBinop(kind: TokenType) ?BinOp {
     return switch (kind) {
-        .plus => .add, .minus => .sub, .star => .mul,
-        .slash => .div, .slash_slash => .idiv, .caret => .pow,
-        .percent => .mod, .amp => .band, .pipe => .bor,
-        .tilde => .bxor, .lshift => .shl, .rshift => .shr,
+        .plus => .add,
+        .minus => .sub,
+        .star => .mul,
+        .slash => .div,
+        .slash_slash => .idiv,
+        .caret => .pow,
+        .percent => .mod,
+        .amp => .band,
+        .pipe => .bor,
+        .tilde => .bxor,
+        .lshift => .shl,
+        .rshift => .shr,
         .dotdot => .concat,
-        .lt => .lt, .gt => .gt, .le => .le, .ge => .ge,
-        .eq => .eq, .ne => .ne,
-        .and_kw => .and_op, .or_kw => .or_op,
+        .lt => .lt,
+        .gt => .gt,
+        .le => .le,
+        .ge => .ge,
+        .eq => .eq,
+        .ne => .ne,
+        .and_kw => .and_op,
+        .or_kw => .or_op,
         else => null,
     };
 }
@@ -875,7 +1312,7 @@ fn binopPrecedence(op: BinOp) usize {
 
 fn isStmtEnd(kind: TokenType) bool {
     return switch (kind) {
-        .eof, .end_kw, .until_kw, .else_kw, .elseif_kw, .rparen, .rbrac => true,
+        .eof, .end_kw, .until_kw, .else_kw, .elseif_kw, .rparen, .rbrac, .semicolon => true,
         else => false,
     };
 }
@@ -952,6 +1389,258 @@ test "lexer — long comment" {
     try testing.expectEqual((try l.next()).kind, .integer);
 }
 
+test "lexer — long comments match delimiter depth and reject unterminated input" {
+    var l = Lexer.init("--[=[ ignored ]] still comment ]=] 99");
+    try testing.expectEqual(.integer, (try l.next()).kind);
+    var bad = Lexer.init("--[==[ never closed");
+    try testing.expectError(error.UnterminatedString, bad.next());
+    var bad_string = Lexer.init("[=[ never closed");
+    try testing.expectError(error.UnterminatedString, bad_string.next());
+}
+
+test "parser — long strings normalize newlines and share shorthand call decoding" {
+    var p = Parser.init("return identity[=[\r\none\r\ntwo]=]");
+    defer p.deinit();
+    const chunk = try p.parseChunk();
+    switch (chunk.stats[0].*.ret_stmt.vals[0].*) {
+        .call => |call| switch (call.args[0].*) {
+            .string_literal => |value| try testing.expectEqualStrings("one\ntwo", value),
+            else => return error.TestFailed,
+        },
+        else => return error.TestFailed,
+    }
+    var q = Parser.init("return [==[x ]=] y]==]");
+    defer q.deinit();
+    const nested = try q.parseChunk();
+    switch (nested.stats[0].*.ret_stmt.vals[0].*) {
+        .string_literal => |value| try testing.expectEqualStrings("x ]=] y", value),
+        else => return error.TestFailed,
+    }
+    var quotes = Parser.init("return [=[\"quoted\"]=]");
+    defer quotes.deinit();
+    const quoted = try quotes.parseChunk();
+    switch (quoted.stats[0].*.ret_stmt.vals[0].*) {
+        .string_literal => |value| try testing.expectEqualStrings("\"quoted\"", value),
+        else => return error.TestFailed,
+    }
+    var lfcr = Parser.init("return [=[\n\rbody\n\rnext]=]");
+    defer lfcr.deinit();
+    const paired = try lfcr.parseChunk();
+    switch (paired.stats[0].*.ret_stmt.vals[0].*) {
+        .string_literal => |value| try testing.expectEqualStrings("body\nnext", value),
+        else => return error.TestFailed,
+    }
+}
+
+test "parser — table fields continue expressions and reject missing separators" {
+    var p = Parser.init("return {a[1] + b[1], f = function() return 1 end, g()}");
+    defer p.deinit();
+    const chunk = try p.parseChunk();
+    const fields = chunk.stats[0].*.ret_stmt.vals[0].*.table.fields;
+    try testing.expectEqual(@as(usize, 3), fields.len);
+    try testing.expect(fields[0].* == .binop);
+    try testing.expect(fields[1].* == .field);
+    try testing.expect(fields[2].* == .call);
+
+    var malformed = Parser.init("return {a b}");
+    defer malformed.deinit();
+    try testing.expectError(error.ParseError, malformed.parseChunk());
+}
+
+test "parser — string suffixes require a parenthesized prefix expression" {
+    var indexed = Parser.init("local value = \"x\"[1]");
+    defer indexed.deinit();
+    try testing.expectError(error.ParseError, indexed.parseChunk());
+
+    var method = Parser.init("local value = \"x\":sub(1)");
+    defer method.deinit();
+    try testing.expectError(error.ParseError, method.parseChunk());
+
+    var parenthesized = Parser.init("local value = (\"x\"):sub(1)");
+    defer parenthesized.deinit();
+    _ = try parenthesized.parseChunk();
+}
+
+test "parser — trailing block semicolons are empty statements" {
+    var p = Parser.init("for i = 1, 2 do local x = i; end;;");
+    defer p.deinit();
+    _ = try p.parseChunk();
+}
+
+test "parser — elseif chains consume one outer end" {
+    var p = Parser.init("if false then return 1 elseif false then return 2 elseif true then return 3 else return 4 end; return 5");
+    defer p.deinit();
+    const chunk = try p.parseChunk();
+    try testing.expectEqual(@as(usize, 2), chunk.stats.len);
+    const first = chunk.stats[0].*.if_stmt;
+    const second = first.else_block.?[0].*.if_stmt;
+    const third = second.else_block.?[0].*.if_stmt;
+    try testing.expect(third.cond.*.bool_literal);
+    try testing.expectEqual(@as(i64, 4), third.else_block.?[0].*.ret_stmt.vals[0].*.integer_literal);
+
+    var no_else = Parser.init("if a then elseif b then elseif c then end");
+    defer no_else.deinit();
+    _ = try no_else.parseChunk();
+}
+
+test "parser — function literals share the expression path" {
+    var p = Parser.init("local a = function(x) return x end; local b = a or function(x,y) return x < y end; return consume(function() return 2 end)");
+    defer p.deinit();
+    const chunk = try p.parseChunk();
+    try testing.expect(chunk.stats[0].*.local_assign.vals[0].* == .function);
+    const fallback = chunk.stats[1].*.local_assign.vals[0].*.binop;
+    try testing.expectEqual(BinOp.or_op, fallback.op);
+    try testing.expectEqual(@as(usize, 2), fallback.rhs.*.function.params.len);
+    try testing.expect(chunk.stats[2].*.ret_stmt.vals[0].*.call.args[0].* == .function);
+}
+
+test "parser — global declarations preserve policy and binding metadata" {
+    var p = Parser.init("global<const> *; global none; global x, y<const> = 1, 2; global function f(a) return a end");
+    defer p.deinit();
+    const chunk = try p.parseChunk();
+    try testing.expectEqual(@as(usize, 4), chunk.stats.len);
+    const wildcard = chunk.stats[0].*.global_decl;
+    try testing.expect(wildcard.is_wildcard);
+    try testing.expectEqual(Attribute.constant, wildcard.default_attribute);
+    try testing.expectEqualStrings("none", chunk.stats[1].*.global_decl.names[0]);
+    const bindings = chunk.stats[2].*.global_decl;
+    try testing.expectEqual(@as(usize, 2), bindings.names.len);
+    try testing.expectEqual(Attribute.none, bindings.attributes[0]);
+    try testing.expectEqual(Attribute.constant, bindings.attributes[1]);
+    try testing.expectEqual(@as(usize, 2), bindings.vals.len);
+    try testing.expect(chunk.stats[3].*.func_def.explicit_global);
+    try testing.expectEqualStrings("f", chunk.stats[3].*.func_def.name);
+}
+
+test "parser — local default attributes and per-name overrides are retained" {
+    var p = Parser.init("local<const> a, b<close> = 1, 2; local plain, closed<close>");
+    defer p.deinit();
+    const chunk = try p.parseChunk();
+    try testing.expectEqualSlices(Attribute, &.{ .constant, .close }, chunk.stats[0].*.local_assign.attributes);
+    try testing.expectEqualSlices(Attribute, &.{ .none, .close }, chunk.stats[1].*.local_assign.attributes);
+}
+
+test "parser — malformed declarations are rejected" {
+    for ([_][]const u8{
+        "global <unknown> x",
+        "local x <unknown>",
+        "global * = 1",
+        "global a,",
+    }) |source| {
+        var p = Parser.init(source);
+        defer p.deinit();
+        try testing.expectError(error.ParseError, p.parseChunk());
+    }
+}
+
+test "parser — qualified function names retain fields and method identity" {
+    var p = Parser.init("function mt.__gc(o) end; function a.b:test(x) end");
+    defer p.deinit();
+    const chunk = try p.parseChunk();
+    const field = chunk.stats[0].*.func_def;
+    try testing.expectEqualStrings("mt", field.name);
+    try testing.expectEqualStrings("__gc", field.name_fields[0]);
+    try testing.expect(field.method_name == null);
+    const method = chunk.stats[1].*.func_def;
+    try testing.expectEqualStrings("a", method.name);
+    try testing.expectEqualStrings("b", method.name_fields[0]);
+    try testing.expectEqualStrings("test", method.method_name.?);
+    try testing.expectEqualStrings("x", method.params[0]);
+
+    for ([_][]const u8{ "function a.() end", "function a:b.c() end", "global function a.b() end" }) |source| {
+        var invalid = Parser.init(source);
+        defer invalid.deinit();
+        try testing.expectError(error.ParseError, invalid.parseChunk());
+    }
+}
+
+test "parser — named varargs are retained in every function form" {
+    var p = Parser.init("function f(a, ...t) return ... end; local function g(... values) return values end; local h = function(...args) return args end");
+    defer p.deinit();
+    const chunk = try p.parseChunk();
+    try testing.expectEqualStrings("t", chunk.stats[0].*.func_def.vararg_name.?);
+    try testing.expectEqual(@as(usize, 1), chunk.stats[0].*.func_def.params.len);
+    try testing.expectEqualStrings("values", chunk.stats[1].*.local_func_def.vararg_name.?);
+    try testing.expectEqualStrings("args", chunk.stats[2].*.local_assign.vals[0].*.function.vararg_name.?);
+    var invalid = Parser.init("function f(...t, x) end");
+    defer invalid.deinit();
+    try testing.expectError(error.ParseError, invalid.parseChunk());
+}
+
+test "parser — goto and labels preserve target names" {
+    var p = Parser.init("goto finish; ::finish::; object:method()");
+    defer p.deinit();
+    const chunk = try p.parseChunk();
+    try testing.expectEqualStrings("finish", chunk.stats[0].*.goto_stmt);
+    try testing.expectEqualStrings("finish", chunk.stats[1].*.label_stmt);
+    try testing.expect(chunk.stats[2].*.expr_call.* == .method_call);
+    for ([_][]const u8{ "goto 1", "::finish", "::::", ": : name : :" }) |source| {
+        var invalid = Parser.init(source);
+        defer invalid.deinit();
+        try testing.expectError(error.ParseError, invalid.parseChunk());
+    }
+}
+
+test "parser — empty returns accept a trailing semicolon" {
+    var p = Parser.init("local function f() if true then return; else return 1; end; end");
+    defer p.deinit();
+    const branch = (try p.parseChunk()).stats[0].*.local_func_def.body[0].*.if_stmt;
+    try testing.expectEqual(@as(usize, 0), branch.then_block[0].*.ret_stmt.vals.len);
+}
+
+test "parser — large decimal integers fall back to floating point" {
+    var p = Parser.init("return 10000000000000000000000, 10000000000000000000000.0");
+    defer p.deinit();
+    const vals = (try p.parseChunk()).stats[0].*.ret_stmt.vals;
+    try testing.expectEqual(@as(f64, 1e22), vals[0].*.number_literal);
+    try testing.expectEqual(vals[1].*.number_literal, vals[0].*.number_literal);
+}
+
+test "parser — generic for retains all iterator expressions" {
+    var p = Parser.init("for k, v in next, {}, nil, closer do break end; for i in f, nil, 1 do end");
+    defer p.deinit();
+    const chunk = try p.parseChunk();
+    const first = chunk.stats[0].*.foreach_stmt;
+    try testing.expectEqual(@as(usize, 4), first.iter_exprs.len);
+    try testing.expectEqualStrings("next", first.iter_exprs[0].*.var_name);
+    try testing.expect(first.iter_exprs[1].* == .table);
+    try testing.expect(first.iter_exprs[2].* == .nil_literal);
+    try testing.expectEqualStrings("closer", first.iter_exprs[3].*.var_name);
+    try testing.expectEqual(@as(usize, 3), chunk.stats[1].*.foreach_stmt.iter_exprs.len);
+    var invalid = Parser.init("for k in next, do end");
+    defer invalid.deinit();
+    try testing.expectError(error.ParseError, invalid.parseChunk());
+}
+
+test "parser — checked-in Lua scripts parse individually" {
+    const files = [_][]const u8{
+        "api.lua",        "attrib.lua",     "goto.lua",    "bitwise.lua",
+        "bwcoercion.lua", "big.lua",        "strings.lua", "literals.lua",
+        "tpack.lua",      "utf8.lua",       "files.lua",   "vararg.lua",
+        "events.lua",     "calls.lua",      "gc.lua",      "gengc.lua",
+        "tracegc.lua",    "constructs.lua", "sort.lua",    "verybig.lua",
+        "math.lua",       "nextvar.lua",    "code.lua",    "coroutine.lua",
+        "pm.lua",         "locals.lua",     "db.lua",      "errors.lua",
+        "cstack.lua",     "closure.lua",    "heavy.lua",
+    };
+    var failures: usize = 0;
+    for (files) |file| {
+        const path = try std.fmt.allocPrint(testing.allocator, "../lualike/luascripts/test/{s}", .{file});
+        defer testing.allocator.free(path);
+        const source = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(64 * 1024 * 1024));
+        defer testing.allocator.free(source);
+        var p = Parser.init(source);
+        defer p.deinit();
+        _ = p.parseChunk() catch |err| {
+            failures += 1;
+            std.debug.print("FAIL {s}: line {d}, byte {d}: {s}\n", .{ file, p.lexer.line, p.lexer.pos, @errorName(err) });
+            continue;
+        };
+        std.debug.print("PASS {s}\n", .{file});
+    }
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
 test "lexer — name" {
     var l = Lexer.init("hello_world");
     try testing.expectEqual((try l.next()).kind, .name);
@@ -968,6 +1657,28 @@ test "lexer — hex number" {
     var l = Lexer.init("0xFF");
     const t = try l.next();
     try testing.expectEqual(t.kind, .integer);
+}
+
+test "parser — Lua decimal and hexadecimal numerals" {
+    var p = Parser.init("return 0xF0.0, 0x1p4, 0x1.8p1, 0xFF, 0xffffffffffffffff, .5, 1e-2, 1 .. 2");
+    defer p.deinit();
+    const vals = (try p.parseChunk()).stats[0].*.ret_stmt.vals;
+    try testing.expectEqual(@as(f64, 240), vals[0].*.number_literal);
+    try testing.expectEqual(@as(f64, 16), vals[1].*.number_literal);
+    try testing.expectEqual(@as(f64, 3), vals[2].*.number_literal);
+    try testing.expectEqual(@as(i64, 255), vals[3].*.integer_literal);
+    try testing.expectEqual(@as(i64, -1), vals[4].*.integer_literal);
+    try testing.expectEqual(@as(f64, 0.5), vals[5].*.number_literal);
+    try testing.expectEqual(@as(f64, 0.01), vals[6].*.number_literal);
+    try testing.expect(vals[7].* == .binop);
+    try testing.expectEqual(BinOp.concat, vals[7].*.binop.op);
+}
+
+test "lexer — malformed numeric exponents and hex prefixes" {
+    for ([_][]const u8{ "1e+", "0x", "0x1p-", "1..2", "0x1..2" }) |source| {
+        var lexer = Lexer.init(source);
+        try testing.expectError(error.UnexpectedChar, lexer.next());
+    }
 }
 
 test "lexer — EOF" {
@@ -1170,6 +1881,58 @@ test "parser — anonymous function" {
             }
         }
     }.run);
+}
+
+test "parser — vararg function parameters" {
+    try withParser("function f(a, ...) return ... end; local function g(...) return ... end; local x = function(a, ...) return ... end", struct {
+        fn run(p: *Parser) anyerror!void {
+            const chunk = try p.parseChunk();
+            switch (chunk.stats[0].*) {
+                .func_def => |f| {
+                    try testing.expectEqualStrings("f", f.name);
+                    try testing.expectEqual(@as(usize, 1), f.params.len);
+                    try testing.expectEqualStrings("a", f.params[0]);
+                    try testing.expect(f.is_vararg);
+                },
+                else => return error.TestFailed,
+            }
+            switch (chunk.stats[1].*) {
+                .local_func_def => |f| {
+                    try testing.expect(f.is_vararg);
+                    try testing.expectEqual(@as(usize, 0), f.params.len);
+                },
+                else => return error.TestFailed,
+            }
+            switch (chunk.stats[2].*) {
+                .local_assign => |a| switch (a.vals[0].*) {
+                    .function => |f| {
+                        try testing.expect(f.is_vararg);
+                        try testing.expectEqual(@as(usize, 1), f.params.len);
+                    },
+                    else => return error.TestFailed,
+                },
+                else => return error.TestFailed,
+            }
+        }
+    }.run);
+}
+
+test "parser — rejects parameters after varargs" {
+    var p = Parser.init("function f(..., a) end");
+    defer p.deinit();
+    try testing.expectError(error.ParseError, p.parseChunk());
+}
+
+test "parser — rejects varargs outside declared vararg functions" {
+    var p = Parser.init("function f() return ... end");
+    defer p.deinit();
+    try testing.expectError(error.ParseError, p.parseChunk());
+}
+
+test "parser — nested function does not inherit outer varargs" {
+    var p = Parser.init("function f(...) return function() return ... end end");
+    defer p.deinit();
+    try testing.expectError(error.ParseError, p.parseChunk());
 }
 
 test "parser — table constructor" {

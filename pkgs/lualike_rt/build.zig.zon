@@ -1,0 +1,7 @@
+.{
+    .name = .lualike_rt,
+    .fingerprint = 0x225254859f933c1d,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.16.0",
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

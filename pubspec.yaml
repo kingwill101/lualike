@@ -1,7 +1,7 @@
 name: _
 publish_to: none
 environment:
-  sdk: ^3.10.0
+  sdk: ^3.13.0
 workspace:
   - pkgs/lualike
   - pkgs/test
@@ -11,3 +11,4 @@ workspace:
   - pkgs/process_lualike
   - pkgs/lualike_ffi
   - pkgs/lualike_hooks
+  - pkgs/lualike_rt

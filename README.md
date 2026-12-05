@@ -6,6 +6,12 @@
 
 This repository is a Dart workspace for LuaLike and its companion packages.
 
+Workspace development requires **Dart 3.13+** (and a Flutter SDK with compatible
+dependency pins), because the optional Zig runtime uses the current native-asset
+toolchain. Published users of the core `lualike` package do not acquire a Zig
+dependency. Native-runtime development additionally requires Zig 0.16.0; see
+[`pkgs/lualike_rt/README.md`](pkgs/lualike_rt/README.md).
+
 ## Packages
 
 | Package | Badge | Notes |

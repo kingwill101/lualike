@@ -1,0 +1,19 @@
+name: lualike_rt
+description: Native Zig runtime for lualike with generated Dart bindings.
+version: 0.1.0
+publish_to: none
+resolution: workspace
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  args: ^2.7.0
+  ffi: ^2.2.0
+  hooks: ^2.2.0
+  native_toolchain_zig: ^0.3.0
+
+dev_dependencies:
+  test: ^1.26.0
+  lualike:
+    path: ../lualike
