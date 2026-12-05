@@ -22,6 +22,10 @@ external void lualike_session_destroy(ffi.Pointer<ffi.Void> session);
 @ffi.Native<ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Uint8>, ffi.UintPtr)>(symbol: 'lualike_session_execute')
 external int lualike_session_execute(ffi.Pointer<ffi.Void> session, ffi.Pointer<ffi.Uint8> source, int length);
 
+/// Executes a Lua 5.5 binary chunk without source/tree-walker fallback.
+@ffi.Native<ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Uint8>, ffi.UintPtr)>(symbol: 'lualike_session_execute_bytecode')
+external int lualike_session_execute_bytecode(ffi.Pointer<ffi.Void> session, ffi.Pointer<ffi.Uint8> bytes, int length);
+
 /// Result tag: nil=0, boolean=1, number=2, byte string=3.
 @ffi.Native<ffi.Uint32 Function(ffi.Pointer<ffi.Void>)>(symbol: 'lualike_session_result_type')
 external int lualike_session_result_type(ffi.Pointer<ffi.Void> session);

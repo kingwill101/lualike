@@ -4,6 +4,7 @@
 extern fn rt_session_create() ?*anyopaque;
 extern fn rt_session_destroy(session: ?*anyopaque) void;
 extern fn rt_session_execute(session: *anyopaque, source: [*]const u8, length: usize) i32;
+extern fn rt_session_execute_bytecode(session: *anyopaque, bytes: [*]const u8, length: usize) i32;
 extern fn rt_session_result_type(session: *anyopaque) u32;
 extern fn rt_session_number(session: *anyopaque) f64;
 extern fn rt_session_boolean(session: *anyopaque) bool;
@@ -27,6 +28,10 @@ export fn lualike_session_execute(session: *anyopaque, source: [*]const u8, leng
     return rt_session_execute(session, source, length);
 }
 
+/// Executes a Lua 5.5 binary chunk without source/tree-walker fallback.
+export fn lualike_session_execute_bytecode(session: *anyopaque, bytes: [*]const u8, length: usize) i32 {
+    return rt_session_execute_bytecode(session, bytes, length);
+}
 
 /// Result tag: nil=0, boolean=1, number=2, byte string=3.
 export fn lualike_session_result_type(session: *anyopaque) u32 {

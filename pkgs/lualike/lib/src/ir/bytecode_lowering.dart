@@ -75,7 +75,15 @@ LuaBytecodePrototype lowerIrPrototypeToLuaBytecodePrototype(
     prototype.instructions,
     tempBase: tempBase,
   );
-  final instructions = loweredInstructions.instructions;
+  final hiddenVarargCount = isMainPrototype || prototype.isVararg
+      ? prototype.paramCount + 1
+      : null;
+  final instructions = hiddenVarargCount != null
+      ? _lowerHiddenVarargReturns(
+          loweredInstructions.instructions,
+          varargCount: hiddenVarargCount,
+        )
+      : loweredInstructions.instructions;
   final pcMap = loweredInstructions.pcMap;
   final constants = List<LuaBytecodeConstant>.unmodifiable(
     prototype.constants.map(_lowerConstant),
@@ -220,6 +228,14 @@ LuaBytecodeInstructionWord _lowerInstruction(LualikeIrInstruction instruction) {
       ? 'ADDI'
       : instruction.opcode.name;
   final opcode = LuaBytecodeOpcodes.byName(bcOpcodeName);
+  if (instruction.opcode == LualikeIrOpcode.varArgPrep) {
+    return LuaBytecodeInstructionWord.abc(
+      opcode: opcode.code,
+      a: 0,
+      b: 0,
+      c: 0,
+    );
+  }
   return instruction.when(
     abc: (instr) => _lowerAbcInstruction(instr, opcode.code),
     abx: (instr) => LuaBytecodeInstructionWord.abx(
@@ -244,6 +260,44 @@ LuaBytecodeInstructionWord _lowerInstruction(LualikeIrInstruction instruction) {
       k: instr.k,
     ),
   );
+}
+
+List<LuaBytecodeInstructionWord> _lowerHiddenVarargReturns(
+  List<LuaBytecodeInstructionWord> words, {
+  required int varargCount,
+}) {
+  final returnOpcode = LuaBytecodeOpcodes.byName('RETURN').code;
+  final tailCallOpcode = LuaBytecodeOpcodes.byName('TAILCALL').code;
+  return List<LuaBytecodeInstructionWord>.unmodifiable([
+    for (final word in words)
+      switch (word.opcode.luaName) {
+        'RETURN0' => LuaBytecodeInstructionWord.abc(
+          opcode: returnOpcode,
+          a: 0,
+          b: 1,
+          c: varargCount,
+        ),
+        'RETURN1' => LuaBytecodeInstructionWord.abc(
+          opcode: returnOpcode,
+          a: word.a,
+          b: 2,
+          c: varargCount,
+        ),
+        'RETURN' => LuaBytecodeInstructionWord.abc(
+          opcode: returnOpcode,
+          a: word.a,
+          b: word.b,
+          c: varargCount,
+        ),
+        'TAILCALL' => LuaBytecodeInstructionWord.abc(
+          opcode: tailCallOpcode,
+          a: word.a,
+          b: word.b,
+          c: varargCount,
+        ),
+        _ => word,
+      },
+  ]);
 }
 
 LuaBytecodeInstructionWord _lowerAbcInstruction(
@@ -532,7 +586,7 @@ List<LuaBytecodeInstructionWord>? _lowerLeftShiftImmediateSequence(
       a: instruction.b,
       b: tempBase,
       c: _binaryMetamethodEvent(LualikeIrOpcode.shl)!,
-      k: instruction.k,
+      k: false,
     ),
   ];
 }
@@ -571,7 +625,7 @@ List<LuaBytecodeInstructionWord>? _lowerSubImmediateOverflowSequence(
       a: instruction.b,
       b: tempBase,
       c: _binaryMetamethodEvent(LualikeIrOpcode.sub)!,
-      k: instruction.k,
+      k: false,
     ),
   ];
 }
@@ -605,7 +659,7 @@ List<LuaBytecodeInstructionWord>? _lowerArithmeticMetamethodSequence(
         a: instruction.b,
         b: tempBase,
         c: event,
-        k: instruction.k,
+        k: false,
       ),
     ];
   }
@@ -620,15 +674,16 @@ List<LuaBytecodeInstructionWord>? _lowerArithmeticMetamethodSequence(
       a: instruction.b,
       b: _encodeCOperand(instruction.opcode, instruction.c),
       c: event,
-      k: instruction.k,
+      k: false,
     ),
-    // SUBI negates the immediate (ADDI does R[b]+C, SUBI is R[b]-c).
+    // SUBI negates the immediate in the primary ADDI, but the fallback still
+    // receives the original subtrahend and is never operand-flipped.
     LualikeIrOpcode.subI => LuaBytecodeInstructionWord.abc(
       opcode: LuaBytecodeOpcodes.byName('MMBINI').code,
       a: instruction.b,
-      b: _encodeCOperand(instruction.opcode, -instruction.c),
+      b: _encodeCOperand(instruction.opcode, instruction.c),
       c: event,
-      k: instruction.k,
+      k: false,
     ),
     LualikeIrOpcode.shlI ||
     LualikeIrOpcode.shrI => LuaBytecodeInstructionWord.abc(
@@ -652,14 +707,14 @@ List<LuaBytecodeInstructionWord>? _lowerArithmeticMetamethodSequence(
       a: instruction.b,
       b: instruction.c,
       c: event,
-      k: instruction.k,
+      k: false,
     ),
     _ => LuaBytecodeInstructionWord.abc(
       opcode: LuaBytecodeOpcodes.byName('MMBIN').code,
       a: instruction.b,
       b: instruction.c,
       c: event,
-      k: instruction.k,
+      k: false,
     ),
   };
   return <LuaBytecodeInstructionWord>[primary, followup];

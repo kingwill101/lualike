@@ -11,6 +11,7 @@ import 'package:ffi/ffi.dart';
 
 import 'src/bindings.g.dart' as native;
 
+const _maxBytecodeChunkBytes = 16 * 1024 * 1024;
 
 /// A synchronous, explicitly owned native interpreter session.
 ///
@@ -76,6 +77,44 @@ final class NativeLuaSession {
               .asTypedList(native.lualike_session_string_length(_handle)),
         ),
         final tag => throw StateError('Unsupported native result tag: $tag'),
+      };
+    } finally {
+      calloc.free(buffer);
+    }
+  }
+
+  /// Executes an official Lua 5.5 binary chunk in the native register VM.
+  ///
+  /// This experimental first slice returns one numeric result and supports
+  /// immediate/constant loads, register arithmetic, and numeric returns.
+  /// Unsupported chunks and opcodes raise [NativeLuaException]; no source
+  /// interpreter fallback is attempted.
+  Object? executeBytecode(Uint8List bytes) {
+    if (isClosed) throw StateError('Native LuaLike session is closed');
+    if (bytes.length > _maxBytecodeChunkBytes) {
+      throw const NativeLuaException(1, 'ChunkLimitExceeded');
+    }
+    final buffer = calloc<Uint8>(bytes.length + 1);
+    try {
+      buffer.asTypedList(bytes.length).setAll(0, bytes);
+      final status = native.lualike_session_execute_bytecode(
+        _handle,
+        buffer,
+        bytes.length,
+      );
+      if (status != 0) {
+        final message = native
+            .lualike_session_error(_handle)
+            .cast<Utf8>()
+            .toDartString();
+        throw NativeLuaException(status, message);
+      }
+      return switch (native.lualike_session_result_type(_handle)) {
+        0 => null,
+        2 => native.lualike_session_number(_handle),
+        final tag => throw StateError(
+          'Unsupported native bytecode result tag: $tag',
+        ),
       };
     } finally {
       calloc.free(buffer);

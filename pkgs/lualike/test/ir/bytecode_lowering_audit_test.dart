@@ -4,6 +4,7 @@ library;
 import 'package:lualike/lualike.dart';
 import 'package:lualike/src/lua_bytecode/chunk.dart';
 import 'package:lualike/src/lua_bytecode/opcode.dart';
+import 'package:lualike/src/lua_bytecode/parser.dart';
 import 'package:test/test.dart';
 
 const _rootEnv = <LualikeIrUpvalueDescriptor>[
@@ -46,6 +47,64 @@ LuaBytecodePrototype _lower(LualikeIrPrototype prototype) {
 
 void main() {
   group('IR bytecode lowering contract', () {
+    test('main chunks use Lua 5.5 vararg and return frame markers', () {
+      final artifact = CompilePipeline(
+        config: CompilePipelineConfig.luaBytecodeOptimized(),
+      ).compileSource('return 42');
+      final main = const LuaBytecodeParser()
+          .parse(artifact.serializedBytes)
+          .mainPrototype;
+      final prologue = main.code.singleWhere(
+        (word) => word.opcode == Opcode.varArgPrep,
+      );
+      final returned = main.code.singleWhere(
+        (word) => word.opcode == Opcode.return_,
+      );
+
+      expect(prologue.a, equals(0));
+      expect(returned.a, equals(0));
+      expect(returned.b, equals(2));
+      expect(returned.c, equals(1));
+    });
+
+    test('vararg child prologues keep Lua 5.5 A field zero', () {
+      final artifact = CompilePipeline(
+        config: CompilePipelineConfig.luaBytecodeOptimized(),
+      ).compileSource('return function(x, ...) return 42 end');
+      final main = const LuaBytecodeParser()
+          .parse(artifact.serializedBytes)
+          .mainPrototype;
+      final child = main.prototypes.single;
+      final prologue = child.code.singleWhere(
+        (word) => word.opcode == Opcode.varArgPrep,
+      );
+      final returned = child.code.singleWhere(
+        (word) => word.opcode == Opcode.return_,
+      );
+
+      expect(child.parameterCount, equals(1));
+      expect(prologue.a, equals(0));
+      expect(returned.b, equals(2));
+      expect(returned.c, equals(2));
+    });
+
+    test('vararg child open returns carry their hidden-frame count', () {
+      final artifact = CompilePipeline(
+        config: CompilePipelineConfig.luaBytecodeOptimized(),
+      ).compileSource('return function(x, ...) return ... end');
+      final main = const LuaBytecodeParser()
+          .parse(artifact.serializedBytes)
+          .mainPrototype;
+      final child = main.prototypes.single;
+      final returned = child.code.singleWhere(
+        (word) => word.opcode == Opcode.return_,
+      );
+
+      expect(child.parameterCount, equals(1));
+      expect(returned.b, equals(0));
+      expect(returned.c, equals(2));
+    });
+
     test('compiler records root _ENV before lowering', () {
       final ir = LualikeIrCompiler().compile(parse('return 1'));
 
@@ -154,6 +213,139 @@ void main() {
       expect(direct.maxStackSize, equals(3));
       expect(oneScratch.maxStackSize, equals(4));
       expect(twoScratch.maxStackSize, equals(5));
+    });
+
+    test('lowers arithmetic fallback operands with Lua 5.5 layout', () {
+      final lowered = _lower(
+        _prototype(
+          registerCount: 2,
+          constants: const <LualikeIrConstant>[
+            IntegerConstant(200),
+            IntegerConstant(300),
+            IntegerConstant(2),
+          ],
+          instructions: const <LualikeIrInstruction>[
+            ABCInstruction(
+              opcode: LualikeIrOpcode.addI,
+              a: 1,
+              b: 0,
+              c: 2,
+              k: true,
+            ),
+            ABCInstruction(
+              opcode: LualikeIrOpcode.subI,
+              a: 1,
+              b: 0,
+              c: 2,
+              k: true,
+            ),
+            ABCInstruction(
+              opcode: LualikeIrOpcode.addK,
+              a: 1,
+              b: 0,
+              c: 0,
+              k: true,
+            ),
+            ABCInstruction(
+              opcode: LualikeIrOpcode.subK,
+              a: 1,
+              b: 0,
+              c: 1,
+              k: true,
+            ),
+            ABCInstruction(
+              opcode: LualikeIrOpcode.divK,
+              a: 1,
+              b: 0,
+              c: 2,
+              k: true,
+            ),
+          ],
+        ),
+      );
+      final code = lowered.code;
+      var start = 0;
+
+      void expectPair({
+        required String opcode,
+        required String companion,
+        required int event,
+        int? immediate,
+        int? constantIndex,
+      }) {
+        final primaryIndex = code.indexWhere(
+          (word) => word.opcode.luaName == opcode,
+          start,
+        );
+        expect(primaryIndex, isNonNegative, reason: opcode);
+        final primary = code[primaryIndex];
+        final followup = code[primaryIndex + 1];
+        expect(followup.opcode.luaName, equals(companion));
+        expect(followup.a, equals(primary.b));
+        expect(followup.c, equals(event));
+        expect(followup.kFlag, isFalse);
+        if (immediate != null) {
+          expect(followup.signedB, equals(immediate));
+        }
+        if (constantIndex != null) {
+          expect(followup.b, equals(constantIndex));
+        }
+        start = primaryIndex + 2;
+      }
+
+      expectPair(opcode: 'ADDI', companion: 'MMBINI', event: 6, immediate: 2);
+      expectPair(opcode: 'ADDI', companion: 'MMBINI', event: 7, immediate: 2);
+      expectPair(
+        opcode: 'ADDK',
+        companion: 'MMBINK',
+        event: 6,
+        constantIndex: 0,
+      );
+      expectPair(
+        opcode: 'SUBK',
+        companion: 'MMBINK',
+        event: 7,
+        constantIndex: 1,
+      );
+      expectPair(
+        opcode: 'DIVK',
+        companion: 'MMBINK',
+        event: 11,
+        constantIndex: 2,
+      );
+    });
+
+    test('spilled high-index arithmetic constants use unflipped MMBIN', () {
+      final lowered = _lower(
+        _prototype(
+          registerCount: 2,
+          constants: List<LualikeIrConstant>.generate(
+            257,
+            (index) => IntegerConstant(index),
+          ),
+          instructions: const <LualikeIrInstruction>[
+            ABCInstruction(
+              opcode: LualikeIrOpcode.subK,
+              a: 1,
+              b: 0,
+              c: 256,
+              k: true,
+            ),
+          ],
+        ),
+      );
+      final arithmeticIndex = lowered.code.indexWhere(
+        (word) => word.opcode == Opcode.sub,
+      );
+      expect(arithmeticIndex, isNonNegative);
+      final arithmetic = lowered.code[arithmeticIndex];
+      final companion = lowered.code[arithmeticIndex + 1];
+
+      expect(companion.opcode, Opcode.mmBin);
+      expect(companion.a, equals(arithmetic.b));
+      expect(companion.b, equals(arithmetic.c));
+      expect(companion.c, equals(7));
+      expect(companion.kFlag, isFalse);
     });
 
     test('high constant table writes preserve constant-value k bit', () {

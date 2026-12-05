@@ -3,6 +3,7 @@ const mem = std.mem;
 const pattern = @import("pattern.zig");
 const string_patterns = @import("stdlib/string_patterns.zig").Library(@This());
 pub const parser = @import("parser.zig");
+const bytecode = @import("bytecode.zig");
 const base_lib = @import("stdlib/base.zig").Library(@This());
 const debug_lib = @import("stdlib/debug.zig").Library(@This());
 const utf8_lib = @import("stdlib/utf8.zig").Library(@This());
@@ -2221,6 +2222,31 @@ export fn rt_session_execute(handle: *anyopaque, source: [*]const u8, len: usize
     return 0;
 }
 
+/// Execute a bounded Lua 5.5 register-bytecode chunk. Unsupported chunks and
+/// opcodes fail explicitly; this entry point never falls back to source parsing.
+export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, len: usize) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    release(session.result);
+    session.result = nilV();
+    session.error_message[0] = 0;
+    session.state.err = 0;
+
+    var arena = std.heap.ArenaAllocator.init(Alloc);
+    defer arena.deinit();
+    const proto = bytecode.parse(arena.allocator(), bytes[0..len]) catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    const maybe_number = bytecode.execute(arena.allocator(), proto) catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    session.result = if (maybe_number) |number|
+        Value{ .type = .number, ._pad = undefined, .payload = .{ .n = number } }
+    else
+        nilV();
+    return 0;
+}
 
 fn ownedChunkCount(owner: *State) usize {
     var count: usize = 0;
