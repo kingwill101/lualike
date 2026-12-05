@@ -19,6 +19,7 @@ build/
 .kiro/
 lualike
 lualikebc
+lualike_rt
 test_runner
 test_runnerbc
 tmp/

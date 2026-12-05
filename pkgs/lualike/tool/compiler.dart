@@ -90,6 +90,13 @@ class SmartCompiler {
 
     // Collect all Dart files from source directories
     for (final dirName in sourceDirectories) {
+      final sourceFile = File(path.join(projectRoot, dirName));
+      if (await sourceFile.exists()) {
+        files.add(sourceFile);
+        totalFiles++;
+        dirStats[dirName] = 1;
+        continue;
+      }
       final dir = Directory(path.join(projectRoot, dirName));
       var dirFileCount = 0;
       if (await dir.exists()) {
@@ -203,6 +210,13 @@ class SmartCompiler {
 
       // Check if any source file is newer than the binary
       for (final dirName in sourceDirectories) {
+        final sourceFile = File(path.join(projectRoot, dirName));
+        if (await sourceFile.exists()) {
+          if ((await sourceFile.stat()).modified.isAfter(binaryStat.modified)) {
+            return false;
+          }
+          continue;
+        }
         final dir = Directory(path.join(projectRoot, dirName));
         if (await dir.exists()) {
           await for (final entity in dir.list(recursive: true)) {
@@ -428,6 +442,8 @@ class SmartCompiler {
   bool _isTrackedSource(String filePath) {
     return filePath.endsWith('.dart') ||
         filePath.endsWith('.c') ||
+        filePath.endsWith('.zig') ||
+        filePath.endsWith('.zon') ||
         filePath.endsWith('.h');
   }
 
