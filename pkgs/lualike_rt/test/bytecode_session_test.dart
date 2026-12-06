@@ -12,6 +12,104 @@ void main() {
         .serializedBytes,
   );
 
+  test('executes calls, captures, multiple results and varargs', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final entry in <String, Object?>{
+      'local function add(a,b) return a+b end; local result=add(20,22); return result':
+          42,
+      'local x=1; local function add(v) x=x+v; return x end; add(20); return add(21)':
+          42,
+      'local function make(x) return function(y) x=x+y; return x end end; local f=make(20); return f(22)':
+          42,
+      'local function make() local x=0; return function() x=x+1; return x end, function() return x end end; local inc,get=make(); inc(); inc(); return get()':
+          2,
+      'local function fact(n) if n<=1 then return 1 end; return n*fact(n-1) end; return fact(5)':
+          120,
+      'local function sum(n,a) if n==0 then return a end; return sum(n-1,a+1) end; return sum(10000,0)':
+          10000,
+      'local function f(...) return ... end; local a,b,c=f(10,nil,32); return a+c':
+          42,
+      'local function pair() return 20,22 end; local function add(a,b) return a+b end; return add(pair())':
+          42,
+      'local function values() return 20,nil,22 end; local t={1,values()}; return t[2]+t[4]':
+          42,
+      'local function f(a,b) return b end; return f(1)': null,
+      'local function f() return end; local a,b=f(); return a==nil and b==nil':
+          true,
+      'local f; do local x=20; f=function() return x end end; local x=99; return f()':
+          20,
+      'local f,g; do local x=20; f=function(v) x=v end; g=function() return x end end; f(42); return g()':
+          42,
+      'local t={x=20}; function t:add(n) self.x=self.x+n; return self.x end; return t:add(22)':
+          42,
+      'local t={}; local f=function() end; local g=function() end; t[f]=42; return t[f]==42 and t[g]==nil':
+          true,
+      'local function make() local _ENV={answer=42}; return function() return answer end end; local f=make(); return f()':
+          42,
+    }.entries) {
+      Object? result;
+      try {
+        result = session.executeBytecode(compile(entry.key));
+      } catch (error) {
+        fail('${entry.key}: $error');
+      }
+      expect(result, entry.value, reason: entry.key);
+    }
+  });
+
+  test('stored closures retain their code and close captures on errors', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final bytes = compile('local x=20; saved=function(y) x=x+y; return x end');
+    session.executeBytecode(bytes);
+    bytes.fillRange(0, bytes.length, 0);
+    expect(session.executeBytecode(compile('return saved(22)')), 42);
+    expect(
+      () => session.executeBytecode(
+        compile(
+          'local function bad(x) saved=function() return x end; local y=nil; return y+1 end; bad(73)',
+        ),
+      ),
+      throwsA(isA<NativeLuaException>()),
+    );
+    expect(session.executeBytecode(compile('return saved()')), 73);
+    session.executeBytecode(
+      compile('factory=function(x) return function() return x end end'),
+    );
+    final argumentChunk = compile(r'saved=factory("a\000\255")');
+    session.executeBytecode(argumentChunk);
+    argumentChunk.fillRange(0, argumentChunk.length, 0);
+    expect(session.executeBytecode(compile('return saved()')), [97, 0, 255]);
+  });
+
+  test('bounds non-tail recursion without overflowing the host stack', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    expect(
+      () => session.executeBytecode(
+        compile(
+          'local function recurse(n) return 1+recurse(n+1) end; return recurse(0)',
+        ),
+      ),
+      throwsA(
+        isA<NativeLuaException>().having(
+          (error) => error.message,
+          'message',
+          'CallDepthExceeded',
+        ),
+      ),
+    );
+    expect(session.executeBytecode(compile('return 42')), 42);
+  });
+
+  test('executes upstream closures calls and open results', () async {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final bytes = await File('test/fixtures/upstream_calls.luac').readAsBytes();
+    expect(session.executeBytecode(bytes), 42);
+  });
+
   test('executes table constructors, typed keys and raw length', () {
     final session = NativeLuaSession();
     addTearDown(session.close);
@@ -303,16 +401,7 @@ void main() {
           .readAsBytes();
       final session = NativeLuaSession();
       try {
-        expect(
-          () => session.executeBytecode(Uint8List.fromList(bytes)),
-          throwsA(
-            isA<NativeLuaException>().having(
-              (error) => error.message,
-              'message',
-              'UnsupportedOpcode',
-            ),
-          ),
-        );
+        expect(session.executeBytecode(Uint8List.fromList(bytes)), 5);
       } finally {
         session.close();
       }
@@ -364,31 +453,28 @@ void main() {
     }
   });
 
-  test(
-    'rejects unimplemented opcodes rather than entering source execution',
-    () {
-      final artifact = CompilePipeline(
-        config: CompilePipelineConfig.luaBytecodeOptimized(),
-      ).compileSource('return print("not called")');
-      final session = NativeLuaSession();
-      try {
-        expect(
-          () => session.executeBytecode(
-            Uint8List.fromList(artifact.serializedBytes),
+  test('missing stdlib calls fail rather than entering source execution', () {
+    final artifact = CompilePipeline(
+      config: CompilePipelineConfig.luaBytecodeOptimized(),
+    ).compileSource('return print("not called")');
+    final session = NativeLuaSession();
+    try {
+      expect(
+        () => session.executeBytecode(
+          Uint8List.fromList(artifact.serializedBytes),
+        ),
+        throwsA(
+          isA<NativeLuaException>().having(
+            (error) => error.message,
+            'message',
+            'CallTypeError',
           ),
-          throwsA(
-            isA<NativeLuaException>().having(
-              (error) => error.message,
-              'message',
-              'UnsupportedOpcode',
-            ),
-          ),
-        );
-      } finally {
-        session.close();
-      }
-    },
-  );
+        ),
+      );
+    } finally {
+      session.close();
+    }
+  });
 
   test('preserves exact integer constants through the native ABI', () async {
     final session = NativeLuaSession();
