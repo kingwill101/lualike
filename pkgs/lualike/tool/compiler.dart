@@ -33,6 +33,7 @@ class SmartCompiler {
   final String binaryName;
   final List<String> sourceDirectories;
   final String dartPath;
+  final String target;
 
   SmartCompiler({
     required this.projectRoot,
@@ -46,6 +47,7 @@ class SmartCompiler {
       '../lualike_ffi/hook',
     ],
     String dartPath = 'dart',
+    this.target = 'bin/main.dart',
   }) : binaryName = getExecutableName(binaryName),
        dartPath = getExecutableName(dartPath);
 
@@ -60,7 +62,10 @@ class SmartCompiler {
         .basename(binaryName)
         .replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '_');
     final digest = sha256
-        .convert(utf8.encode(_resolvedBinaryPath))
+        // A custom launcher path may be reused for distinct entry points.
+        .convert(
+          utf8.encode('$_resolvedBinaryPath\u0000${path.normalize(target)}'),
+        )
         .toString()
         .substring(0, 12);
     return '${baseName}_$digest';
@@ -72,8 +77,12 @@ class SmartCompiler {
 
   String get _bundleOutputPath => path.join(_cachePath, 'native_build');
 
-  String get _binaryPath =>
-      path.join(_bundleOutputPath, 'bundle', 'bin', getExecutableName('main'));
+  String get _binaryPath => path.join(
+    _bundleOutputPath,
+    'bundle',
+    'bin',
+    getExecutableName(path.basenameWithoutExtension(target)),
+  );
 
   String get _launcherPath => _resolvedBinaryPath;
 
@@ -268,7 +277,7 @@ class SmartCompiler {
         '--output',
         _bundleOutputPath,
         '--target',
-        path.join('bin', 'main.dart'),
+        target,
         '--verbosity',
         'warning',
       ],

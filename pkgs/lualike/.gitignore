@@ -20,6 +20,7 @@ build/
 lualike
 lualikebc
 lualike_rt
+lualike_rt_bytecode
 test_runner
 test_runnerbc
 tmp/

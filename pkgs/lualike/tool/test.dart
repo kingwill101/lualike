@@ -9,6 +9,8 @@ import 'package:artisanal/args.dart';
 import 'package:artisanal/artisanal.dart' show Console;
 import 'package:artisanal/style.dart';
 import 'package:http/http.dart' as http;
+import 'package:lualike/lualike.dart'
+    show CompilePipeline, CompilePipelineConfig;
 import 'package:path/path.dart' as path;
 
 import 'compiler.dart';
@@ -214,13 +216,17 @@ Future<SmartCompileResult> compile({
   String? binaryPath,
   String cacheDir = '.build_cache',
   bool nativeRt = false,
+  bool nativeBytecode = false,
 }) async {
   final compiler = SmartCompiler(
-    projectRoot: nativeRt ? path.absolute('../lualike_rt') : '.',
+    projectRoot: nativeRt || nativeBytecode
+        ? path.absolute('../lualike_rt')
+        : '.',
     dartPath: dartPath ?? getExecutableName('dart'),
     cacheDir: path.absolute(cacheDir),
     binaryName: binaryPath ?? 'lualike',
-    sourceDirectories: nativeRt
+    target: nativeBytecode ? 'bin/bytecode.dart' : 'bin/main.dart',
+    sourceDirectories: nativeRt || nativeBytecode
         ? const [
             'bin',
             'lib',
@@ -394,6 +400,7 @@ Future<List<TestResult>> runTests({
   bool ir = false,
   bool luaBytecode = false,
   bool nativeRt = false,
+  bool nativeBytecode = false,
   int? timeoutSeconds,
 }) async {
   final results = <TestResult>[];
@@ -414,7 +421,7 @@ Future<List<TestResult>> runTests({
     final initParts = <String>[];
     initParts.add(port ? '_port = true' : '_port = false');
     initParts.add(soft ? '_soft = true' : '_soft = false');
-    if (!nativeRt) {
+    if (!nativeRt && !nativeBytecode) {
       initParts.add("package.path = 'luascripts/test/?.lua;' .. package.path");
     }
     final initCode = initParts.join('; ');
@@ -450,94 +457,125 @@ Future<List<TestResult>> runTests({
     // as relative paths under luascripts/test/.
     final workingDir = Directory.current.path;
 
-    final processArgs = <String>[];
-    if (debug) {
-      processArgs.add('--debug');
-    }
-    if (ir) {
-      processArgs.add('--ir');
-    }
-    if (luaBytecode) {
-      processArgs.add('--lua-bytecode');
-    }
-    final initSnippet = inlineCode == null && !nativeRt
-        ? "$initCode; dofile('$targetPath')"
-        : initCode;
-    processArgs.add('-e');
-    processArgs.add(initSnippet);
-    if (inlineCode != null) {
-      processArgs.add('-e');
-      processArgs.add(inlineCode);
-    } else if (nativeRt) {
-      // The native CLI loads the file; never route through a stub dofile().
-      processArgs.add(targetPath!);
-    }
-
-    final process = await Process.start(
-      binaryPath,
-      processArgs, // Pass built arguments
-      environment: environment,
-      workingDirectory: workingDir,
-    );
-
-    // Set up streaming for verbose mode
+    Directory? chunkDirectory;
+    late final TestResult result;
     final streamOutput = verbose;
+    try {
+      final processArgs = <String>[];
+      if (debug) {
+        processArgs.add('--debug');
+      }
+      if (ir) {
+        processArgs.add('--ir');
+      }
+      if (luaBytecode) {
+        processArgs.add('--lua-bytecode');
+      }
+      final initSnippet = inlineCode == null && !nativeRt && !nativeBytecode
+          ? "$initCode; dofile('$targetPath')"
+          : initCode;
+      File? serializedChunk;
+      if (nativeBytecode) {
+        final testSource =
+            inlineCode ?? latin1.decode(await File(targetPath!).readAsBytes());
+        final source = '$initCode; $testSource';
+        final chunk = CompilePipeline(
+          config: CompilePipelineConfig.luaBytecodeOptimized(),
+        ).compileSource(source, chunkName: '=$file');
+        chunkDirectory = await Directory.systemTemp.createTemp(
+          'lualike-bytecode-',
+        );
+        serializedChunk = File(path.join(chunkDirectory.path, 'chunk.luac'));
+        await serializedChunk.writeAsBytes(chunk.serializedBytes);
+        processArgs.add(serializedChunk.path);
+      } else {
+        processArgs.add('-e');
+        processArgs.add(initSnippet);
+      }
+      if (inlineCode != null && !nativeBytecode) {
+        processArgs.add('-e');
+        processArgs.add(inlineCode);
+      } else if (nativeRt) {
+        // The native CLI loads the file; never route through a stub dofile().
+        processArgs.add(targetPath!);
+      }
 
-    // Print header for streamed output if verbose is enabled
-    if (streamOutput) {
-      console.writeln('');
-      console.write(
-        Style().foreground(Colors.cyan).bold().render("Live output:"),
+      final process = await Process.start(
+        binaryPath,
+        processArgs,
+        environment: environment,
+        workingDirectory: workingDir,
       );
-      console.writeln('');
+      // Set up streaming for verbose mode
+      // Print header for streamed output if verbose is enabled
+      if (streamOutput) {
+        console.writeln('');
+        console.write(
+          Style().foreground(Colors.cyan).bold().render("Live output:"),
+        );
+        console.writeln('');
+      }
+
+      // Collect stdout and stderr
+      final stdoutFuture = collectProcessOutput(
+        process.stdout,
+        streaming: streamOutput,
+        color: Colors.white,
+      );
+      final stderrFuture = collectProcessOutput(
+        process.stderr,
+        streaming: streamOutput,
+        color: Colors.red,
+      );
+
+      // Wait for process to complete
+      var timedOut = false;
+      final exitCode = timeoutSeconds == null
+          ? await process.exitCode
+          : await process.exitCode.timeout(
+              Duration(seconds: timeoutSeconds),
+              onTimeout: () async {
+                timedOut = true;
+                process.kill();
+                await Future<void>.delayed(const Duration(milliseconds: 200));
+                if (process.kill(ProcessSignal.sigkill)) {
+                  await Future<void>.delayed(const Duration(milliseconds: 100));
+                }
+                return 124;
+              },
+            );
+      stopwatch.stop();
+
+      // Get collected output
+      final stdout = await stdoutFuture;
+      final stderr = await stderrFuture;
+      if (timedOut) {
+        stderr.add('Timed out after ${timeoutSeconds}s');
+      }
+
+      // Create test result
+      result = TestResult(
+        fileName: file,
+        exitCode: exitCode,
+        duration: stopwatch.elapsed,
+        output: stdout,
+        errors: stderr,
+        timedOut: timedOut,
+      );
+    } catch (error) {
+      stopwatch.stop();
+      result = TestResult(
+        fileName: file,
+        exitCode: 1,
+        duration: stopwatch.elapsed,
+        output: const [],
+        errors: ['Test preparation/execution failed: $error'],
+      );
+    } finally {
+      if (chunkDirectory != null) {
+        await chunkDirectory.delete(recursive: true);
+      }
     }
-
-    // Collect stdout and stderr
-    final stdoutFuture = collectProcessOutput(
-      process.stdout,
-      streaming: streamOutput,
-      color: Colors.white,
-    );
-    final stderrFuture = collectProcessOutput(
-      process.stderr,
-      streaming: streamOutput,
-      color: Colors.red,
-    );
-
-    // Wait for process to complete
-    var timedOut = false;
-    final exitCode = timeoutSeconds == null
-        ? await process.exitCode
-        : await process.exitCode.timeout(
-            Duration(seconds: timeoutSeconds),
-            onTimeout: () async {
-              timedOut = true;
-              process.kill();
-              await Future<void>.delayed(const Duration(milliseconds: 200));
-              if (process.kill(ProcessSignal.sigkill)) {
-                await Future<void>.delayed(const Duration(milliseconds: 100));
-              }
-              return 124;
-            },
-          );
-    stopwatch.stop();
-
-    // Get collected output
-    final stdout = await stdoutFuture;
-    final stderr = await stderrFuture;
-    if (timedOut) {
-      stderr.add('Timed out after ${timeoutSeconds}s');
-    }
-
-    // Create test result
-    final result = TestResult(
-      fileName: file,
-      exitCode: exitCode,
-      duration: stopwatch.elapsed,
-      output: stdout,
-      errors: stderr,
-      timedOut: timedOut,
-    );
 
     results.add(result);
 
@@ -769,6 +807,13 @@ class TestRunner extends CommandRunner {
             'Builds the optional lualike_rt CLI with native assets.',
       )
       ..addFlag(
+        'native-bytecode',
+        negatable: false,
+        help:
+            'Compile each test with the Dart Lua 5.5 compiler and execute '
+            'the serialized chunk in the Zig runtime.',
+      )
+      ..addFlag(
         'all-engines',
         negatable: false,
         help:
@@ -801,19 +846,30 @@ class TestRunner extends CommandRunner {
     }
     final configuredBinary = r['lualike-bin'] as String?;
     final nativeRt = r['native-rt'] as bool;
-    if (nativeRt &&
+    final nativeBytecode = r['native-bytecode'] as bool;
+    if (nativeRt && nativeBytecode) {
+      throw ArgumentError('--native-rt and --native-bytecode are exclusive');
+    }
+    if ((nativeRt || nativeBytecode) &&
         ((r['all-engines'] as bool) ||
             (r['ir'] as bool) ||
             (r['lua-bytecode'] as bool) ||
             (r['debug'] as bool))) {
       throw ArgumentError(
-        '--native-rt cannot be combined with Dart engine/debug flags',
+        '--native-rt/--native-bytecode cannot be combined with Dart '
+        'engine/debug flags',
       );
     }
     var lualikeBinaryPath = configuredBinary == null
         ? path.join(
             Directory.current.path,
-            getExecutableName(nativeRt ? 'lualike_rt' : 'lualike'),
+            getExecutableName(
+              nativeBytecode
+                  ? 'lualike_rt_bytecode'
+                  : nativeRt
+                  ? 'lualike_rt'
+                  : 'lualike',
+            ),
           )
         : path.normalize(
             path.isAbsolute(configuredBinary)
@@ -853,6 +909,7 @@ class TestRunner extends CommandRunner {
             binaryPath: lualikeBinaryPath,
             cacheDir: lualikeCacheDir,
             nativeRt: nativeRt,
+            nativeBytecode: nativeBytecode,
           );
     lualikeBinaryPath = compileResult.executablePath ?? lualikeBinaryPath;
     if (shouldSkipCompile) {
@@ -877,7 +934,9 @@ class TestRunner extends CommandRunner {
       }
       timeoutSeconds = parsedTimeout == 0 ? null : parsedTimeout;
     } else {
-      timeoutSeconds = nativeRt || !compileResult.recompiled ? 45 : null;
+      timeoutSeconds = nativeRt || nativeBytecode || !compileResult.recompiled
+          ? 45
+          : null;
     }
 
     if (timeoutSeconds != null) {
@@ -1029,6 +1088,7 @@ class TestRunner extends CommandRunner {
         ir: r['ir'] as bool,
         luaBytecode: r['lua-bytecode'] as bool,
         nativeRt: nativeRt,
+        nativeBytecode: nativeBytecode,
         timeoutSeconds: timeoutSeconds,
       );
 
