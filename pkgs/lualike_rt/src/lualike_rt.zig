@@ -2261,8 +2261,14 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
             return 1;
         };
     }
-    const result = bytecode.executePrepared(arena.allocator(), prepared, &session.bytecode_globals) catch |err| {
+    bytecode.openLibraries(&session.bytecode_globals) catch |err| {
         session.setError(@errorName(err));
+        return 1;
+    };
+    const result = bytecode.executePrepared(arena.allocator(), prepared, &session.bytecode_globals) catch |err| {
+        const value = session.bytecode_globals.last_error;
+        session.setError(if (err == error.LuaError and value != null and value.? == .string)
+            value.?.string else @errorName(err));
         return 1;
     };
     if (result) |value| switch (value) {
@@ -2284,7 +2290,7 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
             };
             session.result = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = string } };
         },
-        .table, .function => {
+        .table, .function, .native => {
             session.setError("unsupported bytecode result type");
             return 2;
         },
@@ -2717,6 +2723,24 @@ test "stdlib registration — all 6 functions accessible" {
         lualike_getfield_c(null, &v, &L.globals, @ptrCast(@constCast(name)));
         try testing.expectEqual(v.type, Type.nativefn);
     }
+}
+
+test "shared base select preserves result lists and respects C ABI capacity" {
+    const state = lualike_newstate() orelse return error.OutOfMemory;
+    defer lualike_freestate(state);
+    var args: [4]Value = @splat(nilV());
+    for ([_]f64{ 2, 10, 20, 22 }, 0..) |number, index| lualike_pushnumber(&args[index], number);
+    var results: [4]Value = @splat(nilV());
+    defer for (results) |value| release(value);
+    var count: i32 = 0;
+    base_lib.stdSelect(state, &args, args.len, &results, results.len, &count);
+    try testing.expectEqual(@as(i32, 2), count);
+    try testing.expectEqual(@as(f64, 20), results[0].payload.n);
+    try testing.expectEqual(@as(f64, 22), results[1].payload.n);
+    lualike_pushnumber(&results[1], 99);
+    base_lib.stdSelect(state, &args, args.len, &results, 1, &count);
+    try testing.expectEqual(@as(i32, 1), count);
+    try testing.expectEqual(@as(f64, 99), results[1].payload.n);
 }
 
 test "call native function via lualike_call" {

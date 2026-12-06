@@ -371,7 +371,7 @@ fn isHexDigit(c: u8) bool {
     return isDigit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
 }
 
-fn parseLuaFloat(text: []const u8) error{InvalidNumber}!f64 {
+pub fn parseLuaFloat(text: []const u8) error{InvalidNumber}!f64 {
     if (text.len < 2 or text[0] != '0' or (text[1] != 'x' and text[1] != 'X'))
         return std.fmt.parseFloat(f64, text) catch error.InvalidNumber;
     var i: usize = 2;

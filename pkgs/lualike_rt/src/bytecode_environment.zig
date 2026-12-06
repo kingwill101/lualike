@@ -13,9 +13,12 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         closure_budget: usize = 16 * 1024 * 1024,
         code_arenas: std.ArrayList(std.heap.ArenaAllocator) = .empty,
         code_budget: usize = 64 * 1024 * 1024,
+        builtins_installed: bool = false,
+        last_error: ?Value = null,
         const TableType = @import("bytecode_table.zig").Table(Value);
 
         pub fn deinit(self: *Self) void {
+            self.clearError();
             // Objects live until session destruction. Traversing ownership,
             // rather than table references, also frees cycles exactly once.
             for (self.tables.items) |table| {
@@ -90,6 +93,17 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 self.closure_budget += value.string.len;
                 self.allocator.free(value.string);
             }
+        }
+
+        pub fn clearError(self: *Self) void {
+            if (self.last_error) |value| self.freeCapture(value);
+            self.last_error = null;
+        }
+
+        pub fn setError(self: *Self, value: Value) !void {
+            const owned = try self.ownCapture(value);
+            self.clearError();
+            self.last_error = owned;
         }
 
         /// Transfer ownership only for chunks whose nested prototypes can escape.

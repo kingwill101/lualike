@@ -85,6 +85,16 @@ pub const Constant = union(enum) {
     string: []const u8,
     table: *Table,
     function: *Closure,
+    native: NativeFunction,
+};
+
+/// Synchronous typed native calls. Results may borrow arguments, static storage,
+/// context.output, or context.allocator, never the native function's stack.
+pub const NativeFunction = *const fn (*NativeContext, []const Constant) anyerror![]const Constant;
+pub const NativeContext = struct {
+    environment: *Environment,
+    allocator: std.mem.Allocator,
+    output: *std.ArrayList(Constant),
 };
 
 pub const Table = @import("bytecode_table.zig").Table(Constant);
@@ -387,11 +397,18 @@ pub fn prepare(allocator: std.mem.Allocator, root: Prototype) !PreparedPrototype
     return .{ .root = root };
 }
 
+pub fn openLibraries(environment: *Environment) !void {
+    if (environment.builtins_installed) return;
+    try @import("stdlib/base.zig").BytecodeLibrary(@This()).install(environment);
+    environment.builtins_installed = true;
+}
+
 pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype, environment: ?*Environment) !?Constant {
     const root_proto = prepared.root;
     var temporary: Environment = .{ .allocator = allocator };
     defer temporary.deinit();
     const env = environment orelse &temporary;
+    env.clearError();
     const heap = env.allocator;
     var root_cells = [_]Upvalue{.{}} ** 255;
     defer for (root_cells) |cell| env.freeCapture(cell.closed);
@@ -405,6 +422,7 @@ pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype
     var stack: std.ArrayList(*Frame) = .empty;
     var pool: std.ArrayList(*Frame) = .empty;
     var transfer: std.ArrayList(Constant) = .empty;
+    var native_output: std.ArrayList(Constant) = .empty;
     defer {
         for (stack.items) |frame| {
             frame.close(env, 0) catch {};
@@ -418,6 +436,7 @@ pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype
         stack.deinit(heap);
         pool.deinit(heap);
         transfer.deinit(heap);
+        native_output.deinit(heap);
     }
     try pushFrame(heap, &stack, &pool, &root, &.{}, 0, null);
     var string_budget: usize = max_chunk_bytes;
@@ -491,9 +510,29 @@ pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype
             },
             opcode_call, opcode_tail_call => {
                 const callee = try readRegister(registers, a);
-                if (callee != .function) return error.CallTypeError;
+                if (callee != .function and callee != .native) return error.CallTypeError;
                 const count = if (b == 0) try openCount(previous_top, a + 1) else b - 1;
                 try transferRegisters(heap, &transfer, registers, a + 1, count);
+                if (callee == .native) {
+                    if (op == opcode_tail_call) try frame.close(env, 0);
+                    native_output.clearRetainingCapacity();
+                    var context: NativeContext = .{
+                        .environment = env,
+                        .allocator = allocator,
+                        .output = &native_output,
+                    };
+                    const returned = try callee.native(&context, transfer.items);
+                    if (returned.len > 4096) return error.ResultLimitExceeded;
+                    if (op == opcode_tail_call) {
+                        switch (try finishFrame(heap, env, &stack, &pool, returned)) {
+                            .root => |value| return rootResult(value, environment),
+                            .resumed => continue,
+                        }
+                    }
+                    try storeResults(heap, frame, a, if (c == 0) null else c - 1, returned);
+                    frame.pc = pc + 1;
+                    continue;
+                }
                 if (op == opcode_tail_call) {
                     const base = frame.return_base;
                     const expected = frame.return_count;
@@ -648,25 +687,10 @@ pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype
                 else
                     b - 1;
                 try transferRegisters(heap, &transfer, registers, a, count);
-                try frame.close(env, 0);
-                _ = stack.pop();
-                const base = frame.return_base;
-                const expected = frame.return_count;
-                recycleFrame(heap, &pool, frame);
-                if (stack.items.len == 0) {
-                    if (transfer.items.len == 0) return null;
-                    const value = transfer.items[0];
-                    if (environment == null and (value == .table or value == .function))
-                        return error.MissingEnvironment;
-                    return value;
+                switch (try finishFrame(heap, env, &stack, &pool, transfer.items)) {
+                    .root => |value| return rootResult(value, environment),
+                    .resumed => continue,
                 }
-                const caller = stack.items[stack.items.len - 1];
-                const wanted = expected orelse transfer.items.len;
-                try caller.ensureRegisters(heap, base + wanted);
-                for (0..wanted) |index|
-                    caller.registers.items[base + index] = if (index < transfer.items.len) transfer.items[index] else .nil;
-                caller.open_top = if (expected == null) base + wanted else null;
-                continue;
             },
             opcode_mm_bin, opcode_mm_bin_i, opcode_mm_bin_k => return error.UnsupportedMetamethodOpcode,
             else => return error.UnsupportedOpcode,
@@ -674,6 +698,37 @@ pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype
         frame.pc = pc + 1;
     }
     return error.MissingReturn;
+}
+
+const Completion = union(enum) { root: ?Constant, resumed };
+
+fn rootResult(value: ?Constant, environment: ?*Environment) !?Constant {
+    if (value) |result| {
+        if (environment == null and (result == .table or result == .function))
+            return error.MissingEnvironment;
+    }
+    return value;
+}
+
+fn storeResults(heap: std.mem.Allocator, frame: *Frame, base: usize, expected: ?usize, returned: []const Constant) !void {
+    const wanted = expected orelse returned.len;
+    try frame.ensureRegisters(heap, base + wanted);
+    for (0..wanted) |index|
+        frame.registers.items[base + index] = if (index < returned.len) returned[index] else .nil;
+    frame.open_top = if (expected == null) base + wanted else null;
+}
+
+fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), returned: []const Constant) !Completion {
+    const frame = stack.items[stack.items.len - 1];
+    try frame.close(env, 0);
+    _ = stack.pop();
+    const base = frame.return_base;
+    const expected = frame.return_count;
+    recycleFrame(heap, pool, frame);
+    if (stack.items.len == 0)
+        return .{ .root = if (returned.len == 0) null else returned[0] };
+    try storeResults(heap, stack.items[stack.items.len - 1], base, expected, returned);
+    return .resumed;
 }
 
 fn pushFrame(heap: std.mem.Allocator, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), function: *const Closure, args: []const Constant, base: usize, count: ?usize) !void {
@@ -1002,6 +1057,7 @@ fn comparison(op: u32, left: Constant, right: Constant) !bool {
             .string => |s| std.mem.eql(u8, s, right.string),
             .table => |t| t == right.table,
             .function => |f| f == right.function,
+            .native => |f| f == right.native,
             else => false,
         };
     }

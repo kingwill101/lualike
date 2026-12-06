@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -11,6 +12,106 @@ void main() {
         .compileSource(source)
         .serializedBytes,
   );
+
+  test('native base calls preserve values and open result lists', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final entry in <String, Object?>{
+      'return assert(9223372036854775807)': 9223372036854775807,
+      'local t={}; local f=function() end; local a,b,c=assert(t,f,9223372036854775807); return a==t and b==f and c==9223372036854775807':
+          true,
+      'local function check(...) return assert(...) end; return check(42)': 42,
+      'local a,b=select(2,10,20,22); return a+b': 42,
+      'return select("#", 10, nil, 32)': 3,
+      'return select("#suffix", 10, nil, 32)': 3,
+      'return select(-1,10,nil,42)': 42,
+      'return select("0xffffffffffffffff",10,42)': 42,
+      'return select("2e0",10,42)': 42,
+      'return select("#",select(-2,10,nil,42))': 2,
+      'return select("#",select(9,10,20))': 0,
+      'return _G.assert == assert and type(assert) == "function"': true,
+      'local t={}; t[assert]=42; return t[_G.assert]': 42,
+    }.entries) {
+      expect(
+        session.executeBytecode(compile(entry.key)),
+        entry.value,
+        reason: entry.key,
+      );
+    }
+    for (final entry in <String, String>{
+      'return type(nil)': 'nil',
+      'return type(9223372036854775807)': 'number',
+      'return type(1.5)': 'number',
+      'return type({})': 'table',
+      'return type(function() end)': 'function',
+      'return type(select)': 'function',
+    }.entries) {
+      expect(
+        utf8.decode(session.executeBytecode(compile(entry.key)) as Uint8List),
+        entry.value,
+      );
+    }
+  });
+
+  test(
+    'base registration does not overwrite session globals on later calls',
+    () {
+      final session = NativeLuaSession();
+      final other = NativeLuaSession();
+      addTearDown(session.close);
+      addTearDown(other.close);
+      session.executeBytecode(
+        compile('assert=function(value) return value+1 end'),
+      );
+      expect(session.executeBytecode(compile('return assert(41)')), 42);
+      expect(other.executeBytecode(compile('return assert(41)')), 41);
+    },
+  );
+
+  test('native base failures propagate and leave the next call usable', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final entry in <String, String>{
+      'assert(false, "boom")': 'boom',
+      'assert()': 'value expected',
+      'type()': 'value expected',
+      'select(0,10,20)': 'index out of range',
+      'select(-3,10,20)': 'index out of range',
+      'select(1.5,10,20)': 'integer representation',
+      'select("bad",10,20)': 'number expected',
+      r'assert(false, "\255")': '\ufffd',
+    }.entries) {
+      expect(
+        () => session.executeBytecode(compile(entry.key), discardResult: true),
+        throwsA(
+          isA<NativeLuaException>().having(
+            (e) => e.message,
+            'message',
+            contains(entry.value),
+          ),
+        ),
+        reason: entry.key,
+      );
+      expect(session.executeBytecode(compile('return assert(42)')), 42);
+    }
+    // The source tree-walker still does not expand multi-result assignments.
+    // Exercise its shared native select adapter without relying on that gap.
+    expect(session.execute('return select(2,10,42)'), 42.0);
+    expect(
+      () => session.execute('select(0,10,20)'),
+      throwsA(
+        isA<NativeLuaException>().having(
+          (e) => e.message,
+          'message',
+          contains('index out of range'),
+        ),
+      ),
+    );
+    expect(
+      () => session.execute(r'assert(false, "\255")'),
+      throwsA(isA<NativeLuaException>()),
+    );
+  });
 
   test('executes calls, captures, multiple results and varargs', () {
     final session = NativeLuaSession();

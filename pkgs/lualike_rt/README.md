@@ -97,7 +97,10 @@ calls/tail calls, ordinary varargs, and fixed/open multiple returns.
 Global reads and writes through the main `_ENV`
 upvalue use a per-session environment that can also retain tables.
 Bytecode globals persist between bytecode calls but are separate from the source
-interpreter's globals. There are no bytecode standard-library functions yet.
+interpreter's globals. The initial bytecode base library provides `assert`,
+`type`, and `select`, plus `_G` and `_VERSION`. Native calls use typed values
+directly, preserving exact integers and table/function identity. These functions
+share their language rules with the existing native source-engine adapters.
 
 The loader validates the Lua 5.5 header, prototype sections, operand bounds,
 and branch destinations, including rejecting jumps into companion/data words.
@@ -124,7 +127,8 @@ Captured locals share cells that close on block exit, return, tail call, or erro
 The Dart API exposes only the first scalar return, not tables/functions or a
 multiple-result list. Execution-only callers can use `discardResult: true`.
 
-Standard-library/native function dispatch, generic `for`, named-vararg tables,
+Most standard-library functions (including `print`, `pcall`, and `load`),
+generic `for`, named-vararg tables,
 metamethods, coroutines, and to-be-closed (`TBC`) variables remain unsupported.
 Numeric `for` accepts
 numeric operands, not numeric-string coercions yet. String comparisons use byte
@@ -223,7 +227,7 @@ removed even when compilation, process startup, or execution fails.
 
 This mode is a bring-up path, not a conformance pass. The normal `_soft` and
 `_port` assignments now work; simple arithmetic, branches and numeric loops can
-run through `--native-bytecode --exec`. Standard-library calls and other missing
+run through `--native-bytecode --exec`. Missing standard-library calls and other
 VM features still fail explicitly. Fixed-count and open-result `SETLIST`
 constructors are supported.
 Compiler failures are reported per test and

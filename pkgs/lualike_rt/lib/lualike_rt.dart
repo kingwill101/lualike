@@ -60,11 +60,7 @@ final class NativeLuaSession {
       // Status 2 means execution succeeded but its return cannot cross the
       // scalar ABI. It is not a script error when the caller discards results.
       if (status != 0 && !(discardResult && status == 2)) {
-        final message = native
-            .lualike_session_error(_handle)
-            .cast<Utf8>()
-            .toDartString();
-        throw NativeLuaException(status, message);
+        throw NativeLuaException(status, _errorMessage());
       }
       if (discardResult) return null;
       return switch (native.lualike_session_result_type(_handle)) {
@@ -92,7 +88,8 @@ final class NativeLuaSession {
   /// and strings are copied [Uint8List] values.
   ///
   /// Bytecode globals persist across bytecode calls in this session. They are
-  /// separate from the source interpreter's globals and have no stdlib yet.
+  /// separate from the source interpreter's globals. The initial base library
+  /// provides `assert`, `type`, and `select`; most other libraries are absent.
   /// Tables, closures and retained code stay in the session until [close];
   /// allocation is bounded but unreachable objects are not yet collected.
   /// Multiple results are supported inside the VM; this API exposes the first.
@@ -114,11 +111,7 @@ final class NativeLuaSession {
         bytes.length,
       );
       if (status != 0 && !(discardResult && status == 2)) {
-        final message = native
-            .lualike_session_error(_handle)
-            .cast<Utf8>()
-            .toDartString();
-        throw NativeLuaException(status, message);
+        throw NativeLuaException(status, _errorMessage());
       }
       if (discardResult) return null;
       return switch (native.lualike_session_result_type(_handle)) {
@@ -138,6 +131,14 @@ final class NativeLuaSession {
     } finally {
       calloc.free(buffer);
     }
+  }
+
+  String _errorMessage() {
+    final text = native.lualike_session_error(_handle).cast<Utf8>();
+    return utf8.decode(
+      text.cast<Uint8>().asTypedList(text.length),
+      allowMalformed: true,
+    );
   }
 
   /// Releases the session. Calling this more than once is harmless.

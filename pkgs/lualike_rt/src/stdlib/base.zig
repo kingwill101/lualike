@@ -1,9 +1,136 @@
 const std = @import("std");
+const shared = @import("base_operations.zig");
+
+/// The bytecode ABI adapts values, not the language rules in Operations.
+pub fn BytecodeLibrary(comptime Core: type) type {
+    return struct {
+        const Adapter = struct {
+            const Value = Core.Constant;
+            pub const ValueType = Value;
+            pub const Context = Core.NativeContext;
+            pub fn truthy(value: Value) bool {
+                return switch (value) {
+                    .nil => false,
+                    .boolean => |b| b,
+                    else => true,
+                };
+            }
+            pub fn text(value: Value) ?[]const u8 {
+                return if (value == .string) value.string else null;
+            }
+            pub fn integer(value: Value) !i64 {
+                return switch (value) {
+                    .integer => |n| n,
+                    .number => |n| shared.integerFromFloat(n),
+                    .string => |s| shared.integerFromString(s),
+                    else => error.ExpectedNumber,
+                };
+            }
+            pub fn integerResult(_: *Context, value: i64) Value {
+                return .{ .integer = value };
+            }
+            pub fn string(_: *Context, bytes: []const u8) Value {
+                return .{ .string = bytes };
+            }
+            pub fn one(ctx: *Context, value: Value) ![]const Value {
+                try ctx.output.append(ctx.environment.allocator, value);
+                return ctx.output.items;
+            }
+            pub fn typeName(value: Value) []const u8 {
+                return switch (value) {
+                    .nil => "nil",
+                    .boolean => "boolean",
+                    .integer, .number => "number",
+                    .string => "string",
+                    .table => "table",
+                    .function, .native => "function",
+                };
+            }
+            pub fn fail(ctx: *Context, value: ?Value, fallback: []const u8) anyerror {
+                ctx.environment.setError(value orelse .{ .string = fallback }) catch |err| return err;
+                return error.LuaError;
+            }
+        };
+        const Common = shared.Operations(Adapter);
+        pub fn install(env: *Core.Environment) !void {
+            try env.set("assert", .{ .native = Common.assertValues });
+            try env.set("type", .{ .native = Common.typeValues });
+            try env.set("select", .{ .native = Common.selectValues });
+            try env.set("_G", .{ .table = try env.globalTable() });
+            try env.set("_VERSION", .{ .string = "Lua 5.5" });
+        }
+    };
+}
 
 pub fn Library(comptime Core: type) type {
     return struct {
         const State = Core.State;
         const Value = Core.Value;
+        const Adapter = struct {
+            pub const ValueType = Core.Value;
+            pub const Context = struct { state: *State, single: [1]Value = .{Core.nilV()} };
+            pub fn truthy(value: Value) bool {
+                return Core.lualike_istruthy(&value);
+            }
+            pub fn text(value: Value) ?[]const u8 {
+                if (value.type != .string) return null;
+                const s = value.payload.s orelse return null;
+                return s.data[0..s.len];
+            }
+            pub fn integer(value: Value) !i64 {
+                if (value.type == .number) return shared.integerFromFloat(value.payload.n);
+                if (text(value)) |s| return shared.integerFromString(s);
+                return error.ExpectedNumber;
+            }
+            pub fn integerResult(ctx: *Context, value: i64) Value {
+                Core.lualike_pushnumber(&ctx.single[0], @floatFromInt(value));
+                return ctx.single[0];
+            }
+            pub fn string(ctx: *Context, bytes: []const u8) Value {
+                Core.pushStr(&ctx.single[0], bytes);
+                return ctx.single[0];
+            }
+            pub fn one(ctx: *Context, value: Value) []const Value {
+                ctx.single[0] = value;
+                return &ctx.single;
+            }
+            pub fn typeName(value: Value) []const u8 {
+                return switch (value.type) {
+                    .nil => "nil",
+                    .boolean => "boolean",
+                    .number => "number",
+                    .string => "string",
+                    .table => "table",
+                    .function_, .nativefn, .interpreted => "function",
+                };
+            }
+            pub fn fail(ctx: *Context, value: ?Value, fallback: []const u8) anyerror {
+                if (value) |v| {
+                    if (text(v)) |s| {
+                        Core.setErrorBytes(ctx.state, s);
+                    } else if (v.type == .number) {
+                        var buffer: [64]u8 = undefined;
+                        Core.setErrorBytes(ctx.state, std.fmt.bufPrint(&buffer, "{d}", .{v.payload.n}) catch "error");
+                    } else Core.setErrorBytes(ctx.state, typeName(v));
+                } else Core.setErrorBytes(ctx.state, fallback);
+                return error.LuaError;
+            }
+        };
+        const Common = shared.Operations(Adapter);
+
+        fn invokeShared(comptime operation: anytype, state: *State, args: [*]Value, n: i32, results: [*]Value, max_results: i32, count: *i32) void {
+            var context: Adapter.Context = .{ .state = state };
+            defer Core.release(context.single[0]);
+            const values: []const Value = if (n > 0) args[0..@intCast(n)] else &.{};
+            const returned = operation(&context, values) catch {
+                count.* = if (max_results > 0) 1 else 0;
+                if (max_results > 0) Core.lualike_pushnil(&results[0]);
+                return;
+            };
+            const len = @min(returned.len, @as(usize, @intCast(@max(0, max_results))));
+            for (returned[0..len], 0..) |*value, index| Core.lualike_copy(&results[index], value);
+            count.* = @intCast(len);
+        }
 
         pub fn stdCollectgarbage(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             if (n >= 1 and args[0].type == .string) {
@@ -117,33 +244,11 @@ pub fn Library(comptime Core: type) type {
         }
 
         pub fn stdAssert(L: *State, args: [*]Value, n: i32, r: [*]Value, max_results: i32, nr: *i32) callconv(.c) void {
-            if (n < 1 or !Core.lualike_istruthy(&args[0])) {
-                if (n > 1 and args[1].type == .string and args[1].payload.s != null) {
-                    const message = args[1].payload.s.?;
-                    Core.setErrorBytes(L, message.data[0..message.len]);
-                } else Core.setErrorBytes(L, "assertion failed!");
-                if (max_results > 0) Core.lualike_pushnil(&r[0]);
-                nr.* = if (max_results > 0) 1 else 0;
-                return;
-            }
-            const count: usize = @intCast(@max(0, @min(n, max_results)));
-            for (0..count) |i| Core.lualike_copy(&r[i], &args[i]);
-            nr.* = @intCast(count);
+            invokeShared(Common.assertValues, L, args, n, r, max_results, nr);
         }
 
-        pub fn stdSelect(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-            _ = L;
-            if (n < 1) {
-                Core.lualike_pushnil(&r[0]);
-                nr.* = 1;
-                return;
-            }
-            if (args[0].type == .number) {
-                var idx = @as(i64, @intFromFloat(args[0].payload.n));
-                if (idx < 0) idx = @as(i64, @intCast(n)) + idx;
-                if (idx >= 1 and idx < n) Core.lualike_copy(&r[0], &args[@as(usize, @intCast(idx))]) else Core.lualike_pushnil(&r[0]);
-            } else if (args[0].type == .string) Core.lualike_pushnumber(&r[0], @floatFromInt(n - 1));
-            nr.* = 1;
+        pub fn stdSelect(L: *State, args: [*]Value, n: i32, r: [*]Value, max_results: i32, nr: *i32) callconv(.c) void {
+            invokeShared(Common.selectValues, L, args, n, r, max_results, nr);
         }
 
         pub fn stdRawget(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
@@ -218,14 +323,8 @@ pub fn Library(comptime Core: type) type {
             nr.* = 1;
         }
 
-        pub fn stdType(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-            if (n < 1) {
-                Core.lualike_pushcstring(&r[0], null, @ptrCast(@constCast("nil")));
-                nr.* = 1;
-                return;
-            }
-            Core.lualike_type_str(&r[0], &args[0]);
-            nr.* = 1;
+        pub fn stdType(L: *State, args: [*]Value, n: i32, r: [*]Value, max_results: i32, nr: *i32) callconv(.c) void {
+            invokeShared(Common.typeValues, L, args, n, r, max_results, nr);
         }
 
         pub fn stdTonumber(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
