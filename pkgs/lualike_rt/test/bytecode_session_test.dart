@@ -13,6 +13,67 @@ void main() {
         .serializedBytes,
   );
 
+  test('native load preserves call windows global stores and open results', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'assert(load("x=string.gsub(\'alo\', \'.\', string.upper)"))(); return x=="ALO"',
+      'return assert(load("a=\'hello\'; return a .. \'!\'"))()=="hello!"',
+      'supply=function() return 20,nil,22 end; local a,b,c=assert(load("return supply()"))(); return a+c==42 and b==nil',
+      'local a,b,c,d=assert(load("return 1,supply()"))(); return a==1 and b==20 and c==nil and d==22',
+      'return assert(load("return select(\'#\',supply())"))()==3',
+      'return assert(load("return select(\'#\',(supply()))"))()==1',
+      'return select("#",assert(load("return (supply())"))())==1',
+      'replacement={value=42}; return assert(load("_ENV=replacement; return value"))()==42',
+      'local f,e=load("a,b=1,2"); return f==nil and e=="UnsupportedSourceStatement"',
+      'local function recurse(n) if n==0 then return 0 end; return 1+recurse(n-1) end; return recurse(300)==300',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+  });
+
+  test(
+    'patterns report malformed captures and gsub preserves no-change results',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      for (final source in [
+        'return string.match("abc","abc")=="abc"',
+        'return string.match("]]]ab","[^]]+")=="ab"',
+        'local ok,e=pcall(string.match,"a","("); return not ok and string.find(e,"unfinished capture")~=nil',
+        'local ok,e=pcall(string.find,"a",".)"); return not ok and string.find(e,"invalid pattern capture")~=nil',
+        'local ok,e=pcall(string.gsub,"a","(%0)","x"); return not ok and string.find(e,"invalid capture index %%0")~=nil',
+        'local ok,e=pcall(string.match,"a","()%1"); return not ok and string.find(e,"invalid capture index %%1")~=nil',
+        'local ok,e=pcall(string.gsub,"a",".","%9"); return not ok and string.find(e,"invalid capture index %%9")~=nil',
+        'local ok,e=pcall(string.gsub,"a",".","%x"); return not ok and string.find(e,"invalid use")~=nil',
+        'local f=string.gmatch("a","["); local ok,e=pcall(f); return not ok and string.find(e,"malformed")~=nil',
+        'local s=string.rep("a",100); local r,n=string.gsub(s,".",function() return nil end); return n==100 and string.format("%p",s)==string.format("%p",r)',
+        'local s=string.rep("a",100); local r=string.gsub(s,".",function(c) return c end); return s==r and string.format("%p",s)~=string.format("%p",r)',
+      ]) {
+        expect(
+          session.executeBytecode(compile(source)),
+          isTrue,
+          reason: source,
+        );
+      }
+    },
+  );
+
+  test('index lookup is shared by VM reads and table replacements', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'local t=setmetatable({}, {__index=function(_,k) return string.upper(k) end}); return t.hello=="HELLO" and string.gsub("alo hi","%w+",t)=="ALO HI"',
+      'local t=setmetatable({x=false},{__index={x=42,y=43}}); return t.x==false and t.y==43 and rawget(t,"y")==nil',
+      'local marker={}; local t=setmetatable({}, {__index=function() error(marker) end}); local ok,e=pcall(function() return t.x end); return not ok and e==marker',
+      'local t={}; setmetatable(t,{__index=t}); return not pcall(function() return t.x end)',
+      'local env=setmetatable({}, {__index=function(_,k) if k=="answer" then return 42 end end}); return assert(load("return answer",nil,"t",env))()==42',
+      'local t={"a","b","c"}; return table.remove(t,1)=="a" and table.concat(t)=="bc" and table.remove(t,3)==nil and #t==2',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+  });
+
   test('UTF-8 validates byte ranges and supports Lua lax codepoints', () {
     final session = NativeLuaSession();
     addTearDown(session.close);

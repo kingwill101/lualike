@@ -4,7 +4,7 @@ const std = @import("std");
 const parser = @import("../frontend/parser.zig");
 const vm = @import("vm.zig");
 
-/// The initial compiler supports return-expression chunks. This conservative
+/// The initial compiler supports expressions, calls, and single global stores. This conservative
 /// token bound also bounds recursion in the existing recursive-descent parser.
 pub const max_source_tokens = 256;
 
@@ -22,18 +22,43 @@ pub fn compile(allocator: std.mem.Allocator, source: []const u8) !*vm.Prototype 
     var emitter: Emitter = .{ .allocator = allocator };
     defer emitter.code.deinit(allocator);
     defer emitter.constants.deinit(allocator);
-    var returns: []const *parser.Exp = &.{};
-    if (chunk.stats.len != 0) {
-        if (chunk.stats.len != 1 or chunk.stats[0].* != .ret_stmt)
-            return error.UnsupportedSourceStatement;
-        returns = chunk.stats[0].ret_stmt.vals;
+    var returned = false;
+    for (chunk.stats) |statement| switch (statement.*) {
+        .ret_stmt => |ret| {
+            const base = try emitter.reserve(@max(1, ret.vals.len));
+            var open = false;
+            for (ret.vals, 0..) |expression, index| {
+                const target: u8 = @intCast(@as(usize, base) + index);
+                if (index + 1 == ret.vals.len and expression.* == .call and !expression.call.single_result) {
+                    const node = expression.call;
+                    try emitter.call(node.func, node.args, target, 0, 0);
+                    open = true;
+                } else try emitter.abc(.move, target, try emitter.expression(expression, 0), 0);
+            }
+            try emitter.abc(.ret, base, if (open) 0 else @intCast(ret.vals.len + 1), 0);
+            returned = true;
+        },
+        .assign => |assignment| {
+            if (assignment.vars.len != 1 or assignment.vals.len != 1 or assignment.vars[0].* != .var_name)
+                return error.UnsupportedSourceStatement;
+            const name = assignment.vars[0].var_name;
+            const value = try emitter.expression(assignment.vals[0], 0);
+            if (std.mem.eql(u8, name, "_ENV"))
+                try emitter.abc(.set_upvalue, value, 0, 0)
+            else
+                try emitter.abc(.set_tab_up, 0, try emitter.constant(.{ .string = name }), value);
+        },
+        .expr_call => |expression| {
+            if (expression.* != .call) return error.UnsupportedSourceStatement;
+            const node = expression.call;
+            try emitter.call(node.func, node.args, try emitter.reserve(1), 1, 0);
+        },
+        else => return error.UnsupportedSourceStatement,
+    };
+    if (!returned) {
+        const base = try emitter.reserve(1);
+        try emitter.abc(.ret, base, 1, 0);
     }
-    _ = try emitter.reserve(@max(1, returns.len));
-    for (returns, 0..) |expression, index| {
-        const reg = try emitter.expression(expression, 0);
-        try emitter.abc(.move, @intCast(index), reg, 0);
-    }
-    try emitter.abc(.ret, 0, @intCast(returns.len + 1), 0);
     const prototype = try allocator.create(vm.Prototype);
     const upvalues = try allocator.alloc(vm.UpvalueDescriptor, 1);
     upvalues[0] = .{ .in_stack = false, .index = 0, .kind = 0 };
@@ -81,6 +106,23 @@ const Emitter = struct {
         try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.load_k)) |
             (@as(u32, a) << 7) | (@as(u32, k) << 15));
     }
+    fn call(self: *Emitter, callee: *const parser.Exp, args: []const *parser.Exp, a: u8, results: u8, depth: usize) anyerror!void {
+        if (depth > 64) return error.SourceCompileLimit;
+        const end = @as(usize, a) + args.len + 1;
+        if (end > 255) return error.SourceCompileLimit;
+        if (end > self.next_register) _ = try self.reserve(end - self.next_register);
+        try self.abc(.move, a, try self.expression(callee, depth + 1), 0);
+        var open = false;
+        for (args, 0..) |argument, index| {
+            const target: u8 = @intCast(@as(usize, a) + index + 1);
+            if (index + 1 == args.len and argument.* == .call and !argument.call.single_result) {
+                const nested = argument.call;
+                try self.call(nested.func, nested.args, target, 0, depth + 1);
+                open = true;
+            } else try self.abc(.move, target, try self.expression(argument, depth + 1), 0);
+        }
+        try self.abc(.call, a, if (open) 0 else @intCast(args.len + 1), results);
+    }
     fn expression(self: *Emitter, exp: *const parser.Exp, depth: usize) anyerror!u8 {
         if (depth > 64) return error.SourceCompileLimit;
         const a = try self.reserve(1);
@@ -90,6 +132,7 @@ const Emitter = struct {
             .integer_literal => |v| try self.load(a, .{ .integer = v }),
             .number_literal => |v| try self.load(a, .{ .number = v }),
             .string_literal => |v| try self.load(a, .{ .string = v }),
+            .call => |node| try self.call(node.func, node.args, a, 2, depth + 1),
             .var_name => |name| {
                 if (std.mem.eql(u8, name, "_ENV"))
                     try self.abc(.get_upvalue, a, 0, 0)
@@ -109,6 +152,14 @@ const Emitter = struct {
                 try self.abc(op, a, b, 0);
             },
             .binop => |node| {
+                if (node.op == .concat) {
+                    const left = try self.expression(node.lhs, depth + 1);
+                    const right = try self.expression(node.rhs, depth + 1);
+                    try self.abc(.move, a, left, 0);
+                    try self.abc(.move, a + 1, right, 0);
+                    try self.abc(.concat, a, 2, 0);
+                    return a;
+                }
                 const op: vm.Opcode = switch (node.op) {
                     .add => .add,
                     .sub => .sub,
@@ -129,7 +180,7 @@ const Emitter = struct {
                 try self.abc(op, a, b, c);
                 try self.abc(.mm_bin, b, c, @intFromEnum(op) - @intFromEnum(vm.Opcode.add) + 6);
             },
-            // Calls, varargs, and structured statements need further lowering;
+            // Varargs, method calls, and structured statements need further lowering;
             // never approximate their result counts or execute the AST instead.
             else => return error.UnsupportedSourceExpression,
         }

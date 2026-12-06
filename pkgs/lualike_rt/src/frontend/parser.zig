@@ -471,7 +471,7 @@ pub const Exp = union(enum) {
     var_name: []const u8,
     unop: struct { op: UnOp, rhs: *Exp },
     binop: struct { op: BinOp, lhs: *Exp, rhs: *Exp },
-    call: struct { func: *Exp, args: []*Exp },
+    call: struct { func: *Exp, args: []*Exp, single_result: bool = false },
     table: struct { fields: []*Exp },
     field: struct { key: *Exp, value: *Exp },
     index: struct { obj: *Exp, key: *Exp },
@@ -1189,6 +1189,7 @@ pub const Parser = struct {
         if (t.kind == .lparen) {
             const exp = try self.parseExp();
             try self.expect(.rparen);
+            if (exp.* == .call) exp.call.single_result = true;
             return self.parseSuffix(exp);
         }
         if (t.kind == .lbrace) return self.parseTableConstructor();

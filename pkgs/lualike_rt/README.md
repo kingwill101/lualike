@@ -133,8 +133,9 @@ for both value representations and the legacy type-query ABI.
 Bytecode also supports numeric `BNOT`, `BAND`, `BOR`, `BXOR`, their constant
 forms, register-based `SHL`/`SHR`, and immediate `SHLI`/`SHRI`. Bitwise operators
 dispatch table/string metamethods when numeric conversion fails, respecting
-left-before-right lookup and original operand order. Other metamethod families
-remain unsupported. Printing and numeric concatenation share Zig-native number
+left-before-right lookup and original operand order. Reads also support `__index`
+functions and table chains, including `gsub` replacement tables. Other metamethod
+families remain unsupported. Printing and numeric concatenation share Zig-native number
 formatting. `print` uses the session output callback, or the existing native
 runtime's stderr sink when no callback is installed, and returns no values.
 
@@ -247,14 +248,37 @@ offset calculation as validation.
 Encoding is shared with the frontend's short-string escape decoding, including
 `\u{...}`. Long strings remain literal. `string.gmatch` stores its iterator
 state in ordinary bytecode closures, including across session executions.
-The initial bytecode `table` module provides raw `concat` and `unpack`;
+The initial bytecode `table` module provides raw `concat`, `unpack`, and `remove`;
 metamethod-aware table-library operations are not implemented yet.
+
+`pm.lua` reaches its final `OK` with the standard `_soft=true` setting:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite pm.lua bytecode'
+```
+
+Regenerate the unchanged source's upstream fixture from the repository root:
+
+```sh
+pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+  -o pkgs/lualike_rt/test/fixtures/checked_in_pm.luac \
+  pkgs/lualike/luascripts/test/pm.lua
+```
+
+The bytecode pattern APIs distinguish a failed match from malformed patterns,
+invalid captures, and excessive recursive backtracking. Unchanged `gsub`
+results reuse the original byte storage; applied replacements produce a result
+even if the bytes compare equal. `%p` exposes current storage addresses;
+stable identity across all internal string copies is not yet modeled.
 
 `load` accepts source or binary strings, enforces text/binary mode, and binds
 the supplied environment to the first upvalue. Text compilation currently
 supports empty chunks and return expressions (literals, globals, indexing,
-unary operations, arithmetic, and bitwise operators). Statements, calls,
-varargs, and other unsupported expressions return `nil, error`; there is no
+unary operations, arithmetic, concatenation, bitwise operators, and calls),
+single global assignments, and call statements. Trailing calls expand their
+results in returns and argument lists; parentheses force one result.
+Locals, structured statements, method calls, varargs, and other unsupported
+expressions return `nil, error`; there is no
 AST execution fallback. Source lowering has a 256-token limit, a 64-level
 expression-depth limit, and the VM's 255-register limit. Loaded prototypes
 are retained under the session's code-memory budget. Reader-function inputs
@@ -285,7 +309,7 @@ Tables, closures, captures, and retained prototype data live until session close
 including unreachable objects and cycles. Storage has bounded allocation budgets,
 not a tracing collector; long-lived sessions can exhaust those budgets. VM frames
 are pooled during an execution. Tail calls reuse the VM stack; non-tail calls
-have a 128-frame limit, and open argument/result windows are limited to 4096 slots.
+have a 1,024-frame limit, and open argument/result windows are limited to 4096 slots.
 Captured locals share cells that close on block exit, return, tail call, or error.
 `pcall` preserves all success results and original error objects (including nil,
 tables, functions, and byte strings), and closes only frames inside the protected
@@ -298,7 +322,8 @@ multiple-result list. Execution-only callers can use `discardResult: true`.
 
 Other standard-library functions (including `xpcall`), full `load` compilation,
 named-vararg tables,
-non-bitwise metamethods, coroutines, and to-be-closed (`TBC`) variables remain unsupported.
+metamethods other than bitwise operators and `__index`, coroutines, and
+to-be-closed (`TBC`) variables remain unsupported.
 Numeric `for` accepts
 numeric operands, not numeric-string coercions yet. String comparisons use byte
 ordering (the default C locale), not locale-aware collation.

@@ -6,6 +6,8 @@ const std = @import("std");
 extern "c" fn pow(f64, f64) f64;
 
 pub const max_chunk_bytes: usize = 16 * 1024 * 1024;
+/// Lua frames live on the heap; this is independent of host callback nesting.
+pub const max_call_frames: usize = 1024;
 const max_items: usize = 1_000_000;
 const max_saved_strings: usize = 262_144;
 const max_source_line: usize = std.math.maxInt(i32);
@@ -98,9 +100,11 @@ pub const Opcode = enum(u7) {
     move = opcode_move,
     load_k = opcode_load_k,
     get_upvalue = opcode_get_upvalue,
+    set_upvalue = opcode_set_upvalue,
     get_tab_up = opcode_get_tab_up,
     get_table = opcode_get_table,
     get_field = opcode_get_field,
+    set_tab_up = opcode_set_tab_up,
     add = opcode_add,
     sub = opcode_sub,
     mul = opcode_mul,
@@ -147,6 +151,10 @@ pub const NativeContext = struct {
     pub fn callOne(self: *NativeContext, callee: Constant, args: []const Constant) anyerror!Constant {
         const execution = self.execution orelse return error.CallbackRequiresVm;
         return execution.invokeOne(callee, args);
+    }
+    pub fn getIndex(self: *NativeContext, receiver: Constant, key: Constant) anyerror!Constant {
+        const execution = self.execution orelse return error.CallbackRequiresVm;
+        return execution.getIndex(receiver, key);
     }
 };
 
@@ -718,16 +726,12 @@ const Execution = struct {
                 },
                 opcode_get_table, opcode_get_i, opcode_get_field, opcode_self => {
                     const receiver = try readRegister(registers, b);
-                    const table = if (receiver == .string)
-                        try requireTable((try env.loadedModules()).get(.{ .string = "string" }))
-                    else
-                        try requireTable(receiver);
                     const key: Constant = switch (op) {
                         opcode_get_table => try readRegister(registers, c),
                         opcode_get_i => .{ .integer = @intCast(c) },
                         else => proto.constants[c],
                     };
-                    const value = try copyRead(allocator, table.get(key), &self.string_budget);
+                    const value = try copyRead(allocator, try self.getIndex(receiver, key), &self.string_budget);
                     if (op == opcode_self) registers[a + 1] = receiver;
                     registers[a] = value;
                 },
@@ -765,8 +769,8 @@ const Execution = struct {
                     registers[a] = try concatenate(allocator, registers[a .. a + b], &self.string_budget);
                 },
                 opcode_get_tab_up => {
-                    const table = try requireTable(try frame.function.upvalues[b].get());
-                    registers[a] = try copyRead(allocator, table.get(proto.constants[c]), &self.string_budget);
+                    const receiver = try frame.function.upvalues[b].get();
+                    registers[a] = try copyRead(allocator, try self.getIndex(receiver, proto.constants[c]), &self.string_budget);
                 },
                 opcode_set_tab_up => {
                     const table = try requireTable(try frame.function.upvalues[a].get());
@@ -928,6 +932,29 @@ const Execution = struct {
         expected: ?usize,
         tail: bool,
     };
+
+    fn getIndex(self: *Execution, receiver: Constant, key: Constant) anyerror!Constant {
+        var object = receiver;
+        for (0..128) |_| {
+            if (object == .table) {
+                const raw = object.table.get(key);
+                if (raw != .nil) return raw;
+            }
+            const meta = rawMetatable(self.env, object) orelse {
+                if (object == .table) return .nil;
+                return error.TableTypeError;
+            };
+            const method = meta.get(.{ .string = "__index" });
+            if (method == .nil) {
+                if (object == .table) return .nil;
+                return error.TableTypeError;
+            }
+            if (method == .function or method == .native)
+                return self.invokeOne(method, &.{ object, key });
+            object = method;
+        }
+        return error.IndexChainLimit;
+    }
 
     fn bitwiseMetamethod(self: *Execution, name: []const u8, left: Constant, right: Constant) anyerror!?Constant {
         for ([_]Constant{ left, right }) |operand| {
@@ -1110,7 +1137,7 @@ const Execution = struct {
             return finishFrame(self.env.allocator, self.env, self.stack, self.pool, self.protected_output, self.transfer, values);
         }
         if (@import("builtin").is_test and self.native_depth == 0) {
-            for (self.stack.items) |frame| {
+            for (self.stack.items[self.stack.items.len -| 8..]) |frame| {
                 std.debug.print("Uncaught {s}: PC {d}, parameters={d}\n", .{ @errorName(err), frame.pc, frame.function.prototype.parameter_count });
                 for (frame.registers.items[0..frame.function.prototype.parameter_count]) |slot| {
                     if (slot) |value| {
@@ -1133,6 +1160,7 @@ fn runtimeErrorMessage(err: anyerror) []const u8 {
         error.IntegerDivisionByZero => "attempt to divide by zero",
         error.NotInteger => "number has no integer representation",
         error.TableTypeError => "attempt to index a non-table value",
+        error.IndexChainLimit => "'__index' chain too long; possible loop",
         error.LengthTypeError => "attempt to get length of an unsupported value",
         error.NilTableKey => "table index is nil",
         error.NaNTableKey => "table index is NaN",
@@ -1189,7 +1217,7 @@ fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList
 }
 
 fn pushFrame(heap: std.mem.Allocator, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), function: *const Closure, args: []const Constant, base: usize, count: ?usize) !void {
-    if (stack.items.len >= 128) return error.CallDepthExceeded;
+    if (stack.items.len >= max_call_frames) return error.CallDepthExceeded;
     if (args.len > 4096) return error.ArgumentLimitExceeded;
     const frame = pool.pop() orelse blk: {
         const created = try heap.create(Frame);
@@ -2129,6 +2157,16 @@ test "suite math.lua bytecode" {
         "../lualike/luascripts/test/math.lua",
         "test/fixtures/checked_in_math.luac",
         "24b1e2a94ab2e5f70d1fca0820e0c2746deca27d7e1a6152499b033de1b463b1",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite pm.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/pm.lua",
+        "test/fixtures/checked_in_pm.luac",
+        "7e75e7f0a8a92136d96ca8584a30f4332fdd861c0edebdced6475bb727803fc3",
         .{ .suffix = "OK\n" },
         &.{},
     );

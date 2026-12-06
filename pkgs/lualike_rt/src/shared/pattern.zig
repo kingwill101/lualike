@@ -46,6 +46,34 @@ test "gmatch preserves position captures and suppresses repeated empty ends" {
     try std.testing.expect(gmatchNext(&iterator) == null);
 }
 
+test "checked patterns distinguish no match from malformed patterns" {
+    var diagnostic: Diagnostic = .{};
+    for ([_][]const u8{ "[a", "[]", "[^]", "[a%]", "%b", "%ba", "%" }) |pat| {
+        try std.testing.expectError(error.InvalidPattern, strFindChecked("a", pat, 0, &diagnostic));
+        try std.testing.expectEqualStrings("malformed pattern", diagnostic.message(&.{}));
+    }
+    try std.testing.expect((try strFindChecked("z", "a[", 0, &diagnostic)) == null);
+    try std.testing.expectError(error.InvalidPattern, strMatchChecked("a", "(.", 0, &diagnostic));
+    try std.testing.expectEqualStrings("unfinished capture", diagnostic.message(&.{}));
+    try std.testing.expectError(error.InvalidPattern, strMatchChecked("a", "()%1", 0, &diagnostic));
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("invalid capture index %1", diagnostic.message(&buffer));
+    const plain = (try strMatchChecked("abc", "abc", 0, &diagnostic)).?;
+    try std.testing.expectEqual(@as(usize, 1), plain.capture_count);
+    try std.testing.expectEqualStrings("abc", plain.captures[0].?);
+}
+
+test "checked patterns bound recursive backtracking" {
+    var pattern_buffer: [602]u8 = undefined;
+    for (0..300) |i| @memcpy(pattern_buffer[i * 2 ..][0..2], "a?");
+    pattern_buffer[600] = 'b';
+    pattern_buffer[601] = '$';
+    const source = [_]u8{'a'} ** 300;
+    var diagnostic: Diagnostic = .{};
+    try std.testing.expectError(error.InvalidPattern, strMatchChecked(&source, &pattern_buffer, 0, &diagnostic));
+    try std.testing.expectEqualStrings("pattern too complex", diagnostic.message(&.{}));
+}
+
 pub const LUA_MAXCAPTURES = 32;
 pub const CAP_UNFINISHED: i32 = -1;
 pub const CAP_POSITION: i32 = -2;
@@ -58,12 +86,30 @@ pub const Capture = struct {
     len: i32 = CAP_UNFINISHED,
 };
 
+pub const Diagnostic = struct {
+    failure: ?enum { malformed, unfinished, invalid_close, invalid_capture, captures, frontier, complex } = null,
+    capture: u8 = '0',
+
+    pub fn message(self: Diagnostic, buffer: []u8) []const u8 {
+        return switch (self.failure orelse .malformed) {
+            .malformed => "malformed pattern",
+            .unfinished => "unfinished capture",
+            .invalid_close => "invalid pattern capture",
+            .invalid_capture => std.fmt.bufPrint(buffer, "invalid capture index %{c}", .{self.capture}) catch "invalid capture index",
+            .captures => "too many captures",
+            .frontier => "missing '[' after '%f' in pattern",
+            .complex => "pattern too complex",
+        };
+    }
+};
+
 pub const MatchState = struct {
     matchdepth_: i32 = MAXCCALLS,
     src: []const u8,
     pat: []const u8,
     level: usize = 0,
     capture: [LUA_MAXCAPTURES]Capture = @splat(Capture{}),
+    diagnostic: Diagnostic = .{},
 
     pub fn captureCount(self: *const MatchState) usize {
         return if (self.level == 0 and self.matchdepth_ >= 0) 0 else self.level;
@@ -81,7 +127,7 @@ pub const MatchResult = struct {
 // -- Helpers ----------------------------------------------------------------
 
 fn checkCapture(ms: *MatchState, l: usize) !usize {
-    if (l >= ms.level or ms.capture[l].len == CAP_UNFINISHED)
+    if (l >= ms.level or ms.capture[l].len < 0)
         return error.InvalidCapture;
     return l;
 }
@@ -106,9 +152,10 @@ fn classend(p: []const u8) !usize {
         '[' => {
             if (i < p.len and p[i] == '^') i += 1;
             while (i < p.len) {
-                if (p[i] == ']') return i + 1;
                 if (p[i] == L_ESC and i + 1 < p.len) i += 1;
                 i += 1;
+                // The first ']' in a class is a literal, not its terminator.
+                if (i < p.len and p[i] == ']') return i + 1;
             }
             return error.MalformedPattern;
         },
@@ -171,7 +218,11 @@ fn singlematch(ms: *MatchState, s: usize, p: []const u8, ep: usize) bool {
 // -- Core matching engine (recursive, with matchdepth guard) ----------------
 
 fn matchbalance(ms: *MatchState, s: usize, p: []const u8) ?usize {
-    if (p.len < 2 or s >= ms.src.len or ms.src[s] != p[0]) return null;
+    if (p.len < 2) {
+        ms.diagnostic.failure = .malformed;
+        return null;
+    }
+    if (s >= ms.src.len or ms.src[s] != p[0]) return null;
     const e = p[1];
     var cont: i32 = 1;
     var pos = s + 1;
@@ -190,6 +241,7 @@ fn maxExpand(ms: *MatchState, s: usize, p: []const u8, ep: usize) ?usize {
     while (singlematch(ms, s + i, p, ep)) i += 1;
     while (true) {
         if (match_impl(ms, s + i, p[ep + 1 ..])) |res| return res;
+        if (ms.diagnostic.failure != null) return null;
         if (i == 0) return null;
         i -= 1;
     }
@@ -199,13 +251,17 @@ fn minExpand(ms: *MatchState, s: usize, p: []const u8, ep: usize) ?usize {
     var pos = s;
     while (true) {
         if (match_impl(ms, pos, p[ep + 1 ..])) |res| return res;
+        if (ms.diagnostic.failure != null) return null;
         if (!singlematch(ms, pos, p, ep)) return null;
         pos += 1;
     }
 }
 
 fn startCapture(ms: *MatchState, s: usize, p: []const u8, what: i32) ?usize {
-    if (ms.level >= LUA_MAXCAPTURES) return null;
+    if (ms.level >= LUA_MAXCAPTURES) {
+        ms.diagnostic.failure = .captures;
+        return null;
+    }
     const level = ms.level;
     ms.capture[level] = .{ .init = ms.src.ptr + s, .len = what };
     ms.level = level + 1;
@@ -218,7 +274,10 @@ fn startCapture(ms: *MatchState, s: usize, p: []const u8, what: i32) ?usize {
 }
 
 fn endCapture(ms: *MatchState, s: usize, p: []const u8) ?usize {
-    const l = captureToClose(ms) catch return null;
+    const l = captureToClose(ms) catch {
+        ms.diagnostic.failure = .invalid_close;
+        return null;
+    };
     const capture_init_offset = @intFromPtr(ms.capture[l].init) - @intFromPtr(ms.src.ptr);
     ms.capture[l].len = @as(i32, @intCast(s - capture_init_offset));
     const res = match_impl(ms, s, p);
@@ -227,7 +286,11 @@ fn endCapture(ms: *MatchState, s: usize, p: []const u8) ?usize {
 }
 
 fn matchCapture(ms: *MatchState, s: usize, l: usize) ?usize {
-    const ci = checkCapture(ms, l) catch return null;
+    const ci = checkCapture(ms, l) catch {
+        ms.diagnostic.failure = .invalid_capture;
+        ms.diagnostic.capture = @intCast(l + '1');
+        return null;
+    };
     const len = @as(usize, @intCast(ms.capture[ci].len));
     if (s + len > ms.src.len) return null;
     const cap_init_offset = @intFromPtr(ms.capture[ci].init) - @intFromPtr(ms.src.ptr);
@@ -239,7 +302,11 @@ fn matchCapture(ms: *MatchState, s: usize, l: usize) ?usize {
 /// The main matching loop. Uses while(true) with continue for tail-recursion,
 /// which mirrors the C code's `goto init` pattern.
 fn match_impl(ms: *MatchState, start_s: usize, pat: []const u8) ?usize {
-    if (ms.matchdepth_ <= 0) return null;
+    if (ms.diagnostic.failure != null) return null;
+    if (ms.matchdepth_ <= 0) {
+        ms.diagnostic.failure = .complex;
+        return null;
+    }
     ms.matchdepth_ -= 1;
 
     var s = start_s;
@@ -283,6 +350,7 @@ fn match_impl(ms: *MatchState, start_s: usize, pat: []const u8) ?usize {
             },
             L_ESC => {
                 if (pi + 1 >= pat.len) {
+                    ms.diagnostic.failure = .malformed;
                     ms.matchdepth_ += 1;
                     return null;
                 }
@@ -298,10 +366,12 @@ fn match_impl(ms: *MatchState, start_s: usize, pat: []const u8) ?usize {
                     'f' => {
                         pi += 2; // skip %f
                         if (pi >= pat.len or pat[pi] != '[') {
+                            ms.diagnostic.failure = .frontier;
                             ms.matchdepth_ += 1;
                             return null;
                         }
                         const ep = classend(pat[pi..]) catch {
+                            ms.diagnostic.failure = .malformed;
                             ms.matchdepth_ += 1;
                             return null;
                         };
@@ -318,9 +388,14 @@ fn match_impl(ms: *MatchState, start_s: usize, pat: []const u8) ?usize {
                         return null;
                     },
                     '0'...'9' => {
-                        // %0 = full match, %1 = first capture, etc.
-                        // In Lua: '1' -> index 0, '2' -> index 1, ...
-                        const cap_idx = if (pat[pi + 1] == '0') @as(usize, 0) else pat[pi + 1] - '1';
+                        // %0 is only meaningful in replacement templates.
+                        if (pat[pi + 1] == '0') {
+                            ms.diagnostic.failure = .invalid_capture;
+                            ms.diagnostic.capture = '0';
+                            ms.matchdepth_ += 1;
+                            return null;
+                        }
+                        const cap_idx = pat[pi + 1] - '1';
                         s = matchCapture(ms, s, cap_idx) orelse {
                             ms.matchdepth_ += 1;
                             return null;
@@ -352,7 +427,10 @@ fn match_impl(ms: *MatchState, start_s: usize, pat: []const u8) ?usize {
 /// Handle a pattern class with optional suffix ('*', '+', '-', '?').
 /// Updates `pi` to point past the consumed pattern. Returns new `s` or null.
 fn dflt(ms: *MatchState, s: usize, p: []const u8, pi: *usize) ?usize {
-    const ep = classend(p) catch return null;
+    const ep = classend(p) catch {
+        ms.diagnostic.failure = .malformed;
+        return null;
+    };
     const matched = singlematch(ms, s, p, ep);
 
     if (!matched) {
@@ -404,16 +482,27 @@ fn dflt(ms: *MatchState, s: usize, p: []const u8, pi: *usize) ?usize {
 /// Find the first occurrence of `pattern` in `src`, starting at `init`.
 /// Returns null if not found.
 pub fn strFind(src: []const u8, pattern: []const u8, init: usize) ?MatchResult {
-    return strFindAux(src, pattern, init, true);
+    var diagnostic: Diagnostic = .{};
+    return strFindChecked(src, pattern, init, &diagnostic) catch null;
 }
 
 /// Match the pattern against `src`, returning captures.
 /// Returns null if no match.
 pub fn strMatch(src: []const u8, pattern: []const u8, init: usize) ?MatchResult {
-    return strFindAux(src, pattern, init, false);
+    var diagnostic: Diagnostic = .{};
+    return strMatchChecked(src, pattern, init, &diagnostic) catch null;
 }
 
-fn strFindAux(src: []const u8, pattern: []const u8, init: usize, is_find: bool) ?MatchResult {
+pub fn strFindChecked(src: []const u8, pattern: []const u8, init: usize, diagnostic: *Diagnostic) error{InvalidPattern}!?MatchResult {
+    return strFindAux(src, pattern, init, true, diagnostic);
+}
+
+pub fn strMatchChecked(src: []const u8, pattern: []const u8, init: usize, diagnostic: *Diagnostic) error{InvalidPattern}!?MatchResult {
+    return strFindAux(src, pattern, init, false, diagnostic);
+}
+
+fn strFindAux(src: []const u8, pattern: []const u8, init: usize, is_find: bool, diagnostic: *Diagnostic) error{InvalidPattern}!?MatchResult {
+    diagnostic.* = .{};
     if (init > src.len) return null;
 
     // Check for special characters
@@ -427,7 +516,7 @@ fn strFindAux(src: []const u8, pattern: []const u8, init: usize, is_find: bool) 
         }
     }
 
-    if (!has_specials) {
+    if (is_find and !has_specials) {
         if (mem.indexOf(u8, src[init..], pattern)) |pos| {
             return .{ .start = init + pos, .end = init + pos + pattern.len };
         }
@@ -435,6 +524,7 @@ fn strFindAux(src: []const u8, pattern: []const u8, init: usize, is_find: bool) 
     }
 
     var ms = MatchState{ .src = src, .pat = pattern };
+    defer diagnostic.* = ms.diagnostic;
     const anchor = pattern.len > 0 and pattern[0] == '^';
     const p_adj = if (anchor) pattern[1..] else pattern;
     if (anchor) ms.pat = p_adj;
@@ -443,13 +533,19 @@ fn strFindAux(src: []const u8, pattern: []const u8, init: usize, is_find: bool) 
     while (s1 <= ms.src.len) {
         ms.level = 0;
         ms.matchdepth_ = MAXCCALLS;
-        if (match_impl(&ms, s1, p_adj)) |res| {
+        const matched = match_impl(&ms, s1, p_adj);
+        if (ms.diagnostic.failure != null) return error.InvalidPattern;
+        if (matched) |res| {
             var mr = MatchResult{ .start = s1, .end = res };
             if (!is_find or ms.level > 0) {
                 mr.capture_count = if (ms.level > 0) ms.level else 1;
                 for (0..mr.capture_count) |i| {
                     if (i < ms.level) {
                         const cap = ms.capture[i];
+                        if (cap.len == CAP_UNFINISHED) {
+                            ms.diagnostic.failure = .unfinished;
+                            return error.InvalidPattern;
+                        }
                         if (cap.len == CAP_POSITION) {
                             const offset = @intFromPtr(cap.init) - @intFromPtr(src.ptr);
                             mr.positions[i] = offset + 1;
@@ -481,11 +577,19 @@ pub const GMatchState = struct {
 
 /// Execute one step of gmatch iteration. Returns the next match or null.
 pub fn gmatchNext(gms: *GMatchState) ?MatchResult {
+    var diagnostic: Diagnostic = .{};
+    return gmatchNextChecked(gms, &diagnostic) catch null;
+}
+
+pub fn gmatchNextChecked(gms: *GMatchState, diagnostic: *Diagnostic) error{InvalidPattern}!?MatchResult {
     var ms = MatchState{ .src = gms.src, .pat = gms.pattern };
+    defer diagnostic.* = ms.diagnostic;
     while (gms.pos <= ms.src.len) {
         ms.level = 0;
         ms.matchdepth_ = MAXCCALLS;
-        if (match_impl(&ms, gms.pos, gms.pattern)) |e| {
+        const matched = match_impl(&ms, gms.pos, gms.pattern);
+        if (ms.diagnostic.failure != null) return error.InvalidPattern;
+        if (matched) |e| {
             if (gms.last_end != null and e == gms.last_end.?) {
                 gms.pos += 1;
                 continue;
@@ -495,6 +599,10 @@ pub fn gmatchNext(gms: *GMatchState) ?MatchResult {
             for (0..mr.capture_count) |i| {
                 if (i < ms.level) {
                     const cap = ms.capture[i];
+                    if (cap.len == CAP_UNFINISHED) {
+                        ms.diagnostic.failure = .unfinished;
+                        return error.InvalidPattern;
+                    }
                     if (cap.len == CAP_POSITION) {
                         const offset = @intFromPtr(cap.init) - @intFromPtr(gms.src.ptr);
                         mr.positions[i] = offset + 1;

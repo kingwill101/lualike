@@ -61,10 +61,26 @@ pub fn Library(comptime Core: type) type {
             try ctx.output.append(ctx.environment.allocator, .{ .string = try output.toOwnedSlice(ctx.allocator) });
             return ctx.output.items;
         }
+        fn remove(ctx: *Context, args: []const Value) anyerror![]const Value {
+            if (args.len == 0 or args[0] != .table) return fail(ctx, "table expected");
+            const table = args[0].table;
+            const size = table.length();
+            var position = try index(ctx, args, 1, size);
+            if (position != size and (position < 1 or @as(i128, position) > @as(i128, size) + 1))
+                return fail(ctx, "position out of bounds");
+            const value = table.get(.{ .integer = position });
+            const owned = if (value == .string) Value{ .string = try ctx.allocator.dupe(u8, value.string) } else value;
+            while (position < size) : (position += 1)
+                try table.set(.{ .integer = position }, table.get(.{ .integer = position + 1 }));
+            try table.set(.{ .integer = position }, .nil);
+            try ctx.output.append(ctx.environment.allocator, owned);
+            return ctx.output.items;
+        }
         pub fn install(env: *Core.Environment) !void {
             const table = try env.newTable();
             try table.set(.{ .string = "unpack" }, .{ .native = unpack });
             try table.set(.{ .string = "concat" }, .{ .native = concat });
+            try table.set(.{ .string = "remove" }, .{ .native = remove });
             try env.registerModule("table", table);
         }
     };

@@ -109,6 +109,7 @@ pub fn Library(comptime Core: type) type {
         }
         fn toString(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0) return Adapter.fail(ctx, null, "value expected");
+            if (args[0] == .string) return Adapter.one(ctx, args[0]);
             var buffer: [64]u8 = undefined;
             const text = try Core.valueText(&buffer, args[0]);
             return Adapter.one(ctx, .{ .string = try ctx.allocator.dupe(u8, text) });

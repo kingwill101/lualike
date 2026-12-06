@@ -1861,6 +1861,15 @@ const Ivm = struct {
     fn evalMulti(self: *Ivm, e: *const parser.Exp, buf: []Value) !usize {
         switch (e.*) {
             .call => |c| {
+                if (c.single_result) {
+                    const value = try self.eval(e);
+                    if (buf.len == 0) {
+                        release(value);
+                        return 0;
+                    }
+                    buf[0] = value;
+                    return 1;
+                }
                 const fv = try self.eval(c.func);
                 defer release(fv);
                 var aa: [256]Value = @splat(nilV());
