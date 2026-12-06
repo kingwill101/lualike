@@ -89,7 +89,8 @@ final class NativeLuaSession {
   ///
   /// Bytecode globals persist across bytecode calls in this session. They are
   /// separate from the source interpreter's globals. The initial base library
-  /// provides `assert`, `type`, and `select`; most other libraries are absent.
+  /// provides `assert`, `type`, `select`, `error`, and `pcall`;
+  /// most other libraries are absent.
   /// Tables, closures and retained code stay in the session until [close];
   /// allocation is bounded but unreachable objects are not yet collected.
   /// Multiple results are supported inside the VM; this API exposes the first.

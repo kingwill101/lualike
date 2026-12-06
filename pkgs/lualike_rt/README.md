@@ -98,9 +98,11 @@ Global reads and writes through the main `_ENV`
 upvalue use a per-session environment that can also retain tables.
 Bytecode globals persist between bytecode calls but are separate from the source
 interpreter's globals. The initial bytecode base library provides `assert`,
-`type`, and `select`, plus `_G` and `_VERSION`. Native calls use typed values
+`type`, `select`, `error`, and `pcall`, plus `_G` and `_VERSION`. Native calls use typed values
 directly, preserving exact integers and table/function identity. These functions
-share their language rules with the existing native source-engine adapters.
+share value-only rules with the existing native source-engine adapters; protected
+call boundaries are managed by the VM. Type-name spelling has one shared mapping
+for both value representations and the legacy type-query ABI.
 
 The loader validates the Lua 5.5 header, prototype sections, operand bounds,
 and branch destinations, including rejecting jumps into companion/data words.
@@ -124,15 +126,21 @@ not a tracing collector; long-lived sessions can exhaust those budgets. VM frame
 are pooled during an execution. Tail calls reuse the VM stack; non-tail calls
 have a 128-frame limit, and open argument/result windows are limited to 4096 slots.
 Captured locals share cells that close on block exit, return, tail call, or error.
+`pcall` preserves all success results and original error objects (including nil,
+tables, functions, and byte strings), and closes only frames inside the protected
+boundary. Nested native wrappers and tail calls do not recurse through the host
+stack. Contiguous protected wrappers have a limit of 128.
 The Dart API exposes only the first scalar return, not tables/functions or a
 multiple-result list. Execution-only callers can use `discardResult: true`.
 
-Most standard-library functions (including `print`, `pcall`, and `load`),
+Most standard-library functions (including `print`, `xpcall`, and `load`),
 generic `for`, named-vararg tables,
 metamethods, coroutines, and to-be-closed (`TBC`) variables remain unsupported.
 Numeric `for` accepts
 numeric operands, not numeric-string coercions yet. String comparisons use byte
 ordering (the default C locale), not locale-aware collation.
+Error objects are preserved, but debug stack traces and source-location prefixes
+for `error`'s level argument are not implemented yet.
 
 Always close sessions explicitly. Do not run this runtime concurrently from
 multiple isolates: it still contains process-global state. It has no execution

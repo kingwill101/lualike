@@ -13,6 +13,9 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         open_top: ?usize = null,
         return_base: usize = 0,
         return_count: ?usize = 0,
+        // Nested pcall wrappers share one execution boundary. Tail calls carry
+        // this count forward instead of recursively entering the host stack.
+        protected_prefixes: usize = 0,
 
         pub fn reset(self: *Self, allocator: std.mem.Allocator, function: *const Function, args: []const Value, base: usize, count: ?usize) !void {
             self.function = function;
@@ -30,6 +33,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.varargs.clearRetainingCapacity();
             if (proto.flags & 1 != 0 and args.len > proto.parameter_count)
                 try self.varargs.appendSlice(allocator, args[proto.parameter_count..]);
+            self.protected_prefixes = 0;
         }
 
         pub fn ensureRegisters(self: *Self, allocator: std.mem.Allocator, count: usize) !void {

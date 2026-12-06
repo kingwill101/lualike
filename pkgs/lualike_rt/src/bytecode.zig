@@ -97,6 +97,12 @@ pub const NativeContext = struct {
     output: *std.ArrayList(Constant),
 };
 
+/// An interpreter-managed protected call, recognized by function identity (not
+/// its global name). Aliases and calls through tables therefore work normally.
+pub fn protectedCall(_: *NativeContext, _: []const Constant) anyerror![]const Constant {
+    return error.ProtectedCallRequiresVm;
+}
+
 pub const Table = @import("bytecode_table.zig").Table(Constant);
 pub const Environment = @import("bytecode_environment.zig").Environment(Constant, Closure, Upvalue);
 const Frame = @import("bytecode_frame.zig").Frame(Constant, Closure, Upvalue);
@@ -423,6 +429,7 @@ pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype
     var pool: std.ArrayList(*Frame) = .empty;
     var transfer: std.ArrayList(Constant) = .empty;
     var native_output: std.ArrayList(Constant) = .empty;
+    var protected_output: std.ArrayList(Constant) = .empty;
     defer {
         for (stack.items) |frame| {
             frame.close(env, 0) catch {};
@@ -437,270 +444,411 @@ pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype
         pool.deinit(heap);
         transfer.deinit(heap);
         native_output.deinit(heap);
+        protected_output.deinit(heap);
     }
     try pushFrame(heap, &stack, &pool, &root, &.{}, 0, null);
-    var string_budget: usize = max_chunk_bytes;
-    var steps: usize = 0;
-    while (stack.items.len != 0) {
-        const frame = stack.items[stack.items.len - 1];
-        const proto = frame.function.prototype.*;
-        const registers = frame.registers.items;
-        var pc = frame.pc;
-        if (pc >= proto.code.len) return error.MissingReturn;
-        const previous_top = frame.open_top;
-        frame.open_top = null;
-        steps += 1;
-        if (steps > 10_000_000) return error.InstructionLimitExceeded;
-        const word = proto.code[pc];
-        const op = field(word, 0, 7);
-        const a: usize = field(word, 7, 8);
-        const b: usize = field(word, 16, 8);
-        const c: usize = field(word, 24, 8);
-        const k = field(word, 15, 1) != 0;
-        switch (op) {
-            opcode_move => registers[a] = try readRegister(registers, b),
-            opcode_load_i => { // LOADI
-                const bx = (word >> 15) & 0x1ffff;
-                const value = @as(i32, @intCast(bx)) - 0xffff;
-                registers[a] = .{ .integer = value };
-            },
-            opcode_load_f => registers[a] = .{ .number = @floatFromInt(@as(i32, @intCast(word >> 15)) - 0xffff) },
-            opcode_load_k => registers[a] = proto.constants[word >> 15],
-            opcode_load_kx => {
-                pc += 1;
-                registers[a] = proto.constants[proto.code[pc] >> 7];
-            },
-            opcode_load_false, opcode_false_skip => {
-                registers[a] = .{ .boolean = false };
-                if (op == opcode_false_skip) pc += 1;
-            },
-            opcode_load_true => registers[a] = .{ .boolean = true },
-            opcode_load_nil => {
-                for (registers[a .. a + b + 1]) |*slot| slot.* = .nil;
-            },
-            opcode_get_upvalue => {
-                registers[a] = try copyRead(allocator, try frame.function.upvalues[b].get(), &string_budget);
-            },
-            opcode_set_upvalue => try frame.function.upvalues[b].set(env, try readRegister(registers, a)),
-            opcode_closure => {
-                const child = &proto.children[word >> 15];
-                const function = try env.newFunction(child);
-                for (child.upvalues, 0..) |descriptor, index| {
-                    if (descriptor.in_stack) {
-                        if (frame.captures[descriptor.index] == null) {
-                            const cell = try env.newCell();
-                            cell.frame = frame;
-                            cell.index = descriptor.index;
-                            frame.captures[descriptor.index] = cell;
-                        }
-                        function.upvalues[index] = frame.captures[descriptor.index].?;
-                    } else {
-                        function.upvalues[index] = frame.function.upvalues[descriptor.index];
-                    }
-                }
-                registers[a] = .{ .function = function };
-            },
-            opcode_close => try frame.close(env, a),
-            opcode_vararg => {
-                const count = if (c == 0) frame.varargs.items.len else c - 1;
-                try frame.ensureRegisters(heap, a + count);
-                for (0..count) |index|
-                    frame.registers.items[a + index] = if (index < frame.varargs.items.len) frame.varargs.items[index] else .nil;
-                if (c == 0) frame.open_top = a + count;
-            },
-            opcode_call, opcode_tail_call => {
-                const callee = try readRegister(registers, a);
-                if (callee != .function and callee != .native) return error.CallTypeError;
-                const count = if (b == 0) try openCount(previous_top, a + 1) else b - 1;
-                try transferRegisters(heap, &transfer, registers, a + 1, count);
-                if (callee == .native) {
-                    if (op == opcode_tail_call) try frame.close(env, 0);
-                    native_output.clearRetainingCapacity();
-                    var context: NativeContext = .{
-                        .environment = env,
-                        .allocator = allocator,
-                        .output = &native_output,
-                    };
-                    const returned = try callee.native(&context, transfer.items);
-                    if (returned.len > 4096) return error.ResultLimitExceeded;
-                    if (op == opcode_tail_call) {
-                        switch (try finishFrame(heap, env, &stack, &pool, returned)) {
-                            .root => |value| return rootResult(value, environment),
-                            .resumed => continue,
-                        }
-                    }
-                    try storeResults(heap, frame, a, if (c == 0) null else c - 1, returned);
-                    frame.pc = pc + 1;
-                    continue;
-                }
-                if (op == opcode_tail_call) {
-                    const base = frame.return_base;
-                    const expected = frame.return_count;
-                    try frame.close(env, 0);
-                    _ = stack.pop();
-                    recycleFrame(heap, &pool, frame);
-                    try pushFrame(heap, &stack, &pool, callee.function, transfer.items, base, expected);
-                } else {
-                    frame.pc = pc + 1;
-                    try pushFrame(heap, &stack, &pool, callee.function, transfer.items, a, if (c == 0) null else c - 1);
-                }
-                continue;
-            },
-            opcode_not => registers[a] = .{ .boolean = !truthy(try readRegister(registers, b)) },
-            opcode_unm => {
-                const value = try readRegister(registers, b);
-                registers[a] = switch (value) {
-                    .integer => |n| .{ .integer = 0 -% n },
-                    .number => |n| .{ .number = -n },
-                    else => return error.ArithmeticTypeError,
-                };
-            },
-            opcode_new_table => {
-                registers[a] = .{ .table = try env.newTable() };
-                pc += 1; // NEWTABLE always owns its EXTRAARG, including zero.
-            },
-            opcode_get_table, opcode_get_i, opcode_get_field, opcode_self => {
-                const receiver = try readRegister(registers, b);
-                const table = try requireTable(receiver);
-                const key: Constant = switch (op) {
-                    opcode_get_table => try readRegister(registers, c),
-                    opcode_get_i => .{ .integer = @intCast(c) },
-                    else => proto.constants[c],
-                };
-                const value = try copyRead(allocator, table.get(key), &string_budget);
-                if (op == opcode_self) registers[a + 1] = receiver;
-                registers[a] = value;
-            },
-            opcode_set_table, opcode_set_i, opcode_set_field => {
-                const table = try requireTable(try readRegister(registers, a));
-                const key: Constant = switch (op) {
-                    opcode_set_table => try readRegister(registers, b),
-                    opcode_set_i => .{ .integer = @intCast(b) },
-                    else => proto.constants[b],
-                };
-                const value = if (k) proto.constants[c] else try readRegister(registers, c);
-                try table.set(key, value);
-            },
-            opcode_set_list => {
-                const table = try requireTable(try readRegister(registers, a));
-                const encoded_count: usize = field(word, 16, 6);
-                const count = if (encoded_count == 0) try openCount(previous_top, a + 1) else encoded_count;
-                var offset: i64 = word >> 22;
-                if (k) {
-                    pc += 1;
-                    offset += @as(i64, proto.code[pc] >> 7) * 1024;
-                }
-                for (0..count) |index|
-                    try table.set(.{ .integer = offset + @as(i64, @intCast(index)) + 1 }, try readRegister(registers, a + index + 1));
-            },
-            opcode_len => {
-                const value = try readRegister(registers, b);
-                registers[a] = .{ .integer = switch (value) {
-                    .string => |s| @intCast(s.len),
-                    .table => |t| t.length(),
-                    else => return error.LengthTypeError,
-                } };
-            },
-            opcode_get_tab_up => {
-                const table = try requireTable(try frame.function.upvalues[b].get());
-                registers[a] = try copyRead(allocator, table.get(proto.constants[c]), &string_budget);
-            },
-            opcode_set_tab_up => {
-                const table = try requireTable(try frame.function.upvalues[a].get());
-                const value = if (k) proto.constants[c] else try readRegister(registers, c);
-                try table.set(proto.constants[b], value);
-            },
-            opcode_jmp => {
-                frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len);
-                continue;
-            },
-            opcode_eq...opcode_ge_i, opcode_test, opcode_test_set => {
-                const condition = if (op == opcode_test or op == opcode_test_set)
-                    truthy(try readRegister(registers, if (op == opcode_test) a else b))
-                else blk: {
-                    const left = try readRegister(registers, a);
-                    const right: Constant = if (op == opcode_eq_k)
-                        proto.constants[b]
-                    else if (op >= opcode_eq_i)
-                        .{ .integer = @as(i64, @intCast(b)) - 127 }
-                    else
-                        try readRegister(registers, b);
-                    break :blk try comparison(op, left, right);
-                };
-                if (condition != k) {
-                    pc += 1;
-                } else if (op == opcode_test_set) {
-                    registers[a] = try readRegister(registers, b);
-                }
-            },
-            opcode_for_prep => {
-                const skip = try forPrep(registers, a);
-                frame.loop_ready[a] = !skip;
-                if (skip) {
-                    frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 15)) + 1, proto.code.len);
-                    continue;
-                }
-            },
-            opcode_for_loop => {
-                if (!frame.loop_ready[a]) return error.InvalidForState;
-                if (try forLoop(registers, a)) {
-                    frame.pc = try jumpTarget(pc, -@as(i64, @intCast(word >> 15)), proto.code.len);
-                    continue;
-                }
-                frame.loop_ready[a] = false;
-            },
-            opcode_vararg_prep => {}, // VARARGPREP has no runtime effect.
-            opcode_add_i => {
-                if (b >= registers.len) return error.InvalidRegister;
-                const immediate = @as(i32, @intCast(c)) - 127;
-                registers[a] = switch (try readRegister(registers, b)) {
-                    .integer => |v| .{ .integer = v +% immediate },
-                    .number => |v| .{ .number = v + @as(f64, @floatFromInt(immediate)) },
-                    else => return error.ArithmeticTypeError,
-                };
-                pc += 1; // validated numeric MMBINI companion
-            },
-            opcode_add_k...opcode_idiv_k, opcode_add...opcode_idiv => {
-                if (b >= registers.len) return error.InvalidRegister;
-                const constant_rhs = op >= opcode_add_k and op <= opcode_idiv_k;
-                const rhs: Constant = if (constant_rhs) blk: {
-                    if (c >= proto.constants.len) return error.InvalidConstant;
-                    break :blk proto.constants[c];
-                } else blk: {
-                    if (c >= registers.len) return error.InvalidRegister;
-                    break :blk try readRegister(registers, c);
-                };
-                const left = try readRegister(registers, b);
-                // Division and power always return floats, even for two integers.
-                // Read both operands before writing: A may alias B or C.
-                registers[a] = if (left == .integer and rhs == .integer and
-                    op != opcode_div and op != opcode_div_k and
-                    op != opcode_pow and op != opcode_pow_k)
-                    .{ .integer = try integerArithmetic(op, left.integer, rhs.integer) }
-                else
-                    .{ .number = floatArithmetic(op, try numericFloat(left), try numericFloat(rhs)) };
-                pc += 1; // validated numeric MMBIN or MMBINK companion
-            },
-            opcode_return, opcode_return0, opcode_return1 => {
-                const count = if (op == opcode_return0) 0 else if (op == opcode_return1) 1 else if (b == 0)
-                    try openCount(previous_top, a)
-                else
-                    b - 1;
-                try transferRegisters(heap, &transfer, registers, a, count);
-                switch (try finishFrame(heap, env, &stack, &pool, transfer.items)) {
-                    .root => |value| return rootResult(value, environment),
-                    .resumed => continue,
-                }
-            },
-            opcode_mm_bin, opcode_mm_bin_i, opcode_mm_bin_k => return error.UnsupportedMetamethodOpcode,
-            else => return error.UnsupportedOpcode,
-        }
-        frame.pc = pc + 1;
+    var execution: Execution = .{
+        .allocator = allocator,
+        .environment = environment,
+        .env = env,
+        .stack = &stack,
+        .pool = &pool,
+        .transfer = &transfer,
+        .native_output = &native_output,
+        .protected_output = &protected_output,
+    };
+    while (true) {
+        const result = execution.run() catch |err| {
+            switch (try execution.recover(err)) {
+                .resumed => continue,
+                .root => |value| return rootResult(value, environment),
+            }
+        };
+        return result;
     }
-    return error.MissingReturn;
 }
 
+const Execution = struct {
+    allocator: std.mem.Allocator,
+    environment: ?*Environment,
+    env: *Environment,
+    stack: *std.ArrayList(*Frame),
+    pool: *std.ArrayList(*Frame),
+    transfer: *std.ArrayList(Constant),
+    native_output: *std.ArrayList(Constant),
+    protected_output: *std.ArrayList(Constant),
+    string_budget: usize = max_chunk_bytes,
+    steps: usize = 0,
+
+    fn run(self: *Execution) anyerror!?Constant {
+        const allocator = self.allocator;
+        const environment = self.environment;
+        const env = self.env;
+        const heap = env.allocator;
+        const stack = self.stack;
+        const pool = self.pool;
+        const transfer = self.transfer;
+        while (stack.items.len != 0) {
+            const frame = stack.items[stack.items.len - 1];
+            const proto = frame.function.prototype.*;
+            const registers = frame.registers.items;
+            var pc = frame.pc;
+            if (pc >= proto.code.len) return error.MissingReturn;
+            const previous_top = frame.open_top;
+            frame.open_top = null;
+            self.steps += 1;
+            if (self.steps > 10_000_000) return error.InstructionLimitExceeded;
+            const word = proto.code[pc];
+            const op = field(word, 0, 7);
+            const a: usize = field(word, 7, 8);
+            const b: usize = field(word, 16, 8);
+            const c: usize = field(word, 24, 8);
+            const k = field(word, 15, 1) != 0;
+            switch (op) {
+                opcode_move => registers[a] = try readRegister(registers, b),
+                opcode_load_i => { // LOADI
+                    const bx = (word >> 15) & 0x1ffff;
+                    const value = @as(i32, @intCast(bx)) - 0xffff;
+                    registers[a] = .{ .integer = value };
+                },
+                opcode_load_f => registers[a] = .{ .number = @floatFromInt(@as(i32, @intCast(word >> 15)) - 0xffff) },
+                opcode_load_k => registers[a] = proto.constants[word >> 15],
+                opcode_load_kx => {
+                    pc += 1;
+                    registers[a] = proto.constants[proto.code[pc] >> 7];
+                },
+                opcode_load_false, opcode_false_skip => {
+                    registers[a] = .{ .boolean = false };
+                    if (op == opcode_false_skip) pc += 1;
+                },
+                opcode_load_true => registers[a] = .{ .boolean = true },
+                opcode_load_nil => {
+                    for (registers[a .. a + b + 1]) |*slot| slot.* = .nil;
+                },
+                opcode_get_upvalue => {
+                    registers[a] = try copyRead(allocator, try frame.function.upvalues[b].get(), &self.string_budget);
+                },
+                opcode_set_upvalue => try frame.function.upvalues[b].set(env, try readRegister(registers, a)),
+                opcode_closure => {
+                    const child = &proto.children[word >> 15];
+                    const function = try env.newFunction(child);
+                    for (child.upvalues, 0..) |descriptor, index| {
+                        if (descriptor.in_stack) {
+                            if (frame.captures[descriptor.index] == null) {
+                                const cell = try env.newCell();
+                                cell.frame = frame;
+                                cell.index = descriptor.index;
+                                frame.captures[descriptor.index] = cell;
+                            }
+                            function.upvalues[index] = frame.captures[descriptor.index].?;
+                        } else {
+                            function.upvalues[index] = frame.function.upvalues[descriptor.index];
+                        }
+                    }
+                    registers[a] = .{ .function = function };
+                },
+                opcode_close => try frame.close(env, a),
+                opcode_vararg => {
+                    const count = if (c == 0) frame.varargs.items.len else c - 1;
+                    try frame.ensureRegisters(heap, a + count);
+                    for (0..count) |index|
+                        frame.registers.items[a + index] = if (index < frame.varargs.items.len) frame.varargs.items[index] else .nil;
+                    if (c == 0) frame.open_top = a + count;
+                },
+                opcode_call, opcode_tail_call => {
+                    switch (try self.call(frame, pc, a, b, c, previous_top, op == opcode_tail_call)) {
+                        .root => |value| return rootResult(value, environment),
+                        .resumed => continue,
+                    }
+                },
+                opcode_not => registers[a] = .{ .boolean = !truthy(try readRegister(registers, b)) },
+                opcode_unm => {
+                    const value = try readRegister(registers, b);
+                    registers[a] = switch (value) {
+                        .integer => |n| .{ .integer = 0 -% n },
+                        .number => |n| .{ .number = -n },
+                        else => return error.ArithmeticTypeError,
+                    };
+                },
+                opcode_new_table => {
+                    registers[a] = .{ .table = try env.newTable() };
+                    pc += 1; // NEWTABLE always owns its EXTRAARG, including zero.
+                },
+                opcode_get_table, opcode_get_i, opcode_get_field, opcode_self => {
+                    const receiver = try readRegister(registers, b);
+                    const table = try requireTable(receiver);
+                    const key: Constant = switch (op) {
+                        opcode_get_table => try readRegister(registers, c),
+                        opcode_get_i => .{ .integer = @intCast(c) },
+                        else => proto.constants[c],
+                    };
+                    const value = try copyRead(allocator, table.get(key), &self.string_budget);
+                    if (op == opcode_self) registers[a + 1] = receiver;
+                    registers[a] = value;
+                },
+                opcode_set_table, opcode_set_i, opcode_set_field => {
+                    const table = try requireTable(try readRegister(registers, a));
+                    const key: Constant = switch (op) {
+                        opcode_set_table => try readRegister(registers, b),
+                        opcode_set_i => .{ .integer = @intCast(b) },
+                        else => proto.constants[b],
+                    };
+                    const value = if (k) proto.constants[c] else try readRegister(registers, c);
+                    try table.set(key, value);
+                },
+                opcode_set_list => {
+                    const table = try requireTable(try readRegister(registers, a));
+                    const encoded_count: usize = field(word, 16, 6);
+                    const count = if (encoded_count == 0) try openCount(previous_top, a + 1) else encoded_count;
+                    var offset: i64 = word >> 22;
+                    if (k) {
+                        pc += 1;
+                        offset += @as(i64, proto.code[pc] >> 7) * 1024;
+                    }
+                    for (0..count) |index|
+                        try table.set(.{ .integer = offset + @as(i64, @intCast(index)) + 1 }, try readRegister(registers, a + index + 1));
+                },
+                opcode_len => {
+                    const value = try readRegister(registers, b);
+                    registers[a] = .{ .integer = switch (value) {
+                        .string => |s| @intCast(s.len),
+                        .table => |t| t.length(),
+                        else => return error.LengthTypeError,
+                    } };
+                },
+                opcode_get_tab_up => {
+                    const table = try requireTable(try frame.function.upvalues[b].get());
+                    registers[a] = try copyRead(allocator, table.get(proto.constants[c]), &self.string_budget);
+                },
+                opcode_set_tab_up => {
+                    const table = try requireTable(try frame.function.upvalues[a].get());
+                    const value = if (k) proto.constants[c] else try readRegister(registers, c);
+                    try table.set(proto.constants[b], value);
+                },
+                opcode_jmp => {
+                    frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len);
+                    continue;
+                },
+                opcode_eq...opcode_ge_i, opcode_test, opcode_test_set => {
+                    const condition = if (op == opcode_test or op == opcode_test_set)
+                        truthy(try readRegister(registers, if (op == opcode_test) a else b))
+                    else blk: {
+                        const left = try readRegister(registers, a);
+                        const right: Constant = if (op == opcode_eq_k)
+                            proto.constants[b]
+                        else if (op >= opcode_eq_i)
+                            .{ .integer = @as(i64, @intCast(b)) - 127 }
+                        else
+                            try readRegister(registers, b);
+                        break :blk try comparison(op, left, right);
+                    };
+                    if (condition != k) {
+                        pc += 1;
+                    } else if (op == opcode_test_set) {
+                        registers[a] = try readRegister(registers, b);
+                    }
+                },
+                opcode_for_prep => {
+                    const skip = try forPrep(registers, a);
+                    frame.loop_ready[a] = !skip;
+                    if (skip) {
+                        frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 15)) + 1, proto.code.len);
+                        continue;
+                    }
+                },
+                opcode_for_loop => {
+                    if (!frame.loop_ready[a]) return error.InvalidForState;
+                    if (try forLoop(registers, a)) {
+                        frame.pc = try jumpTarget(pc, -@as(i64, @intCast(word >> 15)), proto.code.len);
+                        continue;
+                    }
+                    frame.loop_ready[a] = false;
+                },
+                opcode_vararg_prep => {}, // VARARGPREP has no runtime effect.
+                opcode_add_i => {
+                    if (b >= registers.len) return error.InvalidRegister;
+                    const immediate = @as(i32, @intCast(c)) - 127;
+                    registers[a] = switch (try readRegister(registers, b)) {
+                        .integer => |v| .{ .integer = v +% immediate },
+                        .number => |v| .{ .number = v + @as(f64, @floatFromInt(immediate)) },
+                        else => return error.ArithmeticTypeError,
+                    };
+                    pc += 1; // validated numeric MMBINI companion
+                },
+                opcode_add_k...opcode_idiv_k, opcode_add...opcode_idiv => {
+                    if (b >= registers.len) return error.InvalidRegister;
+                    const constant_rhs = op >= opcode_add_k and op <= opcode_idiv_k;
+                    const rhs: Constant = if (constant_rhs) blk: {
+                        if (c >= proto.constants.len) return error.InvalidConstant;
+                        break :blk proto.constants[c];
+                    } else blk: {
+                        if (c >= registers.len) return error.InvalidRegister;
+                        break :blk try readRegister(registers, c);
+                    };
+                    const left = try readRegister(registers, b);
+                    // Division and power always return floats, even for two integers.
+                    // Read both operands before writing: A may alias B or C.
+                    registers[a] = if (left == .integer and rhs == .integer and
+                        op != opcode_div and op != opcode_div_k and
+                        op != opcode_pow and op != opcode_pow_k)
+                        .{ .integer = try integerArithmetic(op, left.integer, rhs.integer) }
+                    else
+                        .{ .number = floatArithmetic(op, try numericFloat(left), try numericFloat(rhs)) };
+                    pc += 1; // validated numeric MMBIN or MMBINK companion
+                },
+                opcode_return, opcode_return0, opcode_return1 => {
+                    const count = if (op == opcode_return0) 0 else if (op == opcode_return1) 1 else if (b == 0)
+                        try openCount(previous_top, a)
+                    else
+                        b - 1;
+                    try transferRegisters(heap, transfer, registers, a, count);
+                    switch (try finishFrame(heap, env, stack, pool, self.protected_output, transfer, transfer.items)) {
+                        .root => |value| return rootResult(value, environment),
+                        .resumed => continue,
+                    }
+                },
+                opcode_mm_bin, opcode_mm_bin_i, opcode_mm_bin_k => return error.UnsupportedMetamethodOpcode,
+                else => return error.UnsupportedOpcode,
+            }
+            frame.pc = pc + 1;
+        }
+        return error.MissingReturn;
+    }
+
+    const CallSite = struct {
+        frame: *Frame,
+        pc: usize,
+        base: usize,
+        expected: ?usize,
+        tail: bool,
+    };
+
+    fn call(self: *Execution, frame: *Frame, pc: usize, a: usize, b: usize, c: usize, top: ?usize, tail: bool) anyerror!Completion {
+        const site = CallSite{ .frame = frame, .pc = pc, .base = a, .expected = if (c == 0) null else c - 1, .tail = tail };
+        const heap = self.env.allocator;
+        var callee = try readRegister(frame.registers.items, a);
+        const count = if (b == 0) try openCount(top, a + 1) else b - 1;
+        try transferRegisters(heap, self.transfer, frame.registers.items, a + 1, count);
+        var prefixes: usize = 0;
+        // pcall(pcall, ...) creates nested boundaries without recursive native
+        // calls. Every wrapper removes one argument, so this loop is bounded.
+        while (callee == .native and callee.native == protectedCall) {
+            if (self.transfer.items.len == 0) {
+                self.env.setError(.{ .string = "bad argument #1 to 'pcall' (value expected)" }) catch |err|
+                    return self.callFailure(site, prefixes, err);
+                return self.callFailure(site, prefixes, error.LuaError);
+            }
+            if (prefixes >= 128) return self.callFailure(site, prefixes, error.CallDepthExceeded);
+            prefixes += 1;
+            callee = self.transfer.orderedRemove(0);
+        }
+        if (callee != .function and callee != .native) {
+            var message: [96]u8 = undefined;
+            const text = std.fmt.bufPrint(&message, "attempt to call a {s} value", .{
+                @import("stdlib/base_operations.zig").typeName(std.meta.activeTag(callee)),
+            }) catch unreachable;
+            self.env.setError(.{ .string = text }) catch |err| return self.callFailure(site, prefixes, err);
+            return self.callFailure(site, prefixes, error.LuaError);
+        }
+        if (callee == .native) {
+            if (tail) try frame.close(self.env, 0);
+            self.native_output.clearRetainingCapacity();
+            var context: NativeContext = .{
+                .environment = self.env,
+                .allocator = self.allocator,
+                .output = self.native_output,
+            };
+            const returned = callee.native(&context, self.transfer.items) catch |err|
+                return self.callFailure(site, prefixes, err);
+            if (returned.len > 4096) return self.callFailure(site, prefixes, error.ResultLimitExceeded);
+            return self.deliver(site, prefixes, returned);
+        }
+        if (tail) {
+            const inherited = frame.protected_prefixes;
+            if (inherited + prefixes > 128)
+                return self.callFailure(site, prefixes, error.CallDepthExceeded);
+            try frame.close(self.env, 0);
+            // Reset only clears protection after all allocations succeed.
+            frame.reset(heap, callee.function, self.transfer.items, frame.return_base, frame.return_count) catch |err|
+                return self.callFailure(site, prefixes, err);
+            frame.protected_prefixes = inherited + prefixes;
+        } else {
+            frame.pc = pc + 1;
+            pushFrame(heap, self.stack, self.pool, callee.function, self.transfer.items, a, site.expected) catch |err|
+                return self.callFailure(site, prefixes, err);
+            self.stack.items[self.stack.items.len - 1].protected_prefixes = prefixes;
+        }
+        return .resumed;
+    }
+
+    fn deliver(self: *Execution, site: CallSite, prefixes: usize, returned: []const Constant) anyerror!Completion {
+        const heap = self.env.allocator;
+        if (site.tail) {
+            if (site.frame.protected_prefixes + prefixes > 128) return error.CallDepthExceeded;
+            site.frame.protected_prefixes += prefixes;
+            return finishFrame(heap, self.env, self.stack, self.pool, self.protected_output, self.transfer, returned);
+        }
+        const values = try prefixResults(heap, self.protected_output, self.transfer, prefixes, returned);
+        try storeResults(heap, site.frame, site.base, site.expected, values);
+        site.frame.pc = site.pc + 1;
+        return .resumed;
+    }
+
+    fn callFailure(self: *Execution, site: CallSite, prefixes: usize, err: anyerror) anyerror!Completion {
+        if (prefixes == 0) return err;
+        return self.deliver(site, 0, try self.protectedFailure(err, prefixes));
+    }
+
+    fn protectedFailure(self: *Execution, err: anyerror, prefixes: usize) ![]const Constant {
+        const value = if (err == error.LuaError and self.env.last_error != null)
+            try copyRead(self.allocator, self.env.last_error.?, &self.string_budget)
+        else
+            Constant{ .string = runtimeErrorMessage(err) };
+        self.env.clearError();
+        self.protected_output.clearRetainingCapacity();
+        try self.protected_output.ensureTotalCapacity(self.env.allocator, prefixes + 1);
+        for (0..prefixes - 1) |_| self.protected_output.appendAssumeCapacity(.{ .boolean = true });
+        self.protected_output.appendAssumeCapacity(.{ .boolean = false });
+        self.protected_output.appendAssumeCapacity(value);
+        return self.protected_output.items;
+    }
+
+    fn recover(self: *Execution, err: anyerror) anyerror!Completion {
+        var index = self.stack.items.len;
+        while (index != 0) {
+            index -= 1;
+            const frame = self.stack.items[index];
+            if (frame.protected_prefixes == 0) continue;
+            const values = try self.protectedFailure(err, frame.protected_prefixes);
+            while (self.stack.items.len > index + 1) {
+                const discarded = self.stack.pop().?;
+                discarded.close(self.env, 0) catch {};
+                recycleFrame(self.env.allocator, self.pool, discarded);
+            }
+            frame.close(self.env, 0) catch {};
+            frame.protected_prefixes = 0;
+            return finishFrame(self.env.allocator, self.env, self.stack, self.pool, self.protected_output, self.transfer, values);
+        }
+        return err;
+    }
+};
+
 const Completion = union(enum) { root: ?Constant, resumed };
+
+fn runtimeErrorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.CallTypeError => "attempt to call a non-function value",
+        error.ArithmeticTypeError => "attempt to perform arithmetic on a non-number value",
+        error.IntegerDivisionByZero => "attempt to divide by zero",
+        error.TableTypeError => "attempt to index a non-table value",
+        error.LengthTypeError => "attempt to get length of an unsupported value",
+        error.NilTableKey => "table index is nil",
+        error.NaNTableKey => "table index is NaN",
+        error.ForStepZero => "'for' step is zero",
+        error.CallDepthExceeded => "stack overflow",
+        else => @errorName(err),
+    };
+}
 
 fn rootResult(value: ?Constant, environment: ?*Environment) !?Constant {
     if (value) |result| {
@@ -718,16 +866,33 @@ fn storeResults(heap: std.mem.Allocator, frame: *Frame, base: usize, expected: ?
     frame.open_top = if (expected == null) base + wanted else null;
 }
 
-fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), returned: []const Constant) !Completion {
+fn prefixResults(heap: std.mem.Allocator, output: *std.ArrayList(Constant), scratch: *std.ArrayList(Constant), prefixes: usize, returned: []const Constant) ![]const Constant {
+    if (prefixes == 0) return returned;
+    if (prefixes + returned.len > 4096) return error.ResultLimitExceeded;
+    var values = returned;
+    if (returned.len != 0 and output.items.len != 0 and returned.ptr == output.items.ptr) {
+        scratch.clearRetainingCapacity();
+        try scratch.appendSlice(heap, returned);
+        values = scratch.items;
+    }
+    output.clearRetainingCapacity();
+    try output.ensureTotalCapacity(heap, prefixes + values.len);
+    for (0..prefixes) |_| output.appendAssumeCapacity(.{ .boolean = true });
+    output.appendSliceAssumeCapacity(values);
+    return output.items;
+}
+
+fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), output: *std.ArrayList(Constant), scratch: *std.ArrayList(Constant), returned: []const Constant) !Completion {
     const frame = stack.items[stack.items.len - 1];
+    const values = try prefixResults(heap, output, scratch, frame.protected_prefixes, returned);
     try frame.close(env, 0);
     _ = stack.pop();
     const base = frame.return_base;
     const expected = frame.return_count;
     recycleFrame(heap, pool, frame);
     if (stack.items.len == 0)
-        return .{ .root = if (returned.len == 0) null else returned[0] };
-    try storeResults(heap, stack.items[stack.items.len - 1], base, expected, returned);
+        return .{ .root = if (values.len == 0) null else values[0] };
+    try storeResults(heap, stack.items[stack.items.len - 1], base, expected, values);
     return .resumed;
 }
 
@@ -1004,7 +1169,7 @@ fn copyRead(allocator: std.mem.Allocator, value: Constant, budget: *usize) !Cons
     return .{ .string = try allocator.dupe(u8, value.string) };
 }
 
-fn truthy(value: Constant) bool {
+pub fn truthy(value: Constant) bool {
     return switch (value) {
         .nil => false,
         .boolean => |b| b,
@@ -1456,6 +1621,39 @@ test "child capture descriptors cannot reference outside the enclosing frame" {
 test "open returns require a preceding open-result producer" {
     const code = [_]u32{opcode_return};
     try std.testing.expectError(error.MissingOpenResults, execute(std.testing.allocator, testPrototype(&code, &.{}, 1)));
+}
+
+test "protected unwinding releases frames and preserves copied error bytes" {
+    const fail = struct {
+        fn invoke(ctx: *NativeContext, _: []const Constant) anyerror![]const Constant {
+            try ctx.environment.setError(.{ .string = "failure\x00\xff" });
+            return error.LuaError;
+        }
+    }.invoke;
+    const child_code = [_]u32{
+        opcode_load_k,
+        opcode_call | (@as(u32, 1) << 16) | (@as(u32, 1) << 24),
+        opcode_return0 | (@as(u32, 1) << 16),
+    };
+    const child_constants = [_]Constant{.{ .native = fail }};
+    var children = [_]Prototype{testPrototype(&child_code, &child_constants, 1)};
+    const code = [_]u32{
+        opcode_load_k,
+        opcode_closure | (@as(u32, 1) << 7),
+        opcode_call | (@as(u32, 2) << 16) | (@as(u32, 3) << 24),
+        opcode_return1 | (@as(u32, 1) << 7) | (@as(u32, 2) << 16),
+    };
+    const constants = [_]Constant{.{ .native = protectedCall }};
+    var proto = testPrototype(&code, &constants, 2);
+    proto.children = &children;
+    proto.child_count = 1;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = (try executeWithEnvironment(arena.allocator(), proto, &env)).?;
+    try std.testing.expectEqualStrings("failure\x00\xff", result.string);
+    try std.testing.expect(env.last_error == null);
 }
 
 test "register VM executes LOADI and RETURN1" {

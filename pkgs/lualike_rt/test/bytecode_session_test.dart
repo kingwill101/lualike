@@ -13,6 +13,94 @@ void main() {
         .serializedBytes,
   );
 
+  test(
+    'protected calls preserve success results and original error objects',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      for (final source in [
+        'local ok,a,b,c=pcall(function() return 20,nil,22 end); return ok and a+c==42 and b==nil',
+        'return select("#",pcall(function() end)) == 1',
+        'local ok,a,b=pcall(select,2,10,20,22); return ok and a+b==42',
+        'local marker={}; local ok,e=pcall(error,marker,0); return not ok and e==marker',
+        'local marker={}; local ok,e=pcall(error,marker,nil); return not ok and e==marker',
+        'local marker=function() end; local ok,e=pcall(error,marker,0); return not ok and e==marker',
+        'local ok,e=pcall(error,9223372036854775807,0); return not ok and e==9223372036854775807',
+        'local ok,e=pcall(error); return not ok and e==nil and select("#",pcall(error))==2',
+        r'local ok,e=pcall(error,"a\000\255",0); return not ok and e=="a\000\255"',
+        'local ok,e=pcall(assert,false,"boom"); return not ok and e=="boom"',
+        'local ok,e=pcall(function() local x=nil; return x+1 end); return not ok and type(e)=="string"',
+        'local ok,e=pcall(nil); return not ok and e=="attempt to call a nil value"',
+        'local ok,inner,e=pcall(pcall,error,"boom",0); return ok and not inner and e=="boom"',
+        'local ok,inner,a,b=pcall(pcall,function() return 20,22 end); return ok and inner and a+b==42',
+        'local ok,e=pcall(pcall); return not ok and type(e)=="string"',
+        'local function outer() return pcall(function() error(99,0) end) end; local a,b,c=pcall(outer); return a and not b and c==99',
+        'local ok,e=pcall(function() local inner=pcall(error,"a"); error("b",0) end); return not ok and e=="b"',
+        'local _,first=pcall(error,"first",0); local ok,second=pcall(function() local x=nil; return x+1 end); return not ok and second~="first"',
+      ]) {
+        Object? result;
+        try {
+          result = session.executeBytecode(compile(source));
+        } catch (error) {
+          fail('$source: $error');
+        }
+        expect(result, isTrue, reason: source);
+      }
+    },
+  );
+
+  test('protected boundaries survive tail calls and close failed frames', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    expect(
+      session.executeBytecode(
+        compile(
+          'local function f(n) if n==0 then error("boom",0) end; return f(n-1) end; '
+          'local ok,e=pcall(f,10000); return not ok and e=="boom"',
+        ),
+      ),
+      isTrue,
+    );
+    expect(
+      session.executeBytecode(
+        compile(
+          'local ok,e=pcall(function() local function f(n) return 1+f(n+1) end; return f(0) end); '
+          'return not ok and e=="stack overflow"',
+        ),
+      ),
+      isTrue,
+    );
+    expect(
+      session.executeBytecode(
+        compile(
+          'local ok=pcall(function() local x=42; saved=function() return x end; error("stop",0) end); '
+          'return not ok and saved()==42',
+        ),
+      ),
+      isTrue,
+    );
+    expect(session.executeBytecode(compile('return saved()')), 42);
+    expect(
+      () => session.executeBytecode(compile('error("uncaught",0)')),
+      throwsA(
+        isA<NativeLuaException>().having(
+          (e) => e.message,
+          'message',
+          'uncaught',
+        ),
+      ),
+    );
+    expect(session.executeBytecode(compile('return assert(42)')), 42);
+  });
+
+  test('executes upstream protected-call bytecode', () async {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final bytes = await File('test/fixtures/upstream_protected_calls.luac')
+        .readAsBytes();
+    expect(session.executeBytecode(bytes), 42);
+  });
+
   test('native base calls preserve values and open result lists', () {
     final session = NativeLuaSession();
     addTearDown(session.close);
@@ -568,7 +656,7 @@ void main() {
           isA<NativeLuaException>().having(
             (error) => error.message,
             'message',
-            'CallTypeError',
+            'attempt to call a nil value',
           ),
         ),
       );

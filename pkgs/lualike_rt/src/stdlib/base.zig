@@ -8,12 +8,11 @@ pub fn BytecodeLibrary(comptime Core: type) type {
             const Value = Core.Constant;
             pub const ValueType = Value;
             pub const Context = Core.NativeContext;
+            pub fn nilValue() Value {
+                return .nil;
+            }
             pub fn truthy(value: Value) bool {
-                return switch (value) {
-                    .nil => false,
-                    .boolean => |b| b,
-                    else => true,
-                };
+                return Core.truthy(value);
             }
             pub fn text(value: Value) ?[]const u8 {
                 return if (value == .string) value.string else null;
@@ -36,15 +35,8 @@ pub fn BytecodeLibrary(comptime Core: type) type {
                 try ctx.output.append(ctx.environment.allocator, value);
                 return ctx.output.items;
             }
-            pub fn typeName(value: Value) []const u8 {
-                return switch (value) {
-                    .nil => "nil",
-                    .boolean => "boolean",
-                    .integer, .number => "number",
-                    .string => "string",
-                    .table => "table",
-                    .function, .native => "function",
-                };
+            pub fn tag(value: Value) std.meta.Tag(Value) {
+                return std.meta.activeTag(value);
             }
             pub fn fail(ctx: *Context, value: ?Value, fallback: []const u8) anyerror {
                 ctx.environment.setError(value orelse .{ .string = fallback }) catch |err| return err;
@@ -56,6 +48,8 @@ pub fn BytecodeLibrary(comptime Core: type) type {
             try env.set("assert", .{ .native = Common.assertValues });
             try env.set("type", .{ .native = Common.typeValues });
             try env.set("select", .{ .native = Common.selectValues });
+            try env.set("error", .{ .native = Common.errorValues });
+            try env.set("pcall", .{ .native = Core.protectedCall });
             try env.set("_G", .{ .table = try env.globalTable() });
             try env.set("_VERSION", .{ .string = "Lua 5.5" });
         }
@@ -69,6 +63,9 @@ pub fn Library(comptime Core: type) type {
         const Adapter = struct {
             pub const ValueType = Core.Value;
             pub const Context = struct { state: *State, single: [1]Value = .{Core.nilV()} };
+            pub fn nilValue() Value {
+                return Core.nilV();
+            }
             pub fn truthy(value: Value) bool {
                 return Core.lualike_istruthy(&value);
             }
@@ -94,15 +91,8 @@ pub fn Library(comptime Core: type) type {
                 ctx.single[0] = value;
                 return &ctx.single;
             }
-            pub fn typeName(value: Value) []const u8 {
-                return switch (value.type) {
-                    .nil => "nil",
-                    .boolean => "boolean",
-                    .number => "number",
-                    .string => "string",
-                    .table => "table",
-                    .function_, .nativefn, .interpreted => "function",
-                };
+            pub fn tag(value: Value) Core.Type {
+                return value.type;
             }
             pub fn fail(ctx: *Context, value: ?Value, fallback: []const u8) anyerror {
                 if (value) |v| {
@@ -111,7 +101,7 @@ pub fn Library(comptime Core: type) type {
                     } else if (v.type == .number) {
                         var buffer: [64]u8 = undefined;
                         Core.setErrorBytes(ctx.state, std.fmt.bufPrint(&buffer, "{d}", .{v.payload.n}) catch "error");
-                    } else Core.setErrorBytes(ctx.state, typeName(v));
+                    } else Core.setErrorBytes(ctx.state, shared.typeName(tag(v)));
                 } else Core.setErrorBytes(ctx.state, fallback);
                 return error.LuaError;
             }
@@ -230,17 +220,8 @@ pub fn Library(comptime Core: type) type {
             nr.* = 1;
         }
 
-        pub fn stdError(L: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-            if (n >= 1 and args[0].type == .string) {
-                const s = args[0].payload.s orelse {
-                    Core.lualike_pushnil(&r[0]);
-                    nr.* = 1;
-                    return;
-                };
-                Core.setErrorBytes(L, s.data[0..s.len]);
-            } else Core.lualike_error(L, @ptrCast(@constCast("error")));
-            Core.lualike_pushnil(&r[0]);
-            nr.* = 1;
+        pub fn stdError(L: *State, args: [*]Value, n: i32, r: [*]Value, max_results: i32, nr: *i32) callconv(.c) void {
+            invokeShared(Common.errorValues, L, args, n, r, max_results, nr);
         }
 
         pub fn stdAssert(L: *State, args: [*]Value, n: i32, r: [*]Value, max_results: i32, nr: *i32) callconv(.c) void {

@@ -2,6 +2,21 @@
 const std = @import("std");
 const parser = @import("../parser.zig");
 
+/// One spelling rule for both runtime representations. Adapters expose only
+/// their physical tag; this mapping is specialized at compile time.
+pub fn typeName(tag: anytype) []const u8 {
+    return switch (tag) {
+        inline else => |value| comptime blk: {
+            const name = @tagName(value);
+            if (std.mem.eql(u8, name, "integer")) break :blk "number";
+            for (.{ "function_", "nativefn", "interpreted", "function", "native" }) |alias| {
+                if (std.mem.eql(u8, name, alias)) break :blk "function";
+            }
+            break :blk name;
+        },
+    };
+}
+
 pub fn integerFromFloat(number: f64) error{NotInteger}!i64 {
     if (!(number >= -0x1p63 and number < 0x1p63) or @trunc(number) != number)
         return error.NotInteger;
@@ -50,7 +65,21 @@ pub fn Operations(comptime Adapter: type) type {
         pub fn typeValues(ctx: *Context, args: []const Value) anyerror![]const Value {
             if (args.len == 0)
                 return Adapter.fail(ctx, null, "bad argument #1 to 'type' (value expected)");
-            return Adapter.one(ctx, Adapter.string(ctx, Adapter.typeName(args[0])));
+            return Adapter.one(ctx, Adapter.string(ctx, typeName(Adapter.tag(args[0]))));
+        }
+
+        pub fn errorValues(ctx: *Context, args: []const Value) anyerror![]const Value {
+            if (args.len > 1 and Adapter.tag(args[1]) != .nil) {
+                _ = Adapter.integer(args[1]) catch |err| {
+                    return Adapter.fail(ctx, null, if (err == error.NotInteger)
+                        "bad argument #2 to 'error' (number has no integer representation)"
+                    else
+                        "bad argument #2 to 'error' (number expected)");
+                };
+            }
+            // Error objects are values, including nil; never stringify them
+            // here. The embedding adapter chooses how to display an uncaught one.
+            return Adapter.fail(ctx, if (args.len != 0) args[0] else Adapter.nilValue(), "error");
         }
 
         pub fn selectValues(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -74,6 +103,16 @@ pub fn Operations(comptime Adapter: type) type {
             return args[@intCast(first)..];
         }
     };
+}
+
+test "type names share one mapping across legacy and tagged representations" {
+    const Legacy = enum { nil, number, function_, nativefn, interpreted };
+    const Tagged = enum { nil, integer, number, function, native };
+    try std.testing.expectEqualStrings("number", typeName(Legacy.number));
+    try std.testing.expectEqualStrings("number", typeName(Tagged.integer));
+    inline for (.{ Legacy.function_, Legacy.nativefn, Legacy.interpreted, Tagged.function, Tagged.native }) |tag|
+        try std.testing.expectEqualStrings("function", typeName(tag));
+    try std.testing.expectEqualStrings("nil", typeName(Tagged.nil));
 }
 
 test "integer argument conversion follows Lua numeral and range rules" {

@@ -319,15 +319,7 @@ pub export fn lualike_istruthy(v: *const Value) bool {
 /// Writes the Lua type-name string of `v` into `d` as a new string value.
 ///
 pub export fn lualike_type_str(d: *Value, v: *const Value) void {
-    const name = switch (v.type) {
-        .nil => "nil",
-        .boolean => "boolean",
-        .number => "number",
-        .string => "string",
-        .table => "table",
-        .function_, .nativefn, .interpreted => "function",
-    };
-    lualike_pushcstring(d, null, @ptrCast(@constCast(name)));
+    pushStr(d, @import("stdlib/base_operations.zig").typeName(v.type));
 }
 /// Explicitly increments the reference count of the heap object in `v`.
 ///
