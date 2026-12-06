@@ -468,6 +468,7 @@ pub const Exp = union(enum) {
     integer_literal: i64,
     string_literal: []const u8,
     vararg,
+    vararg_single,
     var_name: []const u8,
     unop: struct { op: UnOp, rhs: *Exp },
     binop: struct { op: BinOp, lhs: *Exp, rhs: *Exp },
@@ -1079,8 +1080,10 @@ pub const Parser = struct {
     }
 
     fn parseAssignOrCall(self: *Parser) PErr!*Stat {
-        const lhs = try self.parsePrefixExp();
+        const prefix = try self.parsePrefixExp();
+        const lhs = prefix.node;
         const t = try self.peekT();
+        if ((t.kind == .assign or t.kind == .comma) and !prefix.assignable) return error.ParseError;
         if (t.kind == .assign) {
             _ = try self.nextT();
             const vals = try self.parseExpList();
@@ -1092,13 +1095,16 @@ pub const Parser = struct {
             vbuf[vlen] = lhs;
             vlen += 1;
             while (self.tryConsume(.comma)) {
-                vbuf[vlen] = try self.parsePrefixExp();
+                const next = try self.parsePrefixExp();
+                if (!next.assignable or vlen == vbuf.len) return error.ParseError;
+                vbuf[vlen] = next.node;
                 vlen += 1;
             }
             try self.expect(.assign);
             const vals = try self.parseExpList();
             return self.allocStat(Stat{ .assign = .{ .vars = try self.allocExps(vbuf[0..vlen]), .vals = vals } });
         }
+        if (!prefix.call_statement) return error.ParseError;
         return self.allocStat(Stat{ .expr_call = lhs });
     }
 
@@ -1190,6 +1196,7 @@ pub const Parser = struct {
             const exp = try self.parseExp();
             try self.expect(.rparen);
             if (exp.* == .call) exp.call.single_result = true;
+            if (exp.* == .vararg) exp.* = .vararg_single;
             return self.parseSuffix(exp);
         }
         if (t.kind == .lbrace) return self.parseTableConstructor();
@@ -1258,18 +1265,30 @@ pub const Parser = struct {
         return error.ParseError;
     }
 
-    fn parsePrefixExp(self: *Parser) PErr!*Exp {
+    const Prefix = struct { node: *Exp, assignable: bool, call_statement: bool };
+
+    fn parsePrefixExp(self: *Parser) PErr!Prefix {
         const t = try self.peekT();
         if (t.kind == .lparen) {
             _ = try self.nextT();
             const exp = try self.parseExp();
             try self.expect(.rparen);
-            return self.parseSuffix(exp);
+            const result = try self.parseSuffix(exp);
+            return .{
+                .node = result,
+                .assignable = result != exp and (result.* == .dot or result.* == .index),
+                .call_statement = result != exp and (result.* == .call or result.* == .method_call),
+            };
         }
         if (t.kind == .name) {
             const name_tok = try self.nextT();
             const name = self.lexer.slice(name_tok);
-            return self.parseSuffix(try self.allocExp(Exp{ .var_name = name }));
+            const result = try self.parseSuffix(try self.allocExp(Exp{ .var_name = name }));
+            return .{
+                .node = result,
+                .assignable = result.* == .var_name or result.* == .dot or result.* == .index,
+                .call_statement = result.* == .call or result.* == .method_call,
+            };
         }
         return error.ParseError;
     }
@@ -1398,6 +1417,19 @@ fn isBlockEnd(kind: TokenType) bool {
 // ===========================================================================
 // Tests
 // ===========================================================================
+
+test "parser: statement targets retain parenthesized lvalue distinctions" {
+    for ([_][]const u8{ "(x)=1", "x,(y)=1,2", "(t.x)=1", "(f())", "x" }) |source| {
+        var p = Parser.init(source);
+        defer p.deinit();
+        try testing.expectError(error.ParseError, p.parseCompleteChunk());
+    }
+    for ([_][]const u8{ "(t).x=1", "(t)[1]=2", "(f)()", "(f())()", "f().x=1" }) |source| {
+        var p = Parser.init(source);
+        defer p.deinit();
+        _ = try p.parseCompleteChunk();
+    }
+}
 
 test "parser decodes short escapes once and preserves long strings" {
     var p = Parser.init("return '\\u{0}\\u{D800}\\u{7FFFFFFF}\\x41\\065\\z \n Z', [=[\\u{41}]=]");

@@ -24,11 +24,11 @@ pub fn Library(comptime Core: type) type {
             const first = try index(ctx, args, 1, 1);
             const last = try index(ctx, args, 2, table.length());
             const count = @as(i128, last) - first + 1;
-            if (count > 4096) return error.ResultLimitExceeded;
+            if (count > Core.max_values) return error.ResultLimitExceeded;
             if (count > 0) for (0..@intCast(count)) |i| {
                 const value = table.get(.{ .integer = first + @as(i64, @intCast(i)) });
                 const owned = if (value == .string) Value{ .string = try ctx.allocator.dupe(u8, value.string) } else value;
-                try ctx.output.append(ctx.environment.allocator, owned);
+                try ctx.output.append(ctx.environment.heap(), owned);
             };
             return ctx.output.items;
         }
@@ -58,7 +58,7 @@ pub fn Library(comptime Core: type) type {
                 if (bytes.len > Core.max_chunk_bytes - output.items.len) return error.ExecutionMemoryLimit;
                 try output.appendSlice(ctx.allocator, bytes);
             };
-            try ctx.output.append(ctx.environment.allocator, .{ .string = try output.toOwnedSlice(ctx.allocator) });
+            try ctx.output.append(ctx.environment.heap(), .{ .string = try output.toOwnedSlice(ctx.allocator) });
             return ctx.output.items;
         }
         fn remove(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -73,7 +73,16 @@ pub fn Library(comptime Core: type) type {
             while (position < size) : (position += 1)
                 try table.set(.{ .integer = position }, table.get(.{ .integer = position + 1 }));
             try table.set(.{ .integer = position }, .nil);
-            try ctx.output.append(ctx.environment.allocator, owned);
+            try ctx.output.append(ctx.environment.heap(), owned);
+            return ctx.output.items;
+        }
+        fn pack(ctx: *Context, args: []const Value) anyerror![]const Value {
+            if (args.len > Core.max_values) return error.ResultLimitExceeded;
+            const table = try ctx.environment.newTable();
+            try table.set(.{ .string = "n" }, .{ .integer = @intCast(args.len) });
+            for (args, 0..) |value, i|
+                try table.set(.{ .integer = @intCast(i + 1) }, value);
+            try ctx.output.append(ctx.environment.heap(), .{ .table = table });
             return ctx.output.items;
         }
         pub fn install(env: *Core.Environment) !void {
@@ -81,6 +90,7 @@ pub fn Library(comptime Core: type) type {
             try table.set(.{ .string = "unpack" }, .{ .native = unpack });
             try table.set(.{ .string = "concat" }, .{ .native = concat });
             try table.set(.{ .string = "remove" }, .{ .native = remove });
+            try table.set(.{ .string = "pack" }, .{ .native = pack });
             try env.registerModule("table", table);
         }
     };

@@ -32,7 +32,7 @@ pub fn Library(comptime Core: type) type {
             return if (index >= 0) index else @max(0, @as(i64, @intCast(length)) + index + 1);
         }
         fn one(ctx: *Context, value: Value) ![]const Value {
-            try ctx.output.append(ctx.environment.allocator, value);
+            try ctx.output.append(ctx.environment.heap(), value);
             return ctx.output.items;
         }
         fn char(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -58,7 +58,7 @@ pub fn Library(comptime Core: type) type {
             var count: i64 = 0;
             while (pos < last) {
                 const decoded = codec.decode(s, pos, lax) catch {
-                    try ctx.output.appendSlice(ctx.environment.allocator, &.{ .nil, .{ .integer = @intCast(pos + 1) } });
+                    try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, .{ .integer = @intCast(pos + 1) } });
                     return ctx.output.items;
                 };
                 pos += decoded.length;
@@ -77,8 +77,8 @@ pub fn Library(comptime Core: type) type {
             var pos: usize = @intCast(first - 1);
             while (pos < last) {
                 const decoded = codec.decode(s, pos, lax) catch return fail(ctx, "invalid UTF-8 code");
-                if (ctx.output.items.len >= 4096) return error.ResultLimitExceeded;
-                try ctx.output.append(ctx.environment.allocator, .{ .integer = decoded.codepoint });
+                if (ctx.output.items.len >= Core.max_values) return error.ResultLimitExceeded;
+                try ctx.output.append(ctx.environment.heap(), .{ .integer = decoded.codepoint });
                 pos += decoded.length;
             }
             return ctx.output.items;
@@ -91,7 +91,7 @@ pub fn Library(comptime Core: type) type {
                     while (end < s.len and codec.continuation(s[end])) end += 1;
                 }
             } else end += 1;
-            try ctx.output.appendSlice(ctx.environment.allocator, &.{
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{
                 .{ .integer = @intCast(start + 1) }, .{ .integer = @intCast(end) },
             });
             return ctx.output.items;
@@ -140,7 +140,7 @@ pub fn Library(comptime Core: type) type {
             const decoded = codec.decode(s, pos, lax) catch return fail(ctx, "invalid UTF-8 code");
             const end = pos + decoded.length;
             if (end < s.len and codec.continuation(s[end])) return fail(ctx, "invalid UTF-8 code");
-            try ctx.output.appendSlice(ctx.environment.allocator, &.{
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{
                 .{ .integer = @intCast(pos + 1) }, .{ .integer = decoded.codepoint },
             });
             return ctx.output.items;
@@ -155,7 +155,7 @@ pub fn Library(comptime Core: type) type {
             const s = try text(ctx, args);
             if (s.len != 0 and codec.continuation(s[0])) return fail(ctx, "invalid UTF-8 code");
             const lax = args.len > 1 and Core.truthy(args[1]);
-            try ctx.output.appendSlice(ctx.environment.allocator, &.{
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{
                 .{ .native = if (lax) laxIterator else strictIterator }, .{ .string = s }, .{ .integer = 0 },
             });
             return ctx.output.items;

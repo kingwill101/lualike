@@ -31,13 +31,13 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             for (0..proto.parameter_count) |index|
                 self.registers.items[index] = if (index < args.len) args[index] else .nil;
             self.varargs.clearRetainingCapacity();
-            if (proto.flags & 1 != 0 and args.len > proto.parameter_count)
+            if (proto.flags & 3 != 0 and args.len > proto.parameter_count)
                 try self.varargs.appendSlice(allocator, args[proto.parameter_count..]);
             self.protected_prefixes = 0;
         }
 
         pub fn ensureRegisters(self: *Self, allocator: std.mem.Allocator, count: usize) !void {
-            if (count > 4096) return error.ResultLimitExceeded;
+            if (count > @import("limits.zig").max_values) return error.ResultLimitExceeded;
             if (count <= self.registers.items.len) return;
             const old_len = self.registers.items.len;
             try self.registers.resize(allocator, count);

@@ -38,12 +38,12 @@ pub fn Library(comptime Core: type) type {
                     const n = try number(ctx, value);
                     const whole = if (value == .integer) value else rounded(@trunc(n));
                     const fraction: f64 = if (value == .integer or std.math.isInf(n)) 0 else n - @trunc(n);
-                    try ctx.output.append(ctx.environment.allocator, whole);
+                    try ctx.output.append(ctx.environment.heap(), whole);
                     break :blk .{ .number = fraction };
                 },
                 .frexp => blk: {
                     const parts = std.math.frexp(try number(ctx, value));
-                    try ctx.output.append(ctx.environment.allocator, .{ .number = parts.significand });
+                    try ctx.output.append(ctx.environment.heap(), .{ .number = parts.significand });
                     break :blk .{ .integer = parts.exponent };
                 },
                 .ldexp => blk: {
@@ -109,7 +109,7 @@ pub fn Library(comptime Core: type) type {
                 .floor, .ceil => if (value == .integer) value else rounded(if (op == .floor) @floor(try number(ctx, value)) else @ceil(try number(ctx, value))),
                 .log => .{ .number = logarithm(try number(ctx, value), if (args.len > 1 and args[1] != .nil) try number(ctx, args[1]) else null) },
             };
-            try ctx.output.append(ctx.environment.allocator, result);
+            try ctx.output.append(ctx.environment.heap(), result);
             return ctx.output.items;
         }
         fn integer(ctx: *Core.NativeContext, value: Value) !i64 {
@@ -145,7 +145,7 @@ pub fn Library(comptime Core: type) type {
                     value = .{ .integer = @bitCast(ulow +% rng.project(uhigh -% ulow)) };
                 }
             }
-            try ctx.output.append(ctx.environment.allocator, value);
+            try ctx.output.append(ctx.environment.heap(), value);
             return ctx.output.items;
         }
         fn randomseed(ctx: *Core.NativeContext, args: []const Value) anyerror![]const Value {
@@ -155,7 +155,7 @@ pub fn Library(comptime Core: type) type {
             const first: u64 = if (args.len == 0) rng.next() else @bitCast(try integer(ctx, args[0]));
             const second: u64 = if (args.len == 0) rng.next() else if (args.len > 1) @bitCast(try integer(ctx, args[1])) else 0;
             rng.* = .init(first, second);
-            try ctx.output.appendSlice(ctx.environment.allocator, &.{
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{
                 .{ .integer = @bitCast(first) }, .{ .integer = @bitCast(second) },
             });
             return ctx.output.items;

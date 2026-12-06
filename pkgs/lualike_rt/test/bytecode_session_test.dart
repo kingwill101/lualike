@@ -13,6 +13,157 @@ void main() {
         .serializedBytes,
   );
 
+  test('native load preserves vararg expansion and table constructors', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'local f=assert(load("return ...")); return select("#",f(nil,2,nil))==3 and select("#",f())==0',
+      'local f=assert(load("return (...)")); return select("#",f())==1 and f(7,8)==7',
+      'local f=assert(load("return (...), ...")); local t=table.pack(f(7,nil,9)); return t.n==4 and t[1]==7 and t[2]==7 and t[3]==nil and t[4]==9',
+      'local f=assert(load("return {a=1,9,...}")); local t=f(nil,2,nil); return t.a==1 and t[1]==9 and t[2]==nil and t[3]==2 and t[4]==nil',
+      'producer=function() return 2,nil,4 end; local t=assert(load("return {a=1,8,producer()}"))(); return t.a==1 and t[1]==8 and t[2]==2 and t[3]==nil and t[4]==4',
+      'local f=assert(load("return select(\'#\',...)")); return f(1,nil,3)==3 and f()==0',
+      'local t=table.pack(); return t.n==0 and next(t)=="n" and next(t,"n")==nil',
+      'local t=table.pack(1,nil,3,nil); return t.n==4 and t[1]==1 and t[2]==nil and t[3]==3 and t[4]==nil',
+      'wide={}; return table.pack(table.unpack(wide,1,10000)).n==10000',
+      'return not pcall(table.unpack,{},1,16385)',
+      'local ok=pcall(table.unpack,{},1,16384); return ok',
+      'local function f() return table.unpack({},1,16384) end; local ok=pcall(f); return ok',
+      'local t=table.pack(pcall(table.unpack,{},1,16384)); return t.n==2 and t[1]==false and t[2]=="ResultLimitExceeded"',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+  });
+
+  test('native load scopes locals and numeric loops', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'return assert(load("local x=0; for i=1,4 do x=x+i end; return x"))()==10',
+      'return assert(load("local x=0; for i=4,1,-1 do x=x+i end; return x"))()==10',
+      'return assert(load("local x=9; for i=2,1 do x=1 end; return x"))()==9',
+      'return assert(load("local i=42; for i=1,2 do local i=10 end; return i"))()==42',
+      'return assert(load("local x=1; local x=x+1; return x"))()==2',
+      'return assert(load("local _ENV={x=20}; x=x+22; return x"))()==42',
+      'local f=assert(load("local x={...}; for i=1,select(\'#\',...) do assert(x[i]==select(i,...)) end; return true")); return f(10,nil,30) and f()',
+      'local f,e=load("local x<close> = nil; return 1"); return f==nil and e=="UnsupportedSourceStatement"',
+      'local f,e=load("for i=1,2 do return 1; x=2 end"); return f==nil',
+      'local f,e=load("local x=1; (x)=2; return x"); return f==nil and e=="ParseError"',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+    for (final comparison in ['1==1', '1~=2', '1<2', '2<=2', '2>1', '2>=2']) {
+      expect(
+        session.executeBytecode(
+          compile('return assert(load("return $comparison"))()'),
+        ),
+        isTrue,
+        reason: comparison,
+      );
+    }
+    for (final comparison in ['1==2', '1~=1', '2<1', '2<=1', '1>2', '1>=2']) {
+      expect(
+        session.executeBytecode(
+          compile('return assert(load("return $comparison"))()'),
+        ),
+        isFalse,
+        reason: comparison,
+      );
+    }
+  });
+
+  test('native load counts nested open calls once toward its depth limit', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    var expression = '1';
+    for (var i = 0; i < 36; i++) {
+      expression = 'identity($expression)';
+    }
+    expect(
+      session.executeBytecode(
+        compile(
+          'identity=function(x) return x end; return assert(load("return $expression"))()==1',
+        ),
+      ),
+      isTrue,
+    );
+  });
+
+  test('native heap count measures growth and rejects collection modes', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    expect(
+      session.executeBytecode(
+        compile(
+          'local before=collectgarbage("count"); held={}; for i=1,100 do held[i]={i} end; return collectgarbage("count")>before',
+        ),
+      ),
+      isTrue,
+    );
+    expect(
+      session.executeBytecode(
+        compile(
+          'local before=collectgarbage("count"); held_code=assert(load("return 42")); return collectgarbage("count")>before and held_code()==42',
+        ),
+      ),
+      isTrue,
+    );
+    for (final mode in ['collect', 'step', 'stop', 'restart']) {
+      expect(
+        session.executeBytecode(
+          compile(
+            'local ok,e=pcall(collectgarbage,"$mode"); return not ok and e=="UnsupportedGarbageCollectionMode"',
+          ),
+        ),
+        isTrue,
+        reason: mode,
+      );
+    }
+  });
+
+  test(
+    'pinned vararg fixture also completes through the native session ABI',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      expect(
+        session.executeBytecode(
+          File('test/fixtures/checked_in_vararg.luac').readAsBytesSync(),
+        ),
+        isNull,
+      );
+    },
+  );
+
+  test('native load diagnoses lexical const writes before lowering', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final (body, name) in [
+      ('return function (...t) t=1 end', 't'),
+      (
+        'return function (...extra) return function () extra=nil end end',
+        'extra',
+      ),
+      ('return function (..._ENV) global <const> a; a=10 end', 'a'),
+      ('local x<const> = 1; x=2', 'x'),
+      ('for i=1,2 do i=3 end', 'i'),
+    ]) {
+      final source =
+          'local f,e=load("$body"); return f==nil and string.find(e,"const variable \'$name\'",1,true)~=nil';
+      expect(session.executeBytecode(compile(source)), isTrue, reason: body);
+    }
+    for (final body in [
+      'return function (...t) local t=1; t=2 end',
+      'return function (...t) return function (t) t=1 end end',
+      'return function (...t) global function t() end; t=10 end',
+      'local self<const> = {}; return function () function x:m() self=1 end end',
+    ]) {
+      final source =
+          'local f,e=load("$body"); return f==nil and e=="UnsupportedSourceExpression"';
+      expect(session.executeBytecode(compile(source)), isTrue, reason: body);
+    }
+  });
+
   test('native load preserves call windows global stores and open results', () {
     final session = NativeLuaSession();
     addTearDown(session.close);
@@ -209,7 +360,7 @@ void main() {
       'local ok,e=pcall(assert(load("return math.huge << 1"))); return not ok and string.find(e,"field")~=nil',
       'local f,e=load("return 1; return 2"); return f==nil and type(e)=="string"',
       'local f,e=load("return 1","test","b"); return f==nil and type(e)=="string"',
-      'local f,e=load("local x=1; return x"); return f==nil and e=="UnsupportedSourceStatement"',
+      'return assert(load("local x=1; return x"))()==1',
       'local f,e=load("return function() return 1 end"); return f==nil and e=="UnsupportedSourceExpression"',
       'local f,e=load("return "..string.rep("- ",300).."1"); return f==nil and e=="SourceCompileLimit"',
     ]) {
@@ -940,7 +1091,7 @@ void main() {
   test('missing stdlib calls fail rather than entering source execution', () {
     final artifact = CompilePipeline(
       config: CompilePipelineConfig.luaBytecodeOptimized(),
-    ).compileSource('return collectgarbage("count")');
+    ).compileSource('return xpcall()');
     final session = NativeLuaSession();
     try {
       expect(

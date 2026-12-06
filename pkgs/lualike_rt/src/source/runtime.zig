@@ -1916,7 +1916,7 @@ const Ivm = struct {
 
     fn eval(self: *Ivm, e: *const parser.Exp) !Value {
         switch (e.*) {
-            .vararg => {
+            .vararg, .vararg_single => {
                 self.L.err = 1;
                 const message = "vararg execution is unsupported";
                 @memcpy(self.L.msg[0..message.len], message);
@@ -2245,7 +2245,8 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
     session.error_message[0] = 0;
     session.state.err = 0;
 
-    var arena = std.heap.ArenaAllocator.init(Alloc);
+    // Code can become session-owned; account its backing allocations from birth.
+    var arena = std.heap.ArenaAllocator.init(session.bytecode_globals.heap());
     defer arena.deinit();
     if (len > bytecode.max_chunk_bytes) {
         session.setError("ChunkLimitExceeded");
@@ -2273,10 +2274,15 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
         session.setError(@errorName(err));
         return 1;
     };
-    const result = bytecode.executePrepared(arena.allocator(), prepared, &session.bytecode_globals) catch |err| {
+    // Execution scratch is caller-owned and never transferred with code.
+    var execution_arena = std.heap.ArenaAllocator.init(Alloc);
+    defer execution_arena.deinit();
+    const result = bytecode.executePrepared(execution_arena.allocator(), prepared, &session.bytecode_globals) catch |err| {
         const value = session.bytecode_globals.last_error;
         session.setError(if (err == error.LuaError and value != null and value.? == .string)
-            value.?.string else @errorName(err));
+            value.?.string
+        else
+            @errorName(err));
         return 1;
     };
     if (result) |value| switch (value) {

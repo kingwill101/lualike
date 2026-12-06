@@ -32,7 +32,7 @@ pub fn Library(comptime Core: type) type {
                 return .{ .string = bytes };
             }
             pub fn one(ctx: *Context, value: Value) ![]const Value {
-                try ctx.output.append(ctx.environment.allocator, value);
+                try ctx.output.append(ctx.environment.heap(), value);
                 return ctx.output.items;
             }
             pub fn tag(value: Value) std.meta.Tag(Value) {
@@ -52,6 +52,14 @@ pub fn Library(comptime Core: type) type {
             }
             try ctx.environment.writeOutput("\n");
             return &.{};
+        }
+        fn collectGarbage(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0 or args[0] != .string or !std.mem.eql(u8, args[0].string, "count"))
+                return error.UnsupportedGarbageCollectionMode;
+            try ctx.output.append(ctx.environment.heap(), .nil);
+            const bytes = ctx.environment.tracked.bytes;
+            ctx.output.items[ctx.output.items.len - 1] = .{ .number = @as(f64, @floatFromInt(bytes)) / 1024.0 };
+            return ctx.output.items;
         }
         fn requireLoaded(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0 or args[0] != .string)
@@ -74,7 +82,7 @@ pub fn Library(comptime Core: type) type {
                     Core.Constant{ .string = try ctx.allocator.dupe(u8, module.string) }
                 else
                     module;
-                try ctx.output.appendSlice(ctx.environment.allocator, &.{ owned, data });
+                try ctx.output.appendSlice(ctx.environment.heap(), &.{ owned, data });
                 return ctx.output.items;
             }
             const message = try std.fmt.allocPrint(ctx.allocator, "module '{s}' not found (native bytecode loaders are not installed)", .{args[0].string});
@@ -119,13 +127,13 @@ pub fn Library(comptime Core: type) type {
             const entry = try args[0].table.next(if (args.len > 1) args[1] else .nil) orelse return Adapter.one(ctx, .nil);
             for ([_]Core.Constant{ entry.key, entry.value }) |value| {
                 const owned = if (value == .string) Core.Constant{ .string = try ctx.allocator.dupe(u8, value.string) } else value;
-                try ctx.output.append(ctx.environment.allocator, owned);
+                try ctx.output.append(ctx.environment.heap(), owned);
             }
             return ctx.output.items;
         }
         fn pairsValues(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0 or args[0] != .table) return Adapter.fail(ctx, null, "table expected");
-            try ctx.output.appendSlice(ctx.environment.allocator, &.{ .{ .native = nextValue }, args[0], .nil });
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{ .{ .native = nextValue }, args[0], .nil });
             return ctx.output.items;
         }
         fn ipairsNext(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
@@ -134,12 +142,12 @@ pub fn Library(comptime Core: type) type {
             const value = args[0].table.get(.{ .integer = index });
             if (value == .nil) return Adapter.one(ctx, .nil);
             const owned = if (value == .string) Core.Constant{ .string = try ctx.allocator.dupe(u8, value.string) } else value;
-            try ctx.output.appendSlice(ctx.environment.allocator, &.{ .{ .integer = index }, owned });
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{ .{ .integer = index }, owned });
             return ctx.output.items;
         }
         fn ipairsValues(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0 or args[0] != .table) return Adapter.fail(ctx, null, "table expected");
-            try ctx.output.appendSlice(ctx.environment.allocator, &.{ .{ .native = ipairsNext }, args[0], .{ .integer = 0 } });
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{ .{ .native = ipairsNext }, args[0], .{ .integer = 0 } });
             return ctx.output.items;
         }
         fn rawSet(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
@@ -177,7 +185,7 @@ pub fn Library(comptime Core: type) type {
             return Adapter.one(ctx, args[0]);
         }
         fn loadFailure(ctx: *Core.NativeContext, message: []const u8) ![]const Core.Constant {
-            try ctx.output.appendSlice(ctx.environment.allocator, &.{
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{
                 .nil, .{ .string = try ctx.allocator.dupe(u8, message) },
             });
             return ctx.output.items;
@@ -192,16 +200,19 @@ pub fn Library(comptime Core: type) type {
                 return Adapter.fail(ctx, null, "load mode must be a string") else "bt";
             if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
                 return loadFailure(ctx, "chunk type is not permitted by load mode");
-            var arena = std.heap.ArenaAllocator.init(ctx.environment.allocator);
+            // The arena's backing slabs are tracked once; transferring the
+            // arena to the environment changes ownership, not accounting.
+            var arena = std.heap.ArenaAllocator.init(ctx.environment.heap());
             defer arena.deinit();
             const allocator = arena.allocator();
+            var diagnostic: @import("../compiler.zig").Diagnostic = .{};
             const prototype = if (binary) blk: {
                 const bytes = try allocator.dupe(u8, source);
                 const p = try allocator.create(Core.Prototype);
                 p.* = Core.parse(allocator, bytes) catch |err| return loadFailure(ctx, @errorName(err));
                 break :blk p;
-            } else @import("../compiler.zig").compile(allocator, source) catch |err|
-                return loadFailure(ctx, @errorName(err));
+            } else @import("../compiler.zig").compileDiagnosed(allocator, source, &diagnostic) catch |err|
+                return loadFailure(ctx, diagnostic.message orelse @errorName(err));
             _ = Core.prepare(allocator, prototype.*) catch |err| return loadFailure(ctx, @errorName(err));
             try ctx.environment.retainCode(&arena);
             const closure = try ctx.environment.newFunction(prototype);
@@ -228,6 +239,7 @@ pub fn Library(comptime Core: type) type {
             try env.set("rawset", .{ .native = rawSet });
             try env.set("require", .{ .native = requireLoaded });
             try env.set("print", .{ .native = printValues });
+            try env.set("collectgarbage", .{ .native = collectGarbage });
             try env.set("assert", .{ .native = Common.assertValues });
             try env.set("type", .{ .native = Common.typeValues });
             try env.set("select", .{ .native = Common.selectValues });

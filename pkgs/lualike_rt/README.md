@@ -116,7 +116,7 @@ The bytecode entry point supports scalar moves/loads (including `LOADKX`),
 arithmetic (`ADD`, `SUB`, `MUL`, `MOD`, `POW`, `DIV`, `IDIV` and supported
 immediate/constant forms), boolean tests and scalar comparisons, branches,
 integer/float numeric `for` loops, raw table constructors/access, Lua closures,
-calls/tail calls, ordinary varargs, and fixed/open multiple returns.
+calls/tail calls, ordinary and named varargs, and fixed/open multiple returns.
 Global reads and writes through the main `_ENV`
 upvalue use a per-session environment that can also retain tables.
 Bytecode globals persist between bytecode calls but are separate from the source
@@ -248,7 +248,7 @@ offset calculation as validation.
 Encoding is shared with the frontend's short-string escape decoding, including
 `\u{...}`. Long strings remain literal. `string.gmatch` stores its iterator
 state in ordinary bytecode closures, including across session executions.
-The initial bytecode `table` module provides raw `concat`, `unpack`, and `remove`;
+The initial bytecode `table` module provides `concat`, `pack`, `unpack`, and `remove`;
 metamethod-aware table-library operations are not implemented yet.
 
 `pm.lua` reaches its final `OK` with the standard `_soft=true` setting:
@@ -271,14 +271,40 @@ results reuse the original byte storage; applied replacements produce a result
 even if the bytes compare equal. `%p` exposes current storage addresses;
 stable identity across all internal string copies is not yet modeled.
 
+`vararg.lua` reaches its final `OK`, including its allocation-free named-vararg
+read check, without changing its source or adding skip conditions:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite vararg.lua bytecode'
+```
+
+The fixture is generated with upstream Lua 5.5, not by the partial native source
+compiler. Regenerate it from the repository root with:
+
+```sh
+pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+  -o pkgs/lualike_rt/test/fixtures/checked_in_vararg.luac \
+  pkgs/lualike/luascripts/test/vararg.lua
+```
+
+`GETVARG` reads hidden arguments directly, including numeric keys and `"n"`,
+without materializing a table. Prototypes that require a named-vararg table
+create one at entry; subsequent `...` expansions honor its contents and mutable
+integer `n`. Captured tables survive their call frames. `ERRNNIL` implements
+the runtime check for redefined globals, and validation rejects branches back
+into the vararg prologue.
+
 `load` accepts source or binary strings, enforces text/binary mode, and binds
 the supplied environment to the first upvalue. Text compilation currently
-supports empty chunks and return expressions (literals, globals, indexing,
-unary operations, arithmetic, concatenation, bitwise operators, and calls),
-single global assignments, and call statements. Trailing calls expand their
-results in returns and argument lists; parentheses force one result.
-Locals, structured statements, method calls, varargs, and other unsupported
-expressions return `nil, error`; there is no
+supports empty chunks and return expressions (literals, locals, globals,
+indexing, table constructors, unary operations, arithmetic, comparisons,
+concatenation, bitwise operators, varargs, and calls), single local declarations,
+single local/global assignments, numeric `for` loops, and call statements.
+Trailing calls and varargs expand in returns, argument lists, and constructors;
+parentheses force one result. Lexical checks diagnose writes to const bindings,
+including named-vararg parameters captured by nested functions.
+Function and method-call lowering, other structured statements, to-be-closed
+locals, and other unsupported forms return `nil, error`; there is no
 AST execution fallback. Source lowering has a 256-token limit, a 64-level
 expression-depth limit, and the VM's 255-register limit. Loaded prototypes
 are retained under the session's code-memory budget. Reader-function inputs
@@ -309,7 +335,10 @@ Tables, closures, captures, and retained prototype data live until session close
 including unreachable objects and cycles. Storage has bounded allocation budgets,
 not a tracing collector; long-lived sessions can exhaust those budgets. VM frames
 are pooled during an execution. Tail calls reuse the VM stack; non-tail calls
-have a 1,024-frame limit, and open argument/result windows are limited to 4096 slots.
+have a 1,024-frame limit. Each frame or standalone argument/result buffer is
+limited to 16,384 slots; a frame's available output space depends on the result's
+destination register. Fixed-arity calls discard unrequested results before
+building protected-call prefixes, and delivery failures remain protected.
 Captured locals share cells that close on block exit, return, tail call, or error.
 `pcall` preserves all success results and original error objects (including nil,
 tables, functions, and byte strings), and closes only frames inside the protected
@@ -320,8 +349,15 @@ of 16 native callback levels and share the outer instruction budget.
 The Dart API exposes only the first scalar return, not tables/functions or a
 multiple-result list. Execution-only callers can use `discardResult: true`.
 
+`collectgarbage("count")` reports live requested bytes on the bytecode environment's
+tracked heap in KiB, including frame/result storage and owned code-arena slabs.
+Caller-owned input and execution scratch, and the backing allocator's internal
+bookkeeping, are excluded. Allocation, resizing, remapping, and freeing update
+the count; transferring a tracked code arena does not count its slabs again.
+This is memory accounting, not garbage collection: other `collectgarbage` modes
+fail explicitly with `UnsupportedGarbageCollectionMode`.
+
 Other standard-library functions (including `xpcall`), full `load` compilation,
-named-vararg tables,
 metamethods other than bitwise operators and `__index`, coroutines, and
 to-be-closed (`TBC`) variables remain unsupported.
 Numeric `for` accepts

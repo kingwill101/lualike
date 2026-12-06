@@ -25,7 +25,7 @@ pub fn Library(comptime Core: type) type {
             };
         }
         fn result(ctx: *Context, value: Value) ![]const Value {
-            try ctx.output.append(ctx.environment.allocator, value);
+            try ctx.output.append(ctx.environment.heap(), value);
             return ctx.output.items;
         }
         fn captureValue(ctx: *Context, match: pattern.MatchResult, index: usize) !Value {
@@ -84,7 +84,7 @@ pub fn Library(comptime Core: type) type {
             const start = @max(1, relative(first, s.len));
             const end = @min(@as(i64, @intCast(s.len)), relative(last, s.len));
             if (start <= end) for (s[@intCast(start - 1)..@intCast(end)]) |c| {
-                try ctx.output.append(ctx.environment.allocator, .{ .integer = c });
+                try ctx.output.append(ctx.environment.heap(), .{ .integer = c });
             };
             return ctx.output.items;
         }
@@ -105,14 +105,14 @@ pub fn Library(comptime Core: type) type {
             if (start > s.len + 1) return result(ctx, .nil);
             if (args.len > 3 and Core.truthy(args[3])) {
                 const index = std.mem.indexOfPos(u8, s, @intCast(start - 1), p) orelse return result(ctx, .nil);
-                try ctx.output.append(ctx.environment.allocator, .{ .integer = @intCast(index + 1) });
-                try ctx.output.append(ctx.environment.allocator, .{ .integer = @intCast(index + p.len) });
+                try ctx.output.append(ctx.environment.heap(), .{ .integer = @intCast(index + 1) });
+                try ctx.output.append(ctx.environment.heap(), .{ .integer = @intCast(index + p.len) });
             } else {
                 const match = try searchPattern(ctx, s, p, @intCast(start - 1), true) orelse return result(ctx, .nil);
-                try ctx.output.append(ctx.environment.allocator, .{ .integer = @intCast(match.start + 1) });
-                try ctx.output.append(ctx.environment.allocator, .{ .integer = @intCast(match.end) });
+                try ctx.output.append(ctx.environment.heap(), .{ .integer = @intCast(match.start + 1) });
+                try ctx.output.append(ctx.environment.heap(), .{ .integer = @intCast(match.end) });
                 for (0..match.capture_count) |i|
-                    try ctx.output.append(ctx.environment.allocator, try captureValue(ctx, match, i));
+                    try ctx.output.append(ctx.environment.heap(), try captureValue(ctx, match, i));
             }
             return ctx.output.items;
         }
@@ -123,7 +123,7 @@ pub fn Library(comptime Core: type) type {
             if (start > s.len + 1) return result(ctx, .nil);
             const found = try searchPattern(ctx, s, p, @intCast(start - 1), false) orelse return result(ctx, .nil);
             for (0..found.capture_count) |i|
-                try ctx.output.append(ctx.environment.allocator, try captureValue(ctx, found, i));
+                try ctx.output.append(ctx.environment.heap(), try captureValue(ctx, found, i));
             return ctx.output.items;
         }
         fn len(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -303,7 +303,7 @@ pub fn Library(comptime Core: type) type {
                 try add(ctx, &output, source[copied..]);
                 break :blk try output.toOwnedSlice(ctx.allocator);
             } else source;
-            try ctx.output.appendSlice(ctx.environment.allocator, &.{
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{
                 .{ .string = replaced }, .{ .integer = @intCast(count) },
             });
             return ctx.output.items;
@@ -447,8 +447,8 @@ pub fn Library(comptime Core: type) type {
                     .signed, .unsigned => .{ .integer = try unpackInteger(ctx, data, field.kind == .signed, fmt.endian) },
                     else => unreachable,
                 };
-                if (ctx.output.items.len >= 4095) return error.ResultLimitExceeded;
-                try ctx.output.append(ctx.environment.allocator, value);
+                if (ctx.output.items.len >= Core.max_values - 1) return error.ResultLimitExceeded;
+                try ctx.output.append(ctx.environment.heap(), value);
             }
             return result(ctx, .{ .integer = @intCast(offset + 1) });
         }
@@ -470,7 +470,7 @@ pub fn Library(comptime Core: type) type {
             try state.set(.{ .string = "position" }, .{ .integer = @intCast(iterator.pos) });
             if (iterator.last_end) |end| try state.set(.{ .string = "last" }, .{ .integer = @intCast(end) });
             if (match) |m| for (0..m.capture_count) |i| {
-                try ctx.output.append(ctx.environment.allocator, try captureValue(ctx, m, i));
+                try ctx.output.append(ctx.environment.heap(), try captureValue(ctx, m, i));
             };
             return ctx.output.items;
         }
