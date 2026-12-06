@@ -575,7 +575,7 @@ pub const Parser = struct {
         if (t.kind != kind) return error.ParseError;
     }
 
-    fn stringValue(self: *Parser, token: Token) AllocError![]const u8 {
+    fn stringValue(self: *Parser, token: Token) PErr![]const u8 {
         var raw = self.lexer.slice(token);
         const is_short = !token.is_long_string;
         if (is_short and raw.len >= 2) raw = raw[1 .. raw.len - 1];
@@ -583,7 +583,69 @@ pub const Parser = struct {
         var len: usize = 0;
         var i: usize = 0;
         while (i < raw.len) : (i += 1) {
-            if (raw[i] == '\r') {
+            if (is_short and raw[i] == '\\') {
+                i += 1;
+                if (i == raw.len) return error.ParseError;
+                const c = raw[i];
+                if (c == 'z') {
+                    while (i + 1 < raw.len and std.ascii.isWhitespace(raw[i + 1])) i += 1;
+                    continue;
+                }
+                if (c == 'u') {
+                    i += 1;
+                    if (i == raw.len or raw[i] != '{') return error.ParseError;
+                    i += 1;
+                    const start = i;
+                    var cp: u32 = 0;
+                    while (i < raw.len and raw[i] != '}') : (i += 1) {
+                        const digit = std.fmt.charToDigit(raw[i], 16) catch return error.ParseError;
+                        if (cp > (@as(u32, 0x7fffffff) - digit) / 16) return error.ParseError;
+                        cp = cp * 16 + digit;
+                    }
+                    if (i == start or i == raw.len) return error.ParseError;
+                    var buffer: [6]u8 = undefined;
+                    const encoded = @import("../shared/utf8.zig").encode(cp, &buffer) catch return error.ParseError;
+                    @memcpy(out[len..][0..encoded.len], encoded);
+                    len += encoded.len;
+                    continue;
+                }
+                out[len] = switch (c) {
+                    'a' => 7,
+                    'b' => 8,
+                    'f' => 12,
+                    'n' => 10,
+                    'r' => 13,
+                    't' => 9,
+                    'v' => 11,
+                    '\\', '"', '\'' => c,
+                    '\r', '\n' => blk: {
+                        if (i + 1 < raw.len and raw[i + 1] != c and
+                            (raw[i + 1] == '\r' or raw[i + 1] == '\n')) i += 1;
+                        break :blk '\n';
+                    },
+                    'x' => blk: {
+                        if (i + 2 >= raw.len) return error.ParseError;
+                        const hi = std.fmt.charToDigit(raw[i + 1], 16) catch return error.ParseError;
+                        const lo = std.fmt.charToDigit(raw[i + 2], 16) catch return error.ParseError;
+                        i += 2;
+                        break :blk hi * 16 + lo;
+                    },
+                    '0'...'9' => blk: {
+                        var n: u16 = c - '0';
+                        var count: usize = 1;
+                        while (count < 3 and i + 1 < raw.len and std.ascii.isDigit(raw[i + 1])) : (count += 1) {
+                            i += 1;
+                            n = n * 10 + raw[i] - '0';
+                        }
+                        if (n > 255) return error.ParseError;
+                        break :blk @intCast(n);
+                    },
+                    else => return error.ParseError,
+                };
+                len += 1;
+            } else if (is_short and (raw[i] == '\r' or raw[i] == '\n')) {
+                return error.ParseError;
+            } else if (raw[i] == '\r') {
                 out[len] = '\n';
                 len += 1;
                 if (i + 1 < raw.len and raw[i + 1] == '\n') i += 1;
@@ -1335,6 +1397,19 @@ fn isBlockEnd(kind: TokenType) bool {
 // ===========================================================================
 // Tests
 // ===========================================================================
+
+test "parser decodes short escapes once and preserves long strings" {
+    var p = Parser.init("return '\\u{0}\\u{D800}\\u{7FFFFFFF}\\x41\\065\\z \n Z', [=[\\u{41}]=]");
+    defer p.deinit();
+    const values = (try p.parseCompleteChunk()).stats[0].ret_stmt.vals;
+    try testing.expectEqualStrings("\x00\xed\xa0\x80\xfd\xbf\xbf\xbf\xbf\xbfAAZ", values[0].string_literal);
+    try testing.expectEqualStrings("\\u{41}", values[1].string_literal);
+    for ([_][]const u8{ "return '\\u{}'", "return '\\u{80000000}'", "return '\\x0g'", "return '\\256'", "return '\\q'", "return 'raw\nnewline'" }) |source| {
+        var invalid = Parser.init(source);
+        defer invalid.deinit();
+        try testing.expectError(error.ParseError, invalid.parseCompleteChunk());
+    }
+}
 
 test "lexer — integer" {
     var l = Lexer.init("42");

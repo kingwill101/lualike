@@ -13,6 +13,57 @@ void main() {
         .serializedBytes,
   );
 
+  test('UTF-8 validates byte ranges and supports Lua lax codepoints', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'return utf8.len(123)==3',
+      'local s=utf8.char(0,127,128,2047,2048,65535,65536,1114111); return utf8.len(s)==8',
+      'local s=utf8.char(0xD800,0x7FFFFFFF); return utf8.len(s)==nil and utf8.len(s,1,-1,true)==2 and select(2,utf8.codepoint(s,1,-1,true))==0x7FFFFFFF',
+      'local n,p=utf8.len("ab"..string.char(128)); return n==nil and p==3',
+      'return utf8.len(string.char(0xC0,0x80),1,-1,true)==nil',
+      'local s=utf8.char(233); local p,e=utf8.offset(s,0,2); return p==1 and e==2 and utf8.len(s,1,1)==1',
+      'local p,e=utf8.offset(string.char(0xE0,0x9E),-1); return p==1 and e==2',
+      'local p,e=utf8.offset("a"..string.char(128),1); return p==1 and e==1 and not pcall(utf8.offset,string.char(128),0)',
+      'local f=utf8.codes(""); return f("",math.mininteger)==nil',
+      'return select("#",utf8.codepoint("a",math.maxinteger,0))==0',
+      'local ok=pcall(function() for p,c in utf8.codes("a"..string.char(128)) do end end); return not ok',
+      'local s=utf8.char(0x7FFFFFFF); local n=0; for p,c in utf8.codes(s,true) do n=n+1; assert(p==1 and c==0x7FFFFFFF) end; return n==1',
+      r'''return assert(load("return '\\u{D800}\\u{7FFFFFFF}'"))()==utf8.char(0xD800,0x7FFFFFFF)''',
+      r'''return assert(load("return [[\\u{41}]]"))()=="\\u{41}"''',
+      'return string.format("%x",0x7fffffff)=="7fffffff" and string.format("%X",255)=="FF"',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+  });
+
+  test(
+    'gmatch iterators persist independently and return position captures',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      for (final source in [
+        'first=string.gmatch("a1b2","()(%d)"); second=string.gmatch("xy","."); local p,c=first(); return p==2 and c=="1" and second()=="x"',
+        'local p,c=first(); return p==4 and c=="2" and second()=="y"',
+        'return first()==nil and second()==nil and first()==nil',
+        'local f=string.gmatch("ab","()"); return f()==1 and f()==2 and f()==3 and f()==nil',
+        'local f=string.gmatch("a","a*"); return f()=="a" and f()==nil',
+        'return string.gmatch("a",".",math.maxinteger)()==nil',
+        'local a,b,p=string.find("ab","()(%a)"); return a==1 and b==1 and p==1',
+        'local s,n=string.gsub("ab","()",function(p) return p end); return s=="1a2b3" and n==3',
+        'return string.gsub("a","()","%1")=="1a2"',
+        'local t={10,nil,30}; local a,b,c=table.unpack(t,1,3); return a==10 and b==nil and c==30',
+        'return table.concat({10,"x",30},"-")=="10-x-30" and select("#",table.unpack({},2,1))==0',
+      ]) {
+        expect(
+          session.executeBytecode(compile(source)),
+          isTrue,
+          reason: source,
+        );
+      }
+    },
+  );
+
   test('packing handles wide integers strings alignment and bounds', () {
     final session = NativeLuaSession();
     addTearDown(session.close);

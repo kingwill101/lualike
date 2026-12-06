@@ -156,6 +156,35 @@ pub fn protectedCall(_: *NativeContext, _: []const Constant) anyerror![]const Co
     return error.ProtectedCallRequiresVm;
 }
 
+/// A stateful iterator uses an ordinary bytecode closure and one captured value.
+pub fn statefulIterator(ctx: *NativeContext, comptime next: NativeFunction, state: Constant) !Constant {
+    const Definition = struct {
+        const code = [_]u32{
+            opcode_load_k,
+            opcode_get_upvalue | (1 << 7),
+            opcode_call | (2 << 16),
+            opcode_return,
+        };
+        const constants = [_]Constant{.{ .native = next }};
+        const descriptors = [_]UpvalueDescriptor{.{ .in_stack = false, .index = 0, .kind = 0 }};
+        const prototype: Prototype = .{
+            .code = @constCast(&code),
+            .constants = @constCast(&constants),
+            .max_stack = 2,
+            .parameter_count = 0,
+            .flags = 0,
+            .upvalue_count = 1,
+            .child_count = 0,
+            .upvalues = @constCast(&descriptors),
+        };
+    };
+    const closure = try ctx.environment.newFunction(&Definition.prototype);
+    const cell = try ctx.environment.newCell();
+    cell.closed = try ctx.environment.ownCapture(state);
+    closure.upvalues[0] = cell;
+    return .{ .function = closure };
+}
+
 pub const Table = @import("table.zig").Table(Constant);
 pub const Environment = @import("environment.zig").Environment(Constant, Closure, Upvalue);
 const Frame = @import("frame.zig").Frame(Constant, Closure, Upvalue);
@@ -461,6 +490,8 @@ pub fn openLibraries(environment: *Environment) !void {
     try @import("stdlib/base.zig").Library(@This()).install(environment);
     try @import("stdlib/math.zig").Library(@This()).install(environment);
     try @import("stdlib/string.zig").Library(@This()).install(environment);
+    try @import("stdlib/utf8.zig").Library(@This()).install(environment);
+    try @import("stdlib/table.zig").Library(@This()).install(environment);
     environment.builtins_installed = true;
 }
 
@@ -2099,6 +2130,16 @@ test "suite math.lua bytecode" {
         "test/fixtures/checked_in_math.luac",
         "24b1e2a94ab2e5f70d1fca0820e0c2746deca27d7e1a6152499b033de1b463b1",
         .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite utf8.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/utf8.lua",
+        "test/fixtures/checked_in_utf8.luac",
+        "dc9ae3bc343e8fed200e8396119951386f0c0364223dee83d6e39736368f319c",
+        .{ .suffix = "ok\n" },
         &.{},
     );
 }

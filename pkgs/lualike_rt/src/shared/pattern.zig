@@ -29,6 +29,23 @@ test "terminal classes and zero-width end matches" {
     try std.testing.expectEqual(frontier.start, frontier.end);
 }
 
+test "gmatch preserves position captures and suppresses repeated empty ends" {
+    var iterator: GMatchState = .{ .src = "ab", .pattern = "()(%a)" };
+    const first = gmatchNext(&iterator).?;
+    try std.testing.expectEqual(@as(?usize, 1), first.positions[0]);
+    try std.testing.expectEqualStrings("a", first.captures[1].?);
+    const second = gmatchNext(&iterator).?;
+    try std.testing.expectEqual(@as(?usize, 2), second.positions[0]);
+    try std.testing.expectEqualStrings("b", second.captures[1].?);
+    try std.testing.expect(gmatchNext(&iterator) == null);
+    iterator = .{ .src = "a", .pattern = "a*" };
+    try std.testing.expectEqualStrings("a", gmatchNext(&iterator).?.captures[0].?);
+    try std.testing.expect(gmatchNext(&iterator) == null);
+    iterator = .{ .src = "", .pattern = "()" };
+    try std.testing.expectEqual(@as(?usize, 1), gmatchNext(&iterator).?.positions[0]);
+    try std.testing.expect(gmatchNext(&iterator) == null);
+}
+
 pub const LUA_MAXCAPTURES = 32;
 pub const CAP_UNFINISHED: i32 = -1;
 pub const CAP_POSITION: i32 = -2;
@@ -57,6 +74,7 @@ pub const MatchResult = struct {
     start: usize,
     end: usize,
     captures: [LUA_MAXCAPTURES]?[]const u8 = @splat(null),
+    positions: [LUA_MAXCAPTURES]?usize = @splat(null),
     capture_count: usize = 0,
 };
 
@@ -434,7 +452,8 @@ fn strFindAux(src: []const u8, pattern: []const u8, init: usize, is_find: bool) 
                         const cap = ms.capture[i];
                         if (cap.len == CAP_POSITION) {
                             const offset = @intFromPtr(cap.init) - @intFromPtr(src.ptr);
-                            mr.captures[i] = src[offset..offset]; // empty
+                            mr.positions[i] = offset + 1;
+                            mr.captures[i] = src[offset..offset];
                         } else if (cap.len >= 0) {
                             const offset = @intFromPtr(cap.init) - @intFromPtr(src.ptr);
                             mr.captures[i] = src[offset .. offset + @as(usize, @intCast(cap.len))];
@@ -457,6 +476,7 @@ pub const GMatchState = struct {
     src: []const u8,
     pattern: []const u8,
     pos: usize = 0,
+    last_end: ?usize = null,
 };
 
 /// Execute one step of gmatch iteration. Returns the next match or null.
@@ -466,12 +486,20 @@ pub fn gmatchNext(gms: *GMatchState) ?MatchResult {
         ms.level = 0;
         ms.matchdepth_ = MAXCCALLS;
         if (match_impl(&ms, gms.pos, gms.pattern)) |e| {
+            if (gms.last_end != null and e == gms.last_end.?) {
+                gms.pos += 1;
+                continue;
+            }
             var mr = MatchResult{ .start = gms.pos, .end = e };
             mr.capture_count = if (ms.level > 0) ms.level else 1;
             for (0..mr.capture_count) |i| {
                 if (i < ms.level) {
                     const cap = ms.capture[i];
-                    if (cap.len >= 0) {
+                    if (cap.len == CAP_POSITION) {
+                        const offset = @intFromPtr(cap.init) - @intFromPtr(gms.src.ptr);
+                        mr.positions[i] = offset + 1;
+                        mr.captures[i] = gms.src[offset..offset];
+                    } else if (cap.len >= 0) {
                         const offset = @intFromPtr(cap.init) - @intFromPtr(gms.src.ptr);
                         mr.captures[i] = gms.src[offset .. offset + @as(usize, @intCast(cap.len))];
                     }
@@ -479,7 +507,8 @@ pub fn gmatchNext(gms: *GMatchState) ?MatchResult {
                     mr.captures[i] = gms.src[gms.pos..e];
                 }
             }
-            gms.pos = if (e == gms.pos) e + 1 else e;
+            gms.pos = e;
+            gms.last_end = e;
             return mr;
         }
         gms.pos += 1;

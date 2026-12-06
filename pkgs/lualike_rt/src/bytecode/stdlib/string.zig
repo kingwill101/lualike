@@ -28,6 +28,10 @@ pub fn Library(comptime Core: type) type {
             try ctx.output.append(ctx.environment.allocator, value);
             return ctx.output.items;
         }
+        fn captureValue(ctx: *Context, match: pattern.MatchResult, index: usize) !Value {
+            if (match.positions[index]) |position| return .{ .integer = @intCast(position) };
+            return .{ .string = try ctx.allocator.dupe(u8, match.captures[index] orelse "") };
+        }
         fn add(ctx: *Context, list: *std.ArrayList(u8), bytes: []const u8) !void {
             if (bytes.len > max_string_bytes -| list.items.len) return error.ExecutionMemoryLimit;
             try list.appendSlice(ctx.allocator, bytes);
@@ -99,8 +103,8 @@ pub fn Library(comptime Core: type) type {
                 const match = pattern.strFind(s, p, @intCast(start - 1)) orelse return result(ctx, .nil);
                 try ctx.output.append(ctx.environment.allocator, .{ .integer = @intCast(match.start + 1) });
                 try ctx.output.append(ctx.environment.allocator, .{ .integer = @intCast(match.end) });
-                for (match.captures[0..match.capture_count]) |capture|
-                    try ctx.output.append(ctx.environment.allocator, .{ .string = try ctx.allocator.dupe(u8, capture orelse "") });
+                for (0..match.capture_count) |i|
+                    try ctx.output.append(ctx.environment.allocator, try captureValue(ctx, match, i));
             }
             return ctx.output.items;
         }
@@ -149,6 +153,8 @@ pub fn Library(comptime Core: type) type {
                 var buffer: [2048]u8 = undefined;
                 var rendered: []const u8 = switch (spec) {
                     'd', 'i' => try std.fmt.bufPrint(&buffer, "{d}", .{try integer(ctx, value)}),
+                    'x' => try std.fmt.bufPrint(&buffer, "{x}", .{@as(u64, @bitCast(try integer(ctx, value)))}),
+                    'X' => try std.fmt.bufPrint(&buffer, "{X}", .{@as(u64, @bitCast(try integer(ctx, value)))}),
                     's' => try Core.valueText(&buffer, value),
                     'f' => blk: {
                         const number: f64 = switch (value) {
@@ -165,7 +171,7 @@ pub fn Library(comptime Core: type) type {
                 }
                 var field: std.ArrayList(u8) = .empty;
                 defer field.deinit(ctx.allocator);
-                if ((spec == 'd' or spec == 'i') and precision != null) {
+                if ((spec == 'd' or spec == 'i' or spec == 'x' or spec == 'X') and precision != null) {
                     const negative = rendered.len != 0 and rendered[0] == '-';
                     if (negative) try add(ctx, &field, "-");
                     const digits = rendered[@intFromBool(negative)..];
@@ -221,15 +227,16 @@ pub fn Library(comptime Core: type) type {
                         } else if (c == '0' or (c == '1' and match.capture_count == 0)) {
                             try add(ctx, &output, matched);
                         } else if (c >= '1' and c <= '9' and c - '1' < match.capture_count) {
-                            try add(ctx, &output, match.captures[c - '1'] orelse return error.UnsupportedPositionCapture);
+                            var capture_buffer: [64]u8 = undefined;
+                            try add(ctx, &output, try Core.valueText(&capture_buffer, try captureValue(ctx, match, c - '1')));
                         } else return fail(ctx, "invalid capture index");
                     }
                 } else {
                     var arguments: [pattern.LUA_MAXCAPTURES]Value = undefined;
                     const argc = @max(1, match.capture_count);
                     if (match.capture_count == 0) arguments[0] = .{ .string = matched } else {
-                        for (match.captures[0..match.capture_count], 0..) |capture, i|
-                            arguments[i] = .{ .string = capture orelse return error.UnsupportedPositionCapture };
+                        for (0..match.capture_count) |i|
+                            arguments[i] = try captureValue(ctx, match, i);
                     }
                     const value = if (replacement == .table) replacement.table.get(arguments[0]) else try ctx.callOne(replacement, arguments[0..argc]);
                     if (value == .nil or (value == .boolean and !value.boolean)) {
@@ -398,6 +405,33 @@ pub fn Library(comptime Core: type) type {
             return result(ctx, .{ .integer = @intCast(offset + 1) });
         }
 
+        fn gmatchNext(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const state = args[0].table;
+            const last = state.get(.{ .string = "last" });
+            var iterator: pattern.GMatchState = .{
+                .src = state.get(.{ .string = "source" }).string,
+                .pattern = state.get(.{ .string = "pattern" }).string,
+                .pos = @intCast(state.get(.{ .string = "position" }).integer),
+                .last_end = if (last == .integer) @intCast(last.integer) else null,
+            };
+            const match = pattern.gmatchNext(&iterator);
+            try state.set(.{ .string = "position" }, .{ .integer = @intCast(iterator.pos) });
+            if (iterator.last_end) |end| try state.set(.{ .string = "last" }, .{ .integer = @intCast(end) });
+            if (match) |m| for (0..m.capture_count) |i| {
+                try ctx.output.append(ctx.environment.allocator, try captureValue(ctx, m, i));
+            };
+            return ctx.output.items;
+        }
+        fn gmatch(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const s = try text(ctx, args, 0);
+            const p = try text(ctx, args, 1);
+            const start = @max(1, relative(if (args.len > 2) try integer(ctx, args[2]) else 1, s.len));
+            const state = try ctx.environment.newTable();
+            try state.set(.{ .string = "source" }, .{ .string = s });
+            try state.set(.{ .string = "pattern" }, .{ .string = p });
+            try state.set(.{ .string = "position" }, .{ .integer = @min(start - 1, @as(i64, @intCast(s.len + 1))) });
+            return result(ctx, try Core.statefulIterator(ctx, gmatchNext, .{ .table = state }));
+        }
         fn reverse(ctx: *Context, args: []const Value) anyerror![]const Value {
             const s = try text(ctx, args, 0);
             if (s.len > max_string_bytes) return error.ExecutionMemoryLimit;
@@ -408,7 +442,7 @@ pub fn Library(comptime Core: type) type {
 
         pub fn install(env: *Core.Environment) !void {
             const table = try env.newTable();
-            inline for (.{ "sub", "rep", "byte", "char", "find", "format", "gsub", "pack", "unpack", "packsize", "reverse" }) |name|
+            inline for (.{ "sub", "rep", "byte", "char", "find", "format", "gsub", "gmatch", "pack", "unpack", "packsize", "reverse" }) |name|
                 try table.set(.{ .string = name }, .{ .native = @field(@This(), name) });
             try env.registerModule("string", table);
             const metatable = try env.newTable();

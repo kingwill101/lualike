@@ -174,8 +174,9 @@ The Zig test checks the unmodified source hash, uses the runner's existing
 includes native compilation through `load`, protected arithmetic errors,
 function replacements in `gsub`, random-number checks, and binary float
 round-trips. It is not a pass of the entire Lua suite or every math-test mode.
-The typed `math` and `string` modules remain partial implementations;
-position captures in `gsub`, for example, are explicitly unsupported.
+The typed standard libraries remain partial implementations. String iteration
+supports position captures in `find`, `gsub`, and `gmatch`, but this is not a
+full string-library conformance claim.
 `require` resolves `package.loaded` and executes `package.preload` loaders as
 bytecode callbacks. Filesystem and native module loaders remain unsupported.
 
@@ -223,6 +224,32 @@ of truncating values that do not fit a Lua integer.
 `size_t`/Lua integer range. Actual packed strings remain limited to 16 MiB;
 large theoretical sizes do not bypass the allocation limit.
 
+`utf8.lua` runs through its final lowercase `ok`:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite utf8.lua bytecode'
+```
+
+Regenerate its upstream Lua 5.5 fixture from the repository root with:
+
+```sh
+pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+  -o pkgs/lualike_rt/test/fixtures/checked_in_utf8.luac \
+  pkgs/lualike/luascripts/test/utf8.lua
+```
+
+The bytecode UTF-8 library provides `char`, `len`, `codepoint`, `offset`,
+`codes`, and `charpattern`. Strict decoding accepts Unicode scalar values;
+lax decoding also accepts Lua's historical 5–6-byte sequences and surrogates.
+Both reject malformed and overlong encodings. `offset` reports Lua 5.5's
+start/end byte positions and handles truncated sequences without treating
+offset calculation as validation.
+Encoding is shared with the frontend's short-string escape decoding, including
+`\u{...}`. Long strings remain literal. `string.gmatch` stores its iterator
+state in ordinary bytecode closures, including across session executions.
+The initial bytecode `table` module provides raw `concat` and `unpack`;
+metamethod-aware table-library operations are not implemented yet.
+
 `load` accepts source or binary strings, enforces text/binary mode, and binds
 the supplied environment to the first upvalue. Text compilation currently
 supports empty chunks and return expressions (literals, globals, indexing,
@@ -246,7 +273,7 @@ silently initialize values. Unsupported instructions fail explicitly.
 integer constants and returns them as Dart `int`; floating-point results remain
 `double`. Integer addition, subtraction, and multiplication wrap at 64 bits,
 while mixed arithmetic uses Lua's floating-point conversion rules. Source
-execution through `execute()` is unchanged and still uses `double` numbers.
+execution through `execute()` still uses `double` numbers.
 Boolean, nil, and copied byte-string results are also supported.
 Table keys preserve their types and identity: `1` and `1.0` address the same
 entry, but `"1"`, `true`, table objects, and functions remain distinct keys. Nil removes
