@@ -48,7 +48,7 @@ void main() {
       'local f=assert(load("local x={...}; for i=1,select(\'#\',...) do assert(x[i]==select(i,...)) end; return true")); return f(10,nil,30) and f()',
       'local f,e=load("local x<close> = nil; return 1"); return f==nil and e=="UnsupportedSourceStatement"',
       'local f,e=load("for i=1,2 do return 1; x=2 end"); return f==nil',
-      'local f,e=load("local x=1; (x)=2; return x"); return f==nil and e=="ParseError"',
+      'local f,e=load("local x=1; (x)=2; return x"); return f==nil and string.find(e,"expected",1,true)~=nil',
     ]) {
       expect(session.executeBytecode(compile(source)), isTrue, reason: source);
     }
@@ -159,7 +159,7 @@ void main() {
       'local self<const> = {}; return function () function x:m() self=1 end end',
     ]) {
       final source =
-          'local f,e=load("$body"); return f==nil and e=="UnsupportedSourceExpression"';
+          'local f,e=load("$body"); return f==nil and string.find(e,"const variable",1,true)==nil';
       expect(session.executeBytecode(compile(source)), isTrue, reason: body);
     }
   });
@@ -361,8 +361,8 @@ void main() {
       'local f,e=load("return 1; return 2"); return f==nil and type(e)=="string"',
       'local f,e=load("return 1","test","b"); return f==nil and type(e)=="string"',
       'return assert(load("local x=1; return x"))()==1',
-      'local f,e=load("return function() return 1 end"); return f==nil and e=="UnsupportedSourceExpression"',
-      'local f,e=load("return "..string.rep("- ",300).."1"); return f==nil and e=="SourceCompileLimit"',
+      'return assert(load("return function() return 1 end"))()()==1',
+      'local f,e=load("return "..string.rep("- ",300).."1"); return f==nil and e=="source nesting limit exceeded"',
     ]) {
       expect(session.executeBytecode(compile(source)), isTrue, reason: source);
     }

@@ -294,21 +294,54 @@ integer `n`. Captured tables survive their call frames. `ERRNNIL` implements
 the runtime check for redefined globals, and validation rejects branches back
 into the vararg prologue.
 
+`constructs.lua` reaches its final `OK` with the suite's `_soft=true` setting:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite constructs.lua bytecode'
+```
+
+The unchanged, hash-checked source exercises dynamically compiled operators and
+functions, constructors with more than 256 constants, short-circuit expression
+combinations, const diagnostics, and call-name lookup. `_soft` reduces the
+combination depth from four to three; no new skips are added. Regenerate the
+upstream fixture from the repository root with:
+
+```sh
+pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+  -o pkgs/lualike_rt/test/fixtures/checked_in_constructs.luac \
+  pkgs/lualike/luascripts/test/constructs.lua
+```
+
 `load` accepts source or binary strings, enforces text/binary mode, and binds
 the supplied environment to the first upvalue. Text compilation currently
 supports empty chunks and return expressions (literals, locals, globals,
 indexing, table constructors, unary operations, arithmetic, comparisons,
-concatenation, bitwise operators, varargs, and calls), single local declarations,
-single local/global assignments, numeric `for` loops, and call statements.
+concatenation, bitwise operators, short-circuit `and`/`or`, varargs, and calls),
+single local declarations and local/global assignments, `if`/`elseif`/`else`,
+numeric `for`, `while`, `repeat`, scoped `do` blocks, `break`, and call statements.
+Function expressions support parameters, locals, anonymous varargs and inherited
+global `_ENV` access. General outer-local captures (including a local `_ENV`),
+named-vararg function expressions, and named function declarations are not yet
+lowered; unsupported captures fail explicitly rather than becoming global reads.
 Trailing calls and varargs expand in returns, argument lists, and constructors;
-parentheses force one result. Lexical checks diagnose writes to const bindings,
-including named-vararg parameters captured by nested functions.
-Function and method-call lowering, other structured statements, to-be-closed
-locals, and other unsupported forms return `nil, error`; there is no
-AST execution fallback. Source lowering has a 256-token limit, a 64-level
-expression-depth limit, and the VM's 255-register limit. Loaded prototypes
+parentheses force one result, and eligible return calls use `TAILCALL`.
+Lexical checks diagnose const writes with source lines, including captured
+named-vararg and `<close>` bindings. Parser errors report expected tokens and
+unknown attributes. Method calls, other unsupported statements, and to-be-closed
+locals return `nil, error`; there is no AST execution fallback.
+Source lowering has a 4096-token limit, bounded parser nesting (128 levels per
+recursive path), a 64-level expression-lowering limit, and the VM's 255-register
+limit. Temporary and disjoint lexical scopes reuse registers; constant indices
+are not restricted to an 8-bit field. Loaded prototypes
 are retained under the session's code-memory budget. Reader-function inputs
-and full source-location diagnostics are not implemented.
+and full chunk-name/source-location diagnostics are not implemented.
+
+The bytecode `debug` module currently supports `getinfo(level_or_function, "n")`
+for call-site names and `namewhat`. Imported local/upvalue metadata and native
+compiler local lifetimes are retained; names are resolved on demand, not on every
+call. A Lua frame called by C has no Lua call-site name. Traversal across
+unrepresented protected/native-callback frames fails explicitly. Other debug
+options, hooks, and metadata facilities remain unsupported.
 
 The random generator is per-session xoshiro256**, with Lua-compatible explicit
 seeding and unbiased integer intervals. Without host entropy, the initial state

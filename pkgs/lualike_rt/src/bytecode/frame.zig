@@ -13,6 +13,8 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         open_top: ?usize = null,
         return_base: usize = 0,
         return_count: ?usize = 0,
+        // Only retain the call-site PC; resolve names on debug queries, not calls.
+        call_pc: ?usize = null,
         // Nested pcall wrappers share one execution boundary. Tail calls carry
         // this count forward instead of recursively entering the host stack.
         protected_prefixes: usize = 0,
@@ -23,6 +25,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.open_top = null;
             self.return_base = base;
             self.return_count = count;
+            self.call_pc = null;
             @memset(&self.captures, null);
             @memset(&self.loop_ready, false);
             const proto = function.prototype;

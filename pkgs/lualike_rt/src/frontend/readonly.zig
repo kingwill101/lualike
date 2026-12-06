@@ -1,16 +1,17 @@
 //! Lexical write checks, including captured const and named-vararg bindings.
 const std = @import("std");
 const parser = @import("parser.zig");
-pub const Diagnostic = struct { message: ?[]const u8 = null };
+pub const Diagnostic = struct { message: ?[]const u8 = null, line: u32 = 0 };
 
-pub fn validate(scratch: std.mem.Allocator, output: std.mem.Allocator, statements: []const *parser.Stat, diagnostic: *Diagnostic) !void {
-    var checker: Checker = .{ .scratch = scratch, .output = output, .diagnostic = diagnostic };
+pub fn validate(scratch: std.mem.Allocator, output: std.mem.Allocator, source: []const u8, statements: []const *parser.Stat, diagnostic: *Diagnostic) !void {
+    var checker: Checker = .{ .scratch = scratch, .output = output, .source = source, .diagnostic = diagnostic };
     defer checker.bindings.deinit(scratch);
     try checker.block(statements);
 }
 const Checker = struct {
     scratch: std.mem.Allocator,
     output: std.mem.Allocator,
+    source: []const u8,
     diagnostic: *Diagnostic,
     bindings: std.ArrayList(struct { name: []const u8, readonly: bool }) = .empty,
 
@@ -32,8 +33,27 @@ const Checker = struct {
         if (wildcard orelse false) return self.reject(name);
     }
     fn reject(self: *Checker, name: []const u8) !void {
-        self.diagnostic.message = try std.fmt.allocPrint(self.output, "attempt to assign to const variable '{s}'", .{name});
+        const line = self.sourceLine(name);
+        self.diagnostic.line = line;
+        self.diagnostic.message = try std.fmt.allocPrint(self.output, ":{d}: attempt to assign to const variable '{s}'", .{ line, name });
         return error.ConstAssignment;
+    }
+    fn sourceLine(self: *Checker, slice: []const u8) u32 {
+        const source_start = @intFromPtr(self.source.ptr);
+        const slice_start = @intFromPtr(slice.ptr);
+        if (slice_start < source_start or slice_start - source_start > self.source.len) return 0;
+        const offset = slice_start - source_start;
+        var line: u32 = 1;
+        var i: usize = 0;
+        while (i < offset) : (i += 1) {
+            if (self.source[i] == '\n' or self.source[i] == '\r') {
+                const newline = self.source[i];
+                if (i + 1 < offset and self.source[i + 1] != newline and
+                    (self.source[i + 1] == '\n' or self.source[i + 1] == '\r')) i += 1;
+                line += 1;
+            }
+        }
+        return line;
     }
     fn function(self: *Checker, params: []const []const u8, vararg_name: ?[]const u8, body: []const *parser.Stat, method: bool) anyerror!void {
         const saved = self.bindings.items.len;
@@ -148,3 +168,71 @@ const Checker = struct {
         }
     }
 };
+
+test "readonly diagnostics report the source line for direct and captured writes" {
+    const source = "local x <const> = 0\n" ++
+        "local function f()\n" ++
+        "  local function g()\n" ++
+        "    local y = 1\n" ++
+        "    y = 2\n" ++
+        "    x = 3\n" ++
+        "  end\n" ++
+        "end";
+    var diagnostic: Diagnostic = .{};
+    var p = parser.Parser.init(source);
+    defer p.deinit();
+    const chunk = try p.parseCompleteChunk();
+    try std.testing.expectError(error.ConstAssignment, validate(
+        p.arena.allocator(),
+        std.testing.allocator,
+        source,
+        chunk.stats,
+        &diagnostic,
+    ));
+    defer std.testing.allocator.free(diagnostic.message.?);
+    try std.testing.expectEqual(@as(u32, 6), diagnostic.line);
+    try std.testing.expectEqualStrings(":6: attempt to assign to const variable 'x'", diagnostic.message.?);
+}
+
+test "readonly diagnostics map close binding writes to their source line" {
+    const source = "local resource <close> = value\nresource = nil";
+    var diagnostic: Diagnostic = .{};
+    var p = parser.Parser.init(source);
+    defer p.deinit();
+    const chunk = try p.parseCompleteChunk();
+    try std.testing.expectError(error.ConstAssignment, validate(
+        p.arena.allocator(),
+        std.testing.allocator,
+        source,
+        chunk.stats,
+        &diagnostic,
+    ));
+    defer std.testing.allocator.free(diagnostic.message.?);
+    try std.testing.expectEqual(@as(u32, 2), diagnostic.line);
+    try std.testing.expectEqualStrings(":2: attempt to assign to const variable 'resource'", diagnostic.message.?);
+}
+
+test "readonly diagnostics count CR, LF, CRLF, and LFCR source lines" {
+    const separators = [_][]const u8{ "\r", "\n", "\r\n", "\n\r" };
+    for (separators) |newline| {
+        const source = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "local x <const> = 0{s}local function f(){s}x = 1 end",
+            .{ newline, newline },
+        );
+        defer std.testing.allocator.free(source);
+        var diagnostic: Diagnostic = .{};
+        var p = parser.Parser.init(source);
+        defer p.deinit();
+        const chunk = try p.parseCompleteChunk();
+        try std.testing.expectError(error.ConstAssignment, validate(
+            p.arena.allocator(),
+            std.testing.allocator,
+            source,
+            chunk.stats,
+            &diagnostic,
+        ));
+        defer std.testing.allocator.free(diagnostic.message.?);
+        try std.testing.expectEqual(@as(u32, 3), diagnostic.line);
+    }
+}

@@ -97,6 +97,14 @@ pub const Lexer = struct {
         return .{ .source = source };
     }
 
+    fn consumeNewline(self: *Lexer) void {
+        const first = self.source[self.pos];
+        self.pos += 1;
+        if (self.pos < self.source.len and self.source[self.pos] != first and
+            (self.source[self.pos] == '\n' or self.source[self.pos] == '\r')) self.pos += 1;
+        self.line += 1;
+    }
+
     pub fn next(self: *Lexer) (error{ UnexpectedChar, UnterminatedString }!Token) {
         try self.skipSpace();
         self.start = self.pos;
@@ -147,8 +155,9 @@ pub const Lexer = struct {
         }
         if (c == '&') return .{ .kind = .amp, .start = self.start, .end = self.pos, .line = prev_line };
         if (c == '|') return .{ .kind = .pipe, .start = self.start, .end = self.pos, .line = prev_line };
-        if (c == '\n') {
-            self.line += 1;
+        if (c == '\n' or c == '\r') {
+            self.pos -= 1;
+            self.consumeNewline();
             return self.next();
         }
         if (c == '=') {
@@ -205,11 +214,10 @@ pub const Lexer = struct {
     fn skipSpace(self: *Lexer) error{UnterminatedString}!void {
         while (self.pos < self.source.len) {
             const c = self.source[self.pos];
-            if (c == ' ' or c == '\t' or c == '\r') {
+            if (c == ' ' or c == '\t') {
                 self.pos += 1;
-            } else if (c == '\n') {
-                self.line += 1;
-                self.pos += 1;
+            } else if (c == '\n' or c == '\r') {
+                self.consumeNewline();
             } else if (c == '-' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '-') {
                 self.pos += 2;
                 try self.skipComment();
@@ -222,7 +230,7 @@ pub const Lexer = struct {
             self.pos += level + 2;
             _ = try self.scanLongBracket(level);
         } else {
-            while (self.pos < self.source.len and self.source[self.pos] != '\n') self.pos += 1;
+            while (self.pos < self.source.len and self.source[self.pos] != '\n' and self.source[self.pos] != '\r') self.pos += 1;
         }
     }
 
@@ -234,11 +242,7 @@ pub const Lexer = struct {
                 return content_end;
             }
             if (self.source[self.pos] == '\n' or self.source[self.pos] == '\r') {
-                const newline = self.source[self.pos];
-                self.line += 1;
-                self.pos += 1;
-                if (self.pos < self.source.len and self.source[self.pos] != newline and
-                    (self.source[self.pos] == '\n' or self.source[self.pos] == '\r')) self.pos += 1;
+                self.consumeNewline();
                 continue;
             }
             self.pos += 1;
@@ -251,11 +255,9 @@ pub const Lexer = struct {
         self.pos += level + 2;
         var content_start = self.pos;
         if (content_start < self.source.len and (self.source[content_start] == '\n' or self.source[content_start] == '\r')) {
-            const newline = self.source[content_start];
-            content_start += 1;
-            if (content_start < self.source.len and self.source[content_start] != newline and
-                (self.source[content_start] == '\n' or self.source[content_start] == '\r')) content_start += 1;
-            self.line += 1;
+            self.pos = content_start;
+            self.consumeNewline();
+            content_start = self.pos;
         }
         self.pos = content_start;
         const content_end = try self.scanLongBracket(level);
@@ -323,15 +325,17 @@ pub const Lexer = struct {
             if (self.source[self.pos] == '\\') {
                 self.pos += 1;
                 if (self.pos < self.source.len) {
-                    if (self.source[self.pos] == '\n') self.line += 1;
-                    self.pos += 1;
+                    if (self.source[self.pos] == '\n' or self.source[self.pos] == '\r') {
+                        self.consumeNewline();
+                    } else {
+                        self.pos += 1;
+                    }
                 }
             } else if (self.source[self.pos] == quote) {
                 self.pos += 1;
                 return .{ .kind = .string, .start = self.start, .end = self.pos, .line = prev };
             } else {
-                if (self.source[self.pos] == '\n') self.line += 1;
-                self.pos += 1;
+                if (self.source[self.pos] == '\n' or self.source[self.pos] == '\r') self.consumeNewline() else self.pos += 1;
             }
         }
         return error.UnterminatedString;
@@ -524,6 +528,11 @@ pub const Chunk = struct { stats: []*Stat };
 // Parser error set — explicit to break mutual-recursion inference loops.
 const PErr = AllocError || error{ ParseError, UnexpectedChar, UnterminatedString };
 
+pub const Diagnostic = struct {
+    message: ?[]const u8 = null,
+    line: u32 = 0,
+};
+
 // ===========================================================================
 // Parser
 // ===========================================================================
@@ -536,12 +545,50 @@ pub const Parser = struct {
     has_peek: bool = false,
     is_at_end: bool = false,
     vararg_allowed: bool = true,
+    diagnostic: ?*Diagnostic = null,
+    expression_depth: usize = 0,
+    unary_depth: usize = 0,
+    statement_depth: usize = 0,
+    branch_depth: usize = 0,
+    table_depth: usize = 0,
+
+    const max_list_items = 16_384;
+    const max_parse_depth = 128;
+
+    fn depthLimit(self: *Parser) PErr {
+        if (self.diagnostic) |diagnostic| {
+            diagnostic.message = "source nesting limit exceeded";
+        }
+        return error.ParseError;
+    }
+
+    fn appendBounded(comptime T: type, list: *std.ArrayList(T), allocator: std.mem.Allocator, value: T) PErr!void {
+        if (list.items.len >= max_list_items) return error.ParseError;
+        try list.append(allocator, value);
+    }
 
     pub fn init(source: []const u8) Parser {
         return Parser{
             .lexer = Lexer.init(source),
             .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
         };
+    }
+
+    pub fn initDiagnosed(source: []const u8, diagnostic: *Diagnostic) Parser {
+        var p = init(source);
+        p.diagnostic = diagnostic;
+        return p;
+    }
+
+    fn reportExpected(self: *Parser, token: Token, expected: []const u8) void {
+        if (self.diagnostic) |diagnostic| {
+            diagnostic.line = token.line;
+            diagnostic.message = std.fmt.allocPrint(
+                self.arena.allocator(),
+                "expected {s}, got {s}",
+                .{ expected, @tagName(token.kind) },
+            ) catch null;
+        }
     }
 
     pub fn deinit(self: *Parser) void {
@@ -573,7 +620,10 @@ pub const Parser = struct {
 
     fn expect(self: *Parser, kind: TokenType) PErr!void {
         const t = try self.nextT();
-        if (t.kind != kind) return error.ParseError;
+        if (t.kind != kind) {
+            self.reportExpected(t, @tagName(kind));
+            return error.ParseError;
+        }
     }
 
     fn stringValue(self: *Parser, token: Token) PErr![]const u8 {
@@ -726,10 +776,12 @@ pub const Parser = struct {
                 continue;
             }
             if (t.kind == .return_kw) {
+                if (len == buf.len) return error.ParseError;
                 buf[len] = try self.parseReturn();
                 len += 1;
                 break;
             }
+            if (len == buf.len) return error.ParseError;
             buf[len] = try self.parseStat();
             len += 1;
         }
@@ -738,15 +790,30 @@ pub const Parser = struct {
 
     /// Loading a complete source string must not ignore tokens after RETURN.
     pub fn parseCompleteChunk(self: *Parser) PErr!Chunk {
-        const chunk = try self.parseChunk();
+        const chunk = self.parseChunk() catch |err| {
+            if (self.diagnostic) |diagnostic| {
+                if (diagnostic.message == null and err == error.ParseError) {
+                    const token = try self.peekT();
+                    self.reportExpected(token, "valid syntax");
+                }
+            }
+            return err;
+        };
         if ((try self.peekT()).kind == .semicolon) _ = try self.nextT();
-        if ((try self.peekT()).kind != .eof) return error.ParseError;
+        const trailing = try self.peekT();
+        if (trailing.kind != .eof) {
+            self.reportExpected(trailing, "end of input");
+            return error.ParseError;
+        }
         return chunk;
     }
 
     // -------- statements --------
 
     fn parseStat(self: *Parser) PErr!*Stat {
+        if (self.statement_depth >= max_parse_depth) return self.depthLimit();
+        self.statement_depth += 1;
+        defer self.statement_depth -= 1;
         const t = try self.peekT();
         return switch (t.kind) {
             .if_kw => self.parseIf(),
@@ -789,6 +856,7 @@ pub const Parser = struct {
                 _ = try self.nextT();
                 continue;
             }
+            if (len == buf.len) return error.ParseError;
             buf[len] = try self.parseStat();
             len += 1;
         }
@@ -805,6 +873,9 @@ pub const Parser = struct {
     // `if` and every `elseif` share a condition/body rule. Only the outer
     // statement consumes `end`, regardless of the number of branches.
     fn parseIfBranch(self: *Parser) PErr!*Stat {
+        if (self.branch_depth >= max_parse_depth) return self.depthLimit();
+        self.branch_depth += 1;
+        defer self.branch_depth -= 1;
         const cond = try self.parseExp();
         try self.expect(.then_kw);
         const then_block = try self.parseBlock();
@@ -867,11 +938,12 @@ pub const Parser = struct {
             // generic for: for n1, n2, ... in iter do
             var vbuf: [64][]const u8 = undefined;
             var vlen: usize = 0;
+            if (vlen == vbuf.len) return error.ParseError;
             vbuf[vlen] = var_name;
             vlen += 1;
             while (self.tryConsume(.comma)) {
                 const v = try self.nextT();
-                if (v.kind != .name) return error.ParseError;
+                if (v.kind != .name or vlen == vbuf.len) return error.ParseError;
                 vbuf[vlen] = self.lexer.slice(v);
                 vlen += 1;
             }
@@ -942,14 +1014,26 @@ pub const Parser = struct {
     fn parseAttribute(self: *Parser) PErr!Attribute {
         if (!self.tryConsume(.lt)) return .none;
         const attribute = try self.nextT();
-        if (attribute.kind != .name) return error.ParseError;
+        if (attribute.kind != .name) {
+            self.reportExpected(attribute, "attribute name");
+            return error.ParseError;
+        }
         const name = self.lexer.slice(attribute);
         const result: Attribute = if (mem.eql(u8, name, "const"))
             .constant
         else if (mem.eql(u8, name, "close"))
             .close
-        else
+        else {
+            if (self.diagnostic) |diagnostic| {
+                diagnostic.line = attribute.line;
+                diagnostic.message = std.fmt.allocPrint(
+                    self.arena.allocator(),
+                    "unknown attribute '{s}'",
+                    .{name},
+                ) catch null;
+            }
             return error.ParseError;
+        };
         try self.expect(.gt);
         return result;
     }
@@ -1115,6 +1199,9 @@ pub const Parser = struct {
     }
 
     fn parseSubExp(self: *Parser, min_prec: usize) PErr!*Exp {
+        if (self.expression_depth >= max_parse_depth) return self.depthLimit();
+        self.expression_depth += 1;
+        defer self.expression_depth -= 1;
         return self.parseBinopRest(try self.parseUnary(), min_prec);
     }
 
@@ -1133,6 +1220,9 @@ pub const Parser = struct {
     }
 
     fn parseUnary(self: *Parser) PErr!*Exp {
+        if (self.unary_depth >= max_parse_depth) return self.depthLimit();
+        self.unary_depth += 1;
+        defer self.unary_depth -= 1;
         const t = try self.peekT();
         if (t.kind == .minus) {
             _ = try self.nextT();
@@ -1245,6 +1335,7 @@ pub const Parser = struct {
             while (true) {
                 const n = try self.peekT();
                 if (n.kind == .rparen) break;
+                if (len == buf.len) return error.ParseError;
                 buf[len] = try self.parseExp();
                 len += 1;
                 if (!self.tryConsume(.comma)) break;
@@ -1299,6 +1390,7 @@ pub const Parser = struct {
         buf[len] = try self.parseExp();
         len += 1;
         while (self.tryConsume(.comma)) {
+            if (len == buf.len) return error.ParseError;
             buf[len] = try self.parseExp();
             len += 1;
         }
@@ -1307,8 +1399,11 @@ pub const Parser = struct {
 
     fn parseTableConstructor(self: *Parser) PErr!*Exp {
         // NOTE: caller must have already consumed '{'
-        var buf: [256]*Exp = undefined;
-        var len: usize = 0;
+        if (self.table_depth >= max_parse_depth) return error.ParseError;
+        self.table_depth += 1;
+        defer self.table_depth -= 1;
+        var fields: std.ArrayList(*Exp) = .empty;
+        defer fields.deinit(self.arena.allocator());
         while (true) {
             const t = try self.peekT();
             if (t.kind == .rbrace) break;
@@ -1318,31 +1413,27 @@ pub const Parser = struct {
                 try self.expect(.rbrac);
                 try self.expect(.assign);
                 const val = try self.parseExp();
-                buf[len] = try self.allocExp(Exp{ .field = .{ .key = key, .value = val } });
-                len += 1;
+                try appendBounded(*Exp, &fields, self.arena.allocator(), try self.allocExp(Exp{ .field = .{ .key = key, .value = val } }));
             } else if (t.kind == .name) {
                 const name_tok = try self.nextT();
                 const name = self.lexer.slice(name_tok);
                 if (self.tryConsume(.assign)) {
                     const key = try self.allocExp(Exp{ .string_literal = name });
                     const val = try self.parseExp();
-                    buf[len] = try self.allocExp(Exp{ .field = .{ .key = key, .value = val } });
-                    len += 1;
+                    try appendBounded(*Exp, &fields, self.arena.allocator(), try self.allocExp(Exp{ .field = .{ .key = key, .value = val } }));
                 } else {
                     // A bare name may begin a call or indexed expression in a field.
                     const expression = try self.parseSuffix(try self.allocExp(Exp{ .var_name = name }));
-                    buf[len] = try self.parseBinopRest(expression, 0);
-                    len += 1;
+                    try appendBounded(*Exp, &fields, self.arena.allocator(), try self.parseBinopRest(expression, 0));
                 }
             } else {
-                buf[len] = try self.parseExp();
-                len += 1;
+                try appendBounded(*Exp, &fields, self.arena.allocator(), try self.parseExp());
             }
             if (self.tryConsume(.comma) or self.tryConsume(.semicolon)) continue;
             if ((try self.peekT()).kind != .rbrace) return error.ParseError;
         }
         try self.expect(.rbrace);
-        return self.allocExp(Exp{ .table = .{ .fields = try self.allocExps(buf[0..len]) } });
+        return self.allocExp(Exp{ .table = .{ .fields = try self.allocExps(fields.items) } });
     }
 
     fn parseFuncExp(self: *Parser) PErr!*Exp {
@@ -2177,4 +2268,86 @@ test "parser — generic for" {
             }
         }
     }.run);
+}
+
+test "parser diagnostics report unknown attributes and expected syntax" {
+    var diagnostic: Diagnostic = .{};
+    var p = Parser.initDiagnosed("local x <mystery>", &diagnostic);
+    defer p.deinit();
+    try testing.expectError(error.ParseError, p.parseCompleteChunk());
+    try testing.expectEqualStrings("unknown attribute 'mystery'", diagnostic.message.?);
+
+    const malformed = [_][]const u8{ "for x do end", "x:call" };
+    for (malformed) |source| {
+        var syntax_diagnostic: Diagnostic = .{};
+        var syntax_parser = Parser.initDiagnosed(source, &syntax_diagnostic);
+        defer syntax_parser.deinit();
+        try testing.expectError(error.ParseError, syntax_parser.parseCompleteChunk());
+        try testing.expect(syntax_diagnostic.message != null);
+        try testing.expect(std.mem.indexOf(u8, syntax_diagnostic.message.?, "expected") != null);
+    }
+}
+
+test "parser grows constructor fields beyond the former fixed limit" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.append(testing.allocator, '{');
+    for (0..257) |index| {
+        if (index != 0) try source.append(testing.allocator, ',');
+        try source.appendSlice(testing.allocator, "1");
+    }
+    try source.append(testing.allocator, '}');
+    var p = Parser.init(source.items);
+    defer p.deinit();
+    const exp = try p.parseExp();
+    try testing.expectEqual(@as(usize, 257), exp.table.fields.len);
+}
+
+test "parser rejects oversized fixed lists and deeply nested expressions" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, "f(");
+    for (0..257) |index| {
+        if (index != 0) try source.append(testing.allocator, ',');
+        try source.append(testing.allocator, '1');
+    }
+    try source.appendSlice(testing.allocator, ")");
+    var args_parser = Parser.init(source.items);
+    defer args_parser.deinit();
+    try testing.expectError(error.ParseError, args_parser.parseCompleteChunk());
+
+    source.clearRetainingCapacity();
+    try source.appendSlice(testing.allocator, "return ");
+    for (0..129) |_| try source.appendSlice(testing.allocator, "- ");
+    try source.append(testing.allocator, '1');
+    var nested_parser = Parser.init(source.items);
+    defer nested_parser.deinit();
+    try testing.expectError(error.ParseError, nested_parser.parseCompleteChunk());
+
+    source.clearRetainingCapacity();
+    for (0..1025) |_| try source.appendSlice(testing.allocator, "break;");
+    var statements_parser = Parser.init(source.items);
+    defer statements_parser.deinit();
+    try testing.expectError(error.ParseError, statements_parser.parseCompleteChunk());
+}
+
+test "parser bounds nested shorthand table constructors" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, "return ");
+    for (0..170) |_| try source.appendSlice(testing.allocator, "{f");
+    try source.appendSlice(testing.allocator, "{}");
+    for (0..170) |_| try source.append(testing.allocator, '}');
+    var p = Parser.init(source.items);
+    defer p.deinit();
+    try testing.expectError(error.ParseError, p.parseCompleteChunk());
+}
+
+test "parser diagnostics count mixed newline pairs once" {
+    const source = "local x = 1\r\nlocal y = 2\n\rlocal z <bad>";
+    var diagnostic: Diagnostic = .{};
+    var p = Parser.initDiagnosed(source, &diagnostic);
+    defer p.deinit();
+    try testing.expectError(error.ParseError, p.parseCompleteChunk());
+    try testing.expectEqual(@as(u32, 3), diagnostic.line);
 }

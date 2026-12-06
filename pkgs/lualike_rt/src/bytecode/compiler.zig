@@ -6,9 +6,9 @@ const vm = @import("vm.zig");
 const readonly = @import("../frontend/readonly.zig");
 pub const Diagnostic = readonly.Diagnostic;
 
-/// The initial compiler supports expressions, calls, and single global stores. This conservative
-/// token bound also bounds recursion in the existing recursive-descent parser.
-pub const max_source_tokens = 256;
+/// Bound parser recursion and work while allowing medium constructors (including
+/// the 257-element regression case).
+pub const max_source_tokens = 4096;
 
 pub fn compile(allocator: std.mem.Allocator, source: []const u8) !*vm.Prototype {
     var diagnostic: Diagnostic = .{};
@@ -24,32 +24,24 @@ pub fn compileDiagnosed(allocator: std.mem.Allocator, source: []const u8, diagno
         tokens += 1;
         if (tokens > max_source_tokens) return error.SourceCompileLimit;
     }
-    var p = parser.Parser.init(source);
+    var parse_diagnostic: parser.Diagnostic = .{};
+    var p = parser.Parser.initDiagnosed(source, &parse_diagnostic);
     defer p.deinit();
-    const chunk = try p.parseCompleteChunk();
-    try readonly.validate(p.arena.allocator(), allocator, chunk.stats, diagnostic);
-    var emitter: Emitter = .{ .allocator = allocator };
-    defer emitter.code.deinit(allocator);
-    defer emitter.constants.deinit(allocator);
-    defer emitter.locals.deinit(allocator);
-    try emitter.abc(.vararg_prep, 0, 0, 0);
-    if (!try emitter.block(chunk.stats)) {
-        const base = try emitter.reserve(1);
-        try emitter.abc(.ret, base, 1, 0);
-    }
-    const prototype = try allocator.create(vm.Prototype);
-    const upvalues = try allocator.alloc(vm.UpvalueDescriptor, 1);
-    upvalues[0] = .{ .in_stack = false, .index = 0, .kind = 0 };
-    prototype.* = .{
-        .code = try emitter.code.toOwnedSlice(allocator),
-        .constants = try emitter.constants.toOwnedSlice(allocator),
-        .max_stack = emitter.next_register,
-        .parameter_count = 0,
-        .flags = 1,
-        .upvalue_count = 1,
-        .child_count = 0,
-        .upvalues = upvalues,
+    const chunk = p.parseCompleteChunk() catch |err| {
+        if (parse_diagnostic.message) |message| {
+            diagnostic.message = if (parse_diagnostic.line == 0)
+                try allocator.dupe(u8, message)
+            else
+                try std.fmt.allocPrint(allocator, ":{d}: {s}", .{ parse_diagnostic.line, message });
+            diagnostic.line = parse_diagnostic.line;
+        }
+        return err;
     };
+    try readonly.validate(p.arena.allocator(), allocator, source, chunk.stats, diagnostic);
+    var emitter: Emitter = .{ .allocator = allocator };
+    defer emitter.deinit();
+    const prototype = try allocator.create(vm.Prototype);
+    prototype.* = try emitter.finish(chunk.stats);
     return prototype;
 }
 
@@ -58,7 +50,76 @@ const Emitter = struct {
     code: std.ArrayList(u32) = .empty,
     constants: std.ArrayList(vm.Constant) = .empty,
     next_register: usize = 0,
-    locals: std.ArrayList(struct { name: []const u8, register: u8 }) = .empty,
+    max_register: usize = 0,
+    locals: std.ArrayList(struct { name: []const u8, register: u8, debug_index: usize }) = .empty,
+    debug_locals: std.ArrayList(vm.LocalVariable) = .empty,
+    loops: std.ArrayList(std.ArrayList(usize)) = .empty,
+    children: std.ArrayList(vm.Prototype) = .empty,
+    parent: ?*Emitter = null,
+    parameters: usize = 0,
+    flags: u8 = 1,
+
+    fn deinit(self: *Emitter) void {
+        self.code.deinit(self.allocator);
+        self.constants.deinit(self.allocator);
+        self.locals.deinit(self.allocator);
+        self.debug_locals.deinit(self.allocator);
+        self.children.deinit(self.allocator);
+        for (self.loops.items) |*breaks| breaks.deinit(self.allocator);
+        self.loops.deinit(self.allocator);
+    }
+
+    fn finish(self: *Emitter, statements: []const *parser.Stat) anyerror!vm.Prototype {
+        if (self.flags & 1 != 0) try self.abc(.vararg_prep, 0, 0, 0);
+        if (!try self.block(statements)) try self.abc(.ret, try self.reserve(1), 1, 0);
+        const upvalues = try self.allocator.alloc(vm.UpvalueDescriptor, 1);
+        upvalues[0] = .{ .in_stack = false, .index = 0, .kind = 0 };
+        const names = try self.allocator.alloc(?[]const u8, 1);
+        names[0] = "_ENV";
+        const children = try self.children.toOwnedSlice(self.allocator);
+        for (self.debug_locals.items) |*binding| {
+            if (binding.end_pc == std.math.maxInt(usize)) binding.end_pc = self.code.items.len;
+        }
+        return .{
+            .code = try self.code.toOwnedSlice(self.allocator),
+            .constants = try self.constants.toOwnedSlice(self.allocator),
+            .max_stack = self.max_register,
+            .parameter_count = self.parameters,
+            .flags = self.flags,
+            .upvalue_count = 1,
+            .upvalues = upvalues,
+            .upvalue_names = names,
+            .child_count = children.len,
+            .children = children,
+            .local_variables = try self.debug_locals.toOwnedSlice(self.allocator),
+        };
+    }
+
+    fn bind(self: *Emitter, name: []const u8, register: u8) !void {
+        const owned = try self.allocator.dupe(u8, name);
+        const index = self.debug_locals.items.len;
+        try self.debug_locals.append(self.allocator, .{
+            .name = owned,
+            .start_pc = self.code.items.len,
+            .end_pc = std.math.maxInt(usize),
+            .register = register,
+        });
+        try self.locals.append(self.allocator, .{ .name = owned, .register = register, .debug_index = index });
+    }
+
+    fn closeScope(self: *Emitter, saved: usize, register: usize) void {
+        for (self.locals.items[saved..]) |binding|
+            self.debug_locals.items[binding.debug_index].end_pc = self.code.items.len;
+        self.locals.shrinkRetainingCapacity(saved);
+        self.next_register = register;
+    }
+
+    fn rejectCapture(self: *Emitter, name: []const u8) !void {
+        var parent = self.parent;
+        while (parent) |outer| : (parent = outer.parent) {
+            if (outer.local(name) != null) return error.UnsupportedSourceCapture;
+        }
+    }
 
     fn local(self: *Emitter, name: []const u8) ?u8 {
         var i = self.locals.items.len;
@@ -75,86 +136,186 @@ const Emitter = struct {
             return true;
         }
         if (expr.* == .vararg) {
-            try self.abc(.vararg, target, 0, 0);
+            try self.abc(.vararg, target, @intCast(self.parameters), 0);
             return true;
         }
         return false;
     }
     fn block(self: *Emitter, statements: []const *parser.Stat) anyerror!bool {
-        for (statements, 0..) |statement, statement_index| switch (statement.*) {
-            .ret_stmt => |ret| {
-                if (statement_index + 1 != statements.len) return error.UnsupportedSourceStatement;
-                const base = try self.reserve(@max(1, ret.vals.len));
-                var open = false;
-                for (ret.vals, 0..) |expr, index| {
-                    const target: u8 = @intCast(@as(usize, base) + index);
-                    if (index + 1 == ret.vals.len and try self.expanded(expr, target, 0)) open = true else try self.abc(.move, target, try self.expression(expr, 0), 0);
-                }
-                try self.abc(.ret, base, if (open) 0 else @intCast(ret.vals.len + 1), 0);
-                return true;
-            },
-            .local_assign => |node| {
-                if (node.names.len != 1 or node.vals.len > 1) return error.UnsupportedSourceStatement;
-                for (node.attributes) |attribute| if (attribute == .close) return error.UnsupportedSourceStatement;
-                const target = try self.reserve(1);
-                if (node.vals.len == 0) try self.load(target, .nil) else try self.abc(.move, target, try self.expression(node.vals[0], 0), 0);
-                try self.locals.append(self.allocator, .{ .name = node.names[0], .register = target });
-            },
-            .assign => |assignment| {
-                if (assignment.vars.len != 1 or assignment.vals.len != 1 or assignment.vars[0].* != .var_name)
-                    return error.UnsupportedSourceStatement;
-                const name = assignment.vars[0].var_name;
-                const value = try self.expression(assignment.vals[0], 0);
-                if (self.local(name)) |slot| {
-                    try self.abc(.move, slot, value, 0);
-                } else if (std.mem.eql(u8, name, "_ENV")) {
-                    try self.abc(.set_upvalue, value, 0, 0);
-                } else if (self.local("_ENV")) |environment| {
-                    const key = try self.reserve(1);
-                    try self.load(key, .{ .string = name });
-                    try self.abc(.set_table, environment, key, value);
-                } else try self.abc(.set_tab_up, 0, try self.constant(.{ .string = name }), value);
-            },
-            .expr_call => |expr| {
-                if (expr.* != .call) return error.UnsupportedSourceStatement;
-                const node = expr.call;
-                try self.call(node.func, node.args, try self.reserve(1), 1, 0);
-            },
-            .for_stmt => |node| {
-                const base = try self.reserve(3);
-                try self.abc(.move, base, try self.expression(node.start, 0), 0);
-                try self.abc(.move, base + 1, try self.expression(node.end, 0), 0);
-                if (node.step) |step| try self.abc(.move, base + 2, try self.expression(step, 0), 0) else try self.load(base + 2, .{ .integer = 1 });
-                const prep = self.code.items.len;
-                try self.abc(.for_prep, base, 0, 0);
-                const saved = self.locals.items.len;
-                try self.locals.append(self.allocator, .{ .name = node.var_name, .register = base + 2 });
-                _ = try self.block(node.body);
-                self.locals.shrinkRetainingCapacity(saved);
-                const loop = self.code.items.len;
-                try self.abc(.for_loop, base, 0, 0);
-                if (loop - prep > 0x1ffff) return error.SourceCompileLimit;
-                self.code.items[prep] |= @as(u32, @intCast(loop - prep - 1)) << 15;
-                self.code.items[loop] |= @as(u32, @intCast(loop - prep)) << 15;
-            },
-            else => return error.UnsupportedSourceStatement,
-        };
+        for (statements, 0..) |statement, statement_index| {
+            const saved_register = self.next_register;
+            defer {
+                self.next_register = saved_register;
+                for (self.locals.items) |binding|
+                    self.next_register = @max(self.next_register, @as(usize, binding.register) + 1);
+            }
+            switch (statement.*) {
+                .ret_stmt => |ret| {
+                    if (statement_index + 1 != statements.len) return error.UnsupportedSourceStatement;
+                    if (ret.vals.len == 1 and ret.vals[0].* == .call and !ret.vals[0].call.single_result) {
+                        const invocation = ret.vals[0].call;
+                        try self.call(invocation.func, invocation.args, try self.reserve(1), 0, 0);
+                        const return_c: u32 = if (self.flags & 1 != 0) @intCast(self.parameters + 1) else 0;
+                        const last = &self.code.items[self.code.items.len - 1];
+                        last.* = (last.* & 0x00ffff80) | @as(u32, @intFromEnum(vm.Opcode.tail_call)) | (return_c << 24);
+                        return true;
+                    }
+                    const base = try self.reserve(@max(1, ret.vals.len));
+                    var open = false;
+                    for (ret.vals, 0..) |expr, index| {
+                        const target: u8 = @intCast(@as(usize, base) + index);
+                        if (index + 1 == ret.vals.len and try self.expanded(expr, target, 0)) open = true else try self.abc(.move, target, try self.expression(expr, 0), 0);
+                    }
+                    try self.abc(.ret, base, if (open) 0 else @intCast(ret.vals.len + 1), 0);
+                    return true;
+                },
+                .local_assign => |node| {
+                    if (node.names.len != 1 or node.vals.len > 1) return error.UnsupportedSourceStatement;
+                    for (node.attributes) |attribute| if (attribute == .close) return error.UnsupportedSourceStatement;
+                    const target = try self.reserve(1);
+                    if (node.vals.len == 0) try self.load(target, .nil) else try self.abc(.move, target, try self.expression(node.vals[0], 0), 0);
+                    try self.bind(node.names[0], target);
+                },
+                .assign => |assignment| {
+                    if (assignment.vars.len != 1 or assignment.vals.len != 1 or assignment.vars[0].* != .var_name)
+                        return error.UnsupportedSourceStatement;
+                    const name = assignment.vars[0].var_name;
+                    const value = try self.expression(assignment.vals[0], 0);
+                    if (self.local(name)) |slot| {
+                        try self.abc(.move, slot, value, 0);
+                    } else {
+                        try self.rejectCapture(name);
+                        if (std.mem.eql(u8, name, "_ENV")) {
+                            try self.abc(.set_upvalue, value, 0, 0);
+                        } else {
+                            const environment = try self.environmentRegister();
+                            const key = try self.reserve(1);
+                            try self.load(key, .{ .string = name });
+                            try self.abc(.set_table, environment, key, value);
+                        }
+                    }
+                },
+                .expr_call => |expr| {
+                    if (expr.* != .call) return error.UnsupportedSourceStatement;
+                    const node = expr.call;
+                    try self.call(node.func, node.args, try self.reserve(1), 1, 0);
+                },
+                .block => |body| {
+                    const saved = self.locals.items.len;
+                    const scope_register = self.next_register;
+                    _ = try self.block(body);
+                    self.closeScope(saved, scope_register);
+                },
+                .break_stmt => {
+                    if (self.loops.items.len == 0) return error.UnsupportedSourceStatement;
+                    const pc = self.code.items.len;
+                    try self.code.append(self.allocator, @intFromEnum(vm.Opcode.jmp) | (@as(u32, 0xffffff) << 7));
+                    try self.loops.items[self.loops.items.len - 1].append(self.allocator, pc);
+                },
+                .if_stmt => |node| {
+                    const test_value = try self.expression(node.cond, 0);
+                    try self.testValue(test_value, false);
+                    const otherwise = try self.jumpPlaceholder();
+                    const saved = self.locals.items.len;
+                    const scope_register = self.next_register;
+                    _ = try self.block(node.then_block);
+                    self.closeScope(saved, scope_register);
+                    const finish_jump = try self.jumpPlaceholder();
+                    self.patchJump(otherwise, self.code.items.len);
+                    if (node.else_block) |body| {
+                        const else_saved = self.locals.items.len;
+                        _ = try self.block(body);
+                        self.closeScope(else_saved, scope_register);
+                    }
+                    self.patchJump(finish_jump, self.code.items.len);
+                },
+                .while_stmt => |node| {
+                    const start = self.code.items.len;
+                    const condition = try self.expression(node.cond, 0);
+                    try self.testValue(condition, false);
+                    const done = try self.jumpPlaceholder();
+                    try self.loops.append(self.allocator, .empty);
+                    const saved = self.locals.items.len;
+                    const scope_register = self.next_register;
+                    _ = try self.block(node.body);
+                    self.closeScope(saved, scope_register);
+                    self.patchJump(try self.jumpPlaceholder(), start);
+                    var breaks = self.loops.pop().?;
+                    self.patchJump(done, self.code.items.len);
+                    for (breaks.items) |pc| self.patchJump(pc, self.code.items.len);
+                    breaks.deinit(self.allocator);
+                },
+                .repeat_stmt => |node| {
+                    const start = self.code.items.len;
+                    try self.loops.append(self.allocator, .empty);
+                    const saved = self.locals.items.len;
+                    const scope_register = self.next_register;
+                    _ = try self.block(node.body);
+                    const condition = try self.expression(node.cond, 0);
+                    self.closeScope(saved, scope_register);
+                    try self.testValue(condition, false);
+                    self.patchJump(try self.jumpPlaceholder(), start);
+                    var breaks = self.loops.pop().?;
+                    for (breaks.items) |pc| self.patchJump(pc, self.code.items.len);
+                    breaks.deinit(self.allocator);
+                },
+                .for_stmt => |node| {
+                    const base = try self.reserve(3);
+                    try self.abc(.move, base, try self.expression(node.start, 0), 0);
+                    try self.abc(.move, base + 1, try self.expression(node.end, 0), 0);
+                    if (node.step) |step| try self.abc(.move, base + 2, try self.expression(step, 0), 0) else try self.load(base + 2, .{ .integer = 1 });
+                    const prep = self.code.items.len;
+                    try self.abc(.for_prep, base, 0, 0);
+                    try self.loops.append(self.allocator, .empty);
+                    const saved = self.locals.items.len;
+                    self.next_register = @as(usize, base) + 3;
+                    try self.bind(node.var_name, base + 2);
+                    _ = try self.block(node.body);
+                    self.closeScope(saved, @as(usize, base) + 3);
+                    const loop = self.code.items.len;
+                    try self.abc(.for_loop, base, 0, 0);
+                    if (loop - prep > 0x1ffff) return error.SourceCompileLimit;
+                    self.code.items[prep] |= @as(u32, @intCast(loop - prep - 1)) << 15;
+                    self.code.items[loop] |= @as(u32, @intCast(loop - prep)) << 15;
+                    var breaks = self.loops.pop().?;
+                    for (breaks.items) |pc| self.patchJump(pc, self.code.items.len);
+                    breaks.deinit(self.allocator);
+                },
+                else => return error.UnsupportedSourceStatement,
+            }
+        }
         return false;
     }
 
+    fn jumpPlaceholder(self: *Emitter) !usize {
+        const pc = self.code.items.len;
+        try self.code.append(self.allocator, @intFromEnum(vm.Opcode.jmp) | (@as(u32, 0xffffff) << 7));
+        return pc;
+    }
+    fn testValue(self: *Emitter, register: u8, truthy: bool) !void {
+        // TEST's predicate is k (bit 15), not C (bits 24..31).
+        try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.test_op)) |
+            (@as(u32, register) << 7) | (@as(u32, @intFromBool(truthy)) << 15));
+    }
+    fn patchJump(self: *Emitter, pc: usize, target: usize) void {
+        const offset: i64 = @as(i64, @intCast(target)) - @as(i64, @intCast(pc)) - 1;
+        self.code.items[pc] = (self.code.items[pc] & 0x7f) | (@as(u32, @intCast(offset + 0xffffff)) << 7);
+    }
     fn reserve(self: *Emitter, count: usize) !u8 {
         if (self.next_register + count > 255) return error.SourceCompileLimit;
         const start: u8 = @intCast(self.next_register);
         self.next_register += count;
+        self.max_register = @max(self.max_register, self.next_register);
         return start;
     }
     fn abc(self: *Emitter, op: vm.Opcode, a: u8, b: u8, c: u8) !void {
+        const return_c: u8 = if (self.flags & 1 != 0) @intCast(self.parameters + 1) else 0;
         try self.code.append(self.allocator, @as(u32, @intFromEnum(op)) |
-            (@as(u32, a) << 7) | (@as(u32, b) << 16) | (@as(u32, if (op == .ret) @as(u8, 1) else c) << 24));
+            (@as(u32, a) << 7) | (@as(u32, b) << 16) | (@as(u32, if (op == .ret) return_c else c) << 24));
     }
-    fn constant(self: *Emitter, value: vm.Constant) !u8 {
-        if (self.constants.items.len >= 256) return error.SourceCompileLimit;
-        const index: u8 = @intCast(self.constants.items.len);
+    fn constant(self: *Emitter, value: vm.Constant) !u32 {
+        if (self.constants.items.len >= 0x20000) return error.SourceCompileLimit;
+        const index: u32 = @intCast(self.constants.items.len);
         const owned = if (value == .string)
             vm.Constant{ .string = try self.allocator.dupe(u8, value.string) }
         else
@@ -166,6 +327,32 @@ const Emitter = struct {
         const k = try self.constant(value);
         try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.load_k)) |
             (@as(u32, a) << 7) | (@as(u32, k) << 15));
+    }
+    fn environmentRegister(self: *Emitter) !u8 {
+        if (self.local("_ENV")) |slot| return slot;
+        try self.rejectCapture("_ENV");
+        const slot = try self.reserve(1);
+        try self.abc(.get_upvalue, slot, 0, 0);
+        return slot;
+    }
+    fn getField(self: *Emitter, destination: u8, receiver: u8, name: []const u8) !void {
+        const index = try self.constant(.{ .string = name });
+        if (index <= 255) return self.abc(.get_field, destination, receiver, @intCast(index));
+        const key = try self.reserve(1);
+        try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.load_k)) |
+            (@as(u32, key) << 7) | (index << 15));
+        try self.abc(.get_table, destination, receiver, key);
+    }
+    fn getGlobal(self: *Emitter, destination: u8, name: []const u8) !void {
+        if (self.local("_ENV")) |environment| return self.getField(destination, environment, name);
+        try self.rejectCapture("_ENV");
+        const index = try self.constant(.{ .string = name });
+        if (index <= 255) return self.abc(.get_tab_up, destination, 0, @intCast(index));
+        const environment = try self.environmentRegister();
+        const key = try self.reserve(1);
+        try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.load_k)) |
+            (@as(u32, key) << 7) | (index << 15));
+        try self.abc(.get_table, destination, environment, key);
     }
     fn call(self: *Emitter, callee: *const parser.Exp, args: []const *parser.Exp, a: u8, results: u8, depth: usize) anyerror!void {
         if (depth > 64) return error.SourceCompileLimit;
@@ -183,6 +370,9 @@ const Emitter = struct {
     fn expression(self: *Emitter, exp: *const parser.Exp, depth: usize) anyerror!u8 {
         if (depth > 64) return error.SourceCompileLimit;
         const a = try self.reserve(1);
+        // Every expression leaves only its result live. Argument/local slots
+        // below this temporary range remain reserved by their callers.
+        defer self.next_register = @as(usize, a) + 1;
         switch (exp.*) {
             .nil_literal => try self.load(a, .nil),
             .bool_literal => |v| try self.load(a, .{ .boolean = v }),
@@ -190,12 +380,33 @@ const Emitter = struct {
             .number_literal => |v| try self.load(a, .{ .number = v }),
             .string_literal => |v| try self.load(a, .{ .string = v }),
             .call => |node| try self.call(node.func, node.args, a, 2, depth + 1),
-            .vararg, .vararg_single => try self.abc(.vararg, a, 0, 2),
+            .vararg, .vararg_single => try self.abc(.vararg, a, @intCast(self.parameters), 2),
+            .function => |node| {
+                if (node.vararg_name != null or node.params.len >= 255)
+                    return error.UnsupportedSourceFunction;
+                var child: Emitter = .{
+                    .allocator = self.allocator,
+                    .parent = self,
+                    .parameters = node.params.len,
+                    .flags = if (node.is_vararg) 1 else 0,
+                };
+                defer child.deinit();
+                for (node.params) |name| {
+                    const slot = try child.reserve(1);
+                    try child.bind(name, slot);
+                }
+                const index = self.children.items.len;
+                if (index >= 0x20000) return error.SourceCompileLimit;
+                try self.children.append(self.allocator, try child.finish(node.body));
+                try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.closure)) |
+                    (@as(u32, a) << 7) | (@as(u32, @intCast(index)) << 15));
+            },
             .table => |node| {
                 try self.abc(.new_table, a, 0, 0);
                 try self.abc(.extra_arg, 0, 0, 0);
                 var array_index: i64 = 1;
                 for (node.fields, 0..) |field, i| {
+                    defer self.next_register = @as(usize, a) + 1;
                     if (field.* == .field) {
                         try self.abc(.set_table, a, try self.expression(field.field.key, depth + 1), try self.expression(field.field.value, depth + 1));
                     } else {
@@ -216,16 +427,14 @@ const Emitter = struct {
                 }
             },
             .var_name => |name| {
-                if (self.local(name)) |slot|
-                    try self.abc(.move, a, slot, 0)
-                else if (std.mem.eql(u8, name, "_ENV"))
-                    try self.abc(.get_upvalue, a, 0, 0)
-                else if (self.local("_ENV")) |environment|
-                    try self.abc(.get_field, a, environment, try self.constant(.{ .string = name }))
-                else
-                    try self.abc(.get_tab_up, a, 0, try self.constant(.{ .string = name }));
+                if (self.local(name)) |slot| {
+                    try self.abc(.move, a, slot, 0);
+                } else {
+                    try self.rejectCapture(name);
+                    if (std.mem.eql(u8, name, "_ENV")) try self.abc(.get_upvalue, a, 0, 0) else try self.getGlobal(a, name);
+                }
             },
-            .dot => |node| try self.abc(.get_field, a, try self.expression(node.obj, depth + 1), try self.constant(.{ .string = node.key })),
+            .dot => |node| try self.getField(a, try self.expression(node.obj, depth + 1), node.key),
             .index => |node| try self.abc(.get_table, a, try self.expression(node.obj, depth + 1), try self.expression(node.key, depth + 1)),
             .unop => |node| {
                 const b = try self.expression(node.rhs, depth + 1);
@@ -238,6 +447,16 @@ const Emitter = struct {
                 try self.abc(op, a, b, 0);
             },
             .binop => |node| {
+                if (node.op == .and_op or node.op == .or_op) {
+                    const left = try self.expression(node.lhs, depth + 1);
+                    try self.abc(.move, a, left, 0);
+                    try self.testValue(a, node.op == .or_op);
+                    const short_circuit = try self.jumpPlaceholder();
+                    const right = try self.expression(node.rhs, depth + 1);
+                    try self.abc(.move, a, right, 0);
+                    self.patchJump(short_circuit, self.code.items.len);
+                    return a;
+                }
                 if (node.op == .concat) {
                     const left = try self.expression(node.lhs, depth + 1);
                     const right = try self.expression(node.rhs, depth + 1);

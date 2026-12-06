@@ -142,6 +142,9 @@ pub const Opcode = enum(u7) {
     jmp = opcode_jmp,
     false_skip = opcode_false_skip,
     load_true = opcode_load_true,
+    test_op = opcode_test,
+    closure = opcode_closure,
+    tail_call = opcode_tail_call,
 };
 
 pub const Constant = union(enum) {
@@ -158,11 +161,38 @@ pub const Constant = union(enum) {
 /// Synchronous typed native calls. Results may borrow arguments, static storage,
 /// context.output, or context.allocator, never the native function's stack.
 pub const NativeFunction = *const fn (*NativeContext, []const Constant) anyerror![]const Constant;
+pub const CallName = struct { name: ?[]const u8 = null, what: []const u8 = "" };
 pub const NativeContext = struct {
     environment: *Environment,
     allocator: std.mem.Allocator,
     output: *std.ArrayList(Constant),
     execution: ?*Execution = null,
+    call_site: ?struct { pc: usize, base: usize, protected: bool } = null,
+
+    /// Resolve Lua call sites. A Lua function called by C has no Lua name;
+    /// traversing unrepresented native/protected frames is unsupported.
+    pub fn callName(self: *NativeContext, level: i64) !?CallName {
+        if (level < 0) return null;
+        const execution = self.execution orelse return error.DebugRequiresVm;
+        if (execution.native_depth != 0) return error.UnsupportedDebugNativeBoundary;
+        const site = self.call_site orelse return error.DebugRequiresVm;
+        if (site.protected) return error.UnsupportedDebugProtectedFrames;
+        const stack = execution.stack.items;
+        if (level == 0) return resolveCallName(stack[stack.len - 1].function.prototype.*, site.pc, site.base);
+        if (level > stack.len) {
+            for (stack) |frame| {
+                if (frame.protected_prefixes != 0) return error.UnsupportedDebugProtectedFrames;
+            }
+            return null;
+        }
+        const index = stack.len - @as(usize, @intCast(level));
+        for (stack[index + 1 ..]) |frame| {
+            if (frame.protected_prefixes != 0) return error.UnsupportedDebugProtectedFrames;
+        }
+        const frame = stack[index];
+        if (index == 0 or frame.call_pc == null or frame.protected_prefixes != 0) return CallName{};
+        return resolveCallName(stack[index - 1].function.prototype.*, frame.call_pc.?, frame.return_base);
+    }
 
     /// Invoke a callback for a native operation that consumes one Lua result.
     pub fn callOne(self: *NativeContext, callee: Constant, args: []const Constant) anyerror!Constant {
@@ -249,6 +279,14 @@ pub const Upvalue = struct {
 
 pub const UpvalueDescriptor = struct { in_stack: bool, index: u8, kind: u8 };
 
+pub const LocalVariable = struct {
+    name: []const u8,
+    start_pc: usize,
+    end_pc: usize,
+    // Imported Lua chunks use implicit active-local order. The native compiler
+    // can describe sparse register layouts directly without inventing locals.
+    register: ?usize = null,
+};
 pub const Prototype = struct {
     code: []u32,
     constants: []Constant,
@@ -259,6 +297,8 @@ pub const Prototype = struct {
     child_count: usize,
     upvalues: []UpvalueDescriptor = &.{},
     children: []Prototype = &.{},
+    local_variables: []LocalVariable = &.{},
+    upvalue_names: []?[]const u8 = &.{},
 };
 
 const Reader = struct {
@@ -400,15 +440,21 @@ const Reader = struct {
         }
         const locals = try self.varint(max_items);
         if (locals > max_items) return error.ChunkLimitExceeded;
-        for (0..locals) |_| {
-            _ = try self.string();
-            _ = try self.varint(code_count);
-            _ = try self.varint(code_count);
+        try self.reserve(locals * @sizeOf(LocalVariable));
+        const local_variables = try allocator.alloc(LocalVariable, locals);
+        for (local_variables) |*local| {
+            const name = (try self.string()) orelse return error.InvalidString;
+            const start = try self.varint(code_count);
+            const end = try self.varint(code_count);
+            if (start > end) return error.InvalidPrototype;
+            local.* = .{ .name = name, .start_pc = start, .end_pc = end };
         }
         const names = try self.varint(upvalues);
         if (names != 0 and names != upvalues) return error.InvalidPrototype;
         if (names > max_items) return error.ChunkLimitExceeded;
-        for (0..names) |_| _ = try self.string();
+        try self.reserve(names * @sizeOf(?[]const u8));
+        const upvalue_names = try allocator.alloc(?[]const u8, names);
+        for (upvalue_names) |*name| name.* = try self.string();
         return .{
             .code = code,
             .constants = constants,
@@ -419,6 +465,8 @@ const Reader = struct {
             .child_count = children,
             .upvalues = descriptors,
             .children = prototypes,
+            .local_variables = local_variables,
+            .upvalue_names = upvalue_names,
         };
     }
 
@@ -517,6 +565,7 @@ pub fn openLibraries(environment: *Environment) !void {
     try @import("stdlib/string.zig").Library(@This()).install(environment);
     try @import("stdlib/utf8.zig").Library(@This()).install(environment);
     try @import("stdlib/table.zig").Library(@This()).install(environment);
+    try @import("stdlib/debug.zig").Library(@This()).install(environment);
     environment.builtins_installed = true;
 }
 
@@ -765,7 +814,12 @@ const Execution = struct {
                         .resumed => continue,
                     }
                 },
-                opcode_not => registers[a] = .{ .boolean = !truthy(try readRegister(registers, b)) },
+                opcode_not => {
+                    // Snapshot before constructing a differently tagged value
+                    // in the same register (Zig result-location aliasing).
+                    const result = !truthy(try readRegister(registers, b));
+                    registers[a] = .{ .boolean = result };
+                },
                 opcode_bnot => {
                     const value = try readRegister(registers, b);
                     const integer: ?i64 = bitwiseInteger(value) catch null;
@@ -1136,6 +1190,7 @@ const Execution = struct {
                 .allocator = self.allocator,
                 .output = self.native_output,
                 .execution = self,
+                .call_site = .{ .pc = pc, .base = a, .protected = prefixes != 0 },
             };
             const returned = callee.native(&context, self.transfer.items) catch |err|
                 return self.callFailure(site, prefixes, err);
@@ -1157,6 +1212,7 @@ const Execution = struct {
             pushFrame(heap, self.stack, self.pool, callee.function, self.transfer.items, a, site.expected) catch |err|
                 return self.callFailure(site, prefixes, err);
             self.stack.items[self.stack.items.len - 1].protected_prefixes = prefixes;
+            self.stack.items[self.stack.items.len - 1].call_pc = pc;
         }
         return .resumed;
     }
@@ -1588,6 +1644,91 @@ fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
                 field(proto.code[call_pc], 7, 8) != field(word, 7, 8))
                 return error.InvalidForState;
         }
+    }
+}
+
+fn resolveCallName(proto: Prototype, pc: usize, register: usize) CallName {
+    if (field(proto.code[pc], 0, 7) == opcode_tfor_call)
+        return .{ .name = "for iterator", .what = "for iterator" };
+    return registerName(proto, pc, register, 0);
+}
+
+fn registerName(proto: Prototype, pc: usize, register: usize, depth: usize) CallName {
+    if (depth > 64) return .{};
+    var slot: usize = 0;
+    for (proto.local_variables) |local| {
+        if (local.start_pc <= pc and pc < local.end_pc) {
+            if ((local.register orelse slot) == register) return .{ .name = local.name, .what = "local" };
+            slot += 1;
+        }
+    }
+    // Like Lua's symbolic name lookup, ignore writes that a forward branch can
+    // skip. This is diagnostic analysis, not a second execution engine.
+    var last: ?usize = null;
+    var branch_end: usize = 0;
+    for (proto.code[0..pc], 0..) |word, index| {
+        const op = field(word, 0, 7);
+        const a = field(word, 7, 8);
+        const b = field(word, 16, 8);
+        const c = field(word, 24, 8);
+        if (op == opcode_jmp) {
+            const target = jumpTarget(index, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len) catch continue;
+            if (target <= pc) branch_end = @max(branch_end, target);
+        }
+        const writes = switch (op) {
+            opcode_load_nil => register >= a and register <= a + b,
+            opcode_call, opcode_tail_call => register >= a,
+            opcode_tfor_call => register >= a + 2,
+            opcode_vararg => register >= a and (c == 0 or register < a + c - 1),
+            opcode_self => register == a or register == a + 1,
+            opcode_for_prep, opcode_for_loop => register >= a and register <= a + 2,
+            opcode_move...opcode_load_true,
+            opcode_get_upvalue,
+            opcode_get_tab_up...opcode_get_field,
+            opcode_new_table,
+            opcode_add_i...opcode_shr,
+            opcode_unm...opcode_concat,
+            opcode_test_set,
+            opcode_closure,
+            opcode_get_vararg,
+            => register == a,
+            else => false,
+        };
+        if (writes) last = if (index < branch_end) null else index;
+    }
+    const index = last orelse return .{};
+    const word = proto.code[index];
+    const op = field(word, 0, 7);
+    const b = field(word, 16, 8);
+    const c = field(word, 24, 8);
+    switch (op) {
+        // The PC strictly decreases, so higher-to-lower moves from the native
+        // allocator are safe to follow as well as Lua's usual direction.
+        opcode_move => return registerName(proto, index, b, depth + 1),
+        opcode_get_upvalue => return .{
+            .name = if (b < proto.upvalue_names.len) proto.upvalue_names[b] orelse "?" else "?",
+            .what = "upvalue",
+        },
+        opcode_load_k, opcode_load_kx => {
+            const k = if (op == opcode_load_k) word >> 15 else proto.code[index + 1] >> 7;
+            return if (proto.constants[k] == .string) .{ .name = proto.constants[k].string, .what = "constant" } else .{};
+        },
+        opcode_get_i => return .{ .name = "integer index", .what = "field" },
+        opcode_self => return .{ .name = proto.constants[c].string, .what = "method" },
+        opcode_get_tab_up, opcode_get_field, opcode_get_table, opcode_get_vararg => {
+            const receiver: CallName = if (op == opcode_get_tab_up) .{
+                .name = if (b < proto.upvalue_names.len) proto.upvalue_names[b] else null,
+                .what = "upvalue",
+            } else registerName(proto, index, b, depth + 1);
+            const global = receiver.name != null and std.mem.eql(u8, receiver.name.?, "_ENV") and
+                (std.mem.eql(u8, receiver.what, "local") or std.mem.eql(u8, receiver.what, "upvalue"));
+            const key = if (op == opcode_get_table or op == opcode_get_vararg) blk: {
+                const resolved = registerName(proto, index, c, depth + 1);
+                break :blk if (std.mem.eql(u8, resolved.what, "constant")) resolved.name orelse "?" else "?";
+            } else proto.constants[c].string;
+            return .{ .name = key, .what = if (global) "global" else "field" };
+        },
+        else => return .{},
     }
 }
 
@@ -2263,6 +2404,37 @@ test "suite math.lua bytecode" {
     );
 }
 
+test "compiled condition preserves locals and global side effects" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try env.set("IX", .{ .boolean = false });
+    const prototype = try @import("compiler.zig").compile(arena.allocator(), "local k10<const> = 10; if k10 then IX = true end; return k10");
+    const value = try executeWithEnvironment(arena.allocator(), prototype.*, &env);
+    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 10 }), value);
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, (try env.globalTable()).get(.{ .string = "IX" }));
+}
+
+test "NOT preserves aliased nonboolean operands before writing its result" {
+    for ([_]Constant{ .nil, .{ .boolean = false }, .{ .boolean = true }, .{ .integer = 10 }, .{ .integer = 0 }, .{ .number = 0.0 }, .{ .string = "" } }) |value| {
+        var constants = [_]Constant{value};
+        var code = [_]u32{ opcode_load_k, opcode_not, opcode_not, opcode_return1 | (2 << 16) };
+        const result = try execute(std.testing.allocator, testPrototype(&code, &constants, 1));
+        try std.testing.expectEqualDeep(@as(?Constant, .{ .boolean = truthy(value) }), result);
+    }
+}
+
+test "suite constructs.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/constructs.lua",
+        "test/fixtures/checked_in_constructs.luac",
+        "fd4eeece596bf53ee3a8ed015960dd34f34abcc9991a332e3c4b83a374cb5514",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
 test "suite vararg.lua bytecode" {
     try runPinnedSuite(
         "../lualike/luascripts/test/vararg.lua",
@@ -2835,6 +3007,7 @@ fn testAbc(op: u32, a: u8, b: u8, c: u8) u32 {
 
 test {
     _ = @import("heap.zig");
+    _ = @import("../frontend/readonly.zig");
 }
 
 test "retained code uses the tracked heap without double accounting" {
