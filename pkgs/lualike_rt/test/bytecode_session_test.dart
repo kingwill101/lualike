@@ -13,6 +13,43 @@ void main() {
         .serializedBytes,
   );
 
+  test('preload modules execute once and preserve Lua require results', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'local n=0; local module={}; package.preload.example=function(name,data) assert(name=="example" and data==":preload:"); n=n+1; return module end; '
+          'local m,data=require("example"); return m==module and data==":preload:" and require("example")==module and select("#",require("example"))==1 and n==1',
+      'package.preload.empty=function() end; return require("empty")==true and package.loaded.empty==true',
+      'local marker={}; package.preload.assigned=function() package.loaded.assigned=marker end; return require("assigned")==marker',
+      'local n=0; package.preload.falsevalue=function() n=n+1; return false end; local m=require("falsevalue"); require("falsevalue"); return m==false and package.loaded.falsevalue==false and n==2',
+      'package.preload.text=function() return "persistent" end; require("text"); local s=require("text"); package.loaded.text=nil; return s=="persistent"',
+      'local marker={}; package.preload.broken=function() error(marker) end; local ok,e=pcall(require,"broken"); return not ok and e==marker and package.loaded.broken==nil',
+      'package.preload.recursive=function() return require("recursive") end; local ok,e=pcall(require,"recursive"); return not ok and e=="stack overflow"',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+  });
+
+  test('bitwise metamethods preserve order precedence and error objects', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'return not pcall(function() return "2" & 3 end)',
+      'local a,b; local t=setmetatable({}, {__band=function(x,y) a=x; b=y; return false end}); local r=5&t; return r==false and a==5 and b==t',
+      'local a,b; local t=setmetatable({}, {__bor=function(x,y) a=x; b=y; return nil end}); local r=t|5; return r==nil and a==t and b==5',
+      'local a,b; local t=setmetatable({}, {__shl=function(x,y) a=x; b=y; return 42 end}); return (t<<2)==42 and a==t and b==2',
+      'local a,b; local t=setmetatable({}, {__shl=function(x,y) a=x; b=y; return 42 end}); return (2<<t)==42 and a==2 and b==t',
+      'local a,b; local t=setmetatable({}, {__shr=function(x,y) a=x; b=y; return 42 end}); return (t >> -2)==42 and a==t and b==-2',
+      'local a,b; local t=setmetatable({}, {__bnot=function(x,y) a=x; b=y; return 42 end}); return (~t)==42 and a==t and b==t',
+      'local left=setmetatable({}, {__bxor=function() return 1 end}); local right=setmetatable({}, {__bxor=function() return 2 end}); return (left~right)==1 and ({}~right)==2',
+      'local marker={}; local t=setmetatable({}, {__band=function() error(marker) end}); local ok,e=pcall(function() return t&1 end); return not ok and e==marker',
+      'local t=setmetatable({}, {__metatable=false}); return getmetatable(t)==false and not pcall(setmetatable,t,{})',
+      'local mt=getmetatable(""); mt.__band=function() return 42 end; return ("2"&3)==42',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+  });
+
   test('native load compiles source into persistent bytecode closures', () {
     final session = NativeLuaSession();
     addTearDown(session.close);

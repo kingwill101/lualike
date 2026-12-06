@@ -6,6 +6,7 @@ pub fn Table(comptime Value: type) type {
         const Self = @This();
         allocator: std.mem.Allocator,
         budget: *usize,
+        metatable: ?*Self = null,
         entries: std.HashMapUnmanaged(Value, Value, KeyContext, 80) = .empty,
         const entry_cost = 2 * @sizeOf(Value);
 

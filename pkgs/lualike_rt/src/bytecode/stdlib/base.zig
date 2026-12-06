@@ -57,7 +57,26 @@ pub fn Library(comptime Core: type) type {
             if (args.len == 0 or args[0] != .string)
                 return Adapter.fail(ctx, null, "bad argument #1 to 'require' (string expected)");
             const value = (try ctx.environment.loadedModules()).get(args[0]);
-            if (Core.truthy(value)) return Adapter.one(ctx, value);
+            if (Core.truthy(value)) return Adapter.one(ctx, if (value == .string)
+                .{ .string = try ctx.allocator.dupe(u8, value.string) }
+            else
+                value);
+            const loader = (try ctx.environment.preloadModules()).get(args[0]);
+            if (loader != .nil) {
+                const data: Core.Constant = .{ .string = ":preload:" };
+                const returned = try ctx.callOne(loader, &.{ args[0], data });
+                const loaded = try ctx.environment.loadedModules();
+                if (returned != .nil) try loaded.set(args[0], returned);
+                if (loaded.get(args[0]) == .nil)
+                    try loaded.set(args[0], .{ .boolean = true });
+                const module = loaded.get(args[0]);
+                const owned = if (module == .string)
+                    Core.Constant{ .string = try ctx.allocator.dupe(u8, module.string) }
+                else
+                    module;
+                try ctx.output.appendSlice(ctx.environment.allocator, &.{ owned, data });
+                return ctx.output.items;
+            }
             const message = try std.fmt.allocPrint(ctx.allocator, "module '{s}' not found (native bytecode loaders are not installed)", .{args[0].string});
             defer ctx.allocator.free(message);
             return Adapter.fail(ctx, null, message);
@@ -127,6 +146,35 @@ pub fn Library(comptime Core: type) type {
             try args[0].table.set(args[1], args[2]);
             return Adapter.one(ctx, args[0]);
         }
+        fn rawGet(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len < 2 or args[0] != .table) return Adapter.fail(ctx, null, "table and key expected");
+            const value = args[0].table.get(args[1]);
+            return Adapter.one(ctx, if (value == .string)
+                .{ .string = try ctx.allocator.dupe(u8, value.string) }
+            else
+                value);
+        }
+        fn getMetatable(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0) return Adapter.fail(ctx, null, "value expected");
+            const table = Core.rawMetatable(ctx.environment, args[0]) orelse return Adapter.one(ctx, .nil);
+            const protected = table.get(.{ .string = "__metatable" });
+            const value: Core.Constant = if (protected != .nil) protected else .{ .table = table };
+            return Adapter.one(ctx, if (value == .string)
+                .{ .string = try ctx.allocator.dupe(u8, value.string) }
+            else
+                value);
+        }
+        fn setMetatable(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len < 2 or args[0] != .table or (args[1] != .table and args[1] != .nil))
+                return Adapter.fail(ctx, null, "table and metatable expected");
+            const table = args[0].table;
+            if (table.metatable) |old| {
+                if (old.get(.{ .string = "__metatable" }) != .nil)
+                    return Adapter.fail(ctx, null, "cannot change a protected metatable");
+            }
+            table.metatable = if (args[1] == .table) args[1].table else null;
+            return Adapter.one(ctx, args[0]);
+        }
         fn loadFailure(ctx: *Core.NativeContext, message: []const u8) ![]const Core.Constant {
             try ctx.output.appendSlice(ctx.environment.allocator, &.{
                 .nil, .{ .string = try ctx.allocator.dupe(u8, message) },
@@ -167,6 +215,9 @@ pub fn Library(comptime Core: type) type {
             return Adapter.one(ctx, .{ .function = closure });
         }
         pub fn install(env: *Core.Environment) !void {
+            try env.set("rawget", .{ .native = rawGet });
+            try env.set("getmetatable", .{ .native = getMetatable });
+            try env.set("setmetatable", .{ .native = setMetatable });
             try env.set("load", .{ .native = loadChunk });
             try env.set("tonumber", .{ .native = toNumber });
             try env.set("tostring", .{ .native = toString });

@@ -122,7 +122,8 @@ upvalue use a per-session environment that can also retain tables.
 Bytecode globals persist between bytecode calls but are separate from the source
 interpreter's globals. The initial bytecode base library provides `assert`,
 `type`, `select`, `error`, `pcall`, `print`, `tonumber`, `tostring`, `next`,
-`pairs`, `ipairs`, `rawset`, `require`, and bounded `load`, plus `_G` and
+`pairs`, `ipairs`, `rawget`, `rawset`, `getmetatable`, `setmetatable`, `require`,
+and bounded `load`, plus `_G` and
 `_VERSION`. Native calls use typed values
 directly, preserving exact integers and table/function identity. These functions
 share value-only rules with the existing native source-engine adapters; protected
@@ -130,12 +131,14 @@ call boundaries are managed by the VM. Type-name spelling has one shared mapping
 for both value representations and the legacy type-query ABI.
 
 Bytecode also supports numeric `BNOT`, `BAND`, `BOR`, `BXOR`, their constant
-forms, register-based `SHL`/`SHR`, and immediate `SHLI`/`SHRI`. Metamethod fallback
-remains unsupported. Printing and numeric concatenation share Zig-native number
+forms, register-based `SHL`/`SHR`, and immediate `SHLI`/`SHRI`. Bitwise operators
+dispatch table/string metamethods when numeric conversion fails, respecting
+left-before-right lookup and original operand order. Other metamethod families
+remain unsupported. Printing and numeric concatenation share Zig-native number
 formatting. `print` uses the session output callback, or the existing native
 runtime's stderr sink when no callback is installed, and returns no values.
 
-### Pinned Zig suite test
+### Pinned Zig suite tests
 
 From `pkgs/lualike_rt`, run:
 
@@ -175,8 +178,28 @@ The typed `math` and `string` modules remain partial implementations:
 binary string packing currently supports fixed-width numeric fields and
 padding, not variable strings/alignment directives; position captures in
 `gsub` are explicitly unsupported.
-`require` currently resolves cached modules through `package.loaded` only;
-filesystem, preload, and native module loaders remain unsupported.
+`require` resolves `package.loaded` and executes `package.preload` loaders as
+bytecode callbacks. Filesystem and native module loaders remain unsupported.
+
+`bitwise.lua` also reaches its final `OK`:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite bitwise.lua bytecode'
+```
+
+The test pins both `bitwise.lua` and its unchanged `bwcoercion.lua` dependency.
+It registers the dependency's compiled closure in `package.preload`; requiring
+it executes the real Lua helper to install string bitwise metamethods.
+Numeric strings are not special-cased in bitwise operators.
+From the repository root, regenerate these upstream Lua 5.5 fixtures with:
+
+```sh
+for name in bitwise bwcoercion; do
+  pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+    -o "pkgs/lualike_rt/test/fixtures/checked_in_$name.luac" \
+    "pkgs/lualike/luascripts/test/$name.lua"
+done
+```
 
 `load` accepts source or binary strings, enforces text/binary mode, and binds
 the supplied environment to the first upvalue. Text compilation currently
@@ -219,14 +242,14 @@ Captured locals share cells that close on block exit, return, tail call, or erro
 tables, functions, and byte strings), and closes only frames inside the protected
 boundary. Nested protected wrappers and tail calls do not recurse through the
 host stack. Contiguous protected wrappers have a limit of 128. Native-library
-callbacks such as `gsub` re-enter the VM synchronously with a separate limit
+callbacks such as `gsub`, preload loaders, and bitwise metamethods re-enter the VM synchronously with a separate limit
 of 16 native callback levels and share the outer instruction budget.
 The Dart API exposes only the first scalar return, not tables/functions or a
 multiple-result list. Execution-only callers can use `discardResult: true`.
 
 Other standard-library functions (including `xpcall`), full `load` compilation,
 named-vararg tables,
-metamethods, coroutines, and to-be-closed (`TBC`) variables remain unsupported.
+non-bitwise metamethods, coroutines, and to-be-closed (`TBC`) variables remain unsupported.
 Numeric `for` accepts
 numeric operands, not numeric-string coercions yet. String comparisons use byte
 ordering (the default C locale), not locale-aware collation.

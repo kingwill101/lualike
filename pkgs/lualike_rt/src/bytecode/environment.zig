@@ -7,6 +7,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         allocator: std.mem.Allocator,
         globals: ?*TableType = null,
         loaded_modules: ?*TableType = null,
+        preloaded_modules: ?*TableType = null,
+        string_metatable: ?*TableType = null,
         tables: std.ArrayList(*TableType) = .empty,
         table_budget: usize = 16 * 1024 * 1024,
         functions: std.ArrayList(*Function) = .empty,
@@ -75,11 +77,19 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         pub fn loadedModules(self: *Self) !*TableType {
             if (self.loaded_modules) |table| return table;
             const loaded = try self.newTable();
+            const preload = try self.newTable();
             const package = try self.newTable();
             try package.set(.{ .string = "loaded" }, .{ .table = loaded });
+            try package.set(.{ .string = "preload" }, .{ .table = preload });
             try self.set("package", .{ .table = package });
             self.loaded_modules = loaded;
+            self.preloaded_modules = preload;
             return loaded;
+        }
+
+        pub fn preloadModules(self: *Self) !*TableType {
+            _ = try self.loadedModules();
+            return self.preloaded_modules.?;
         }
 
         pub fn registerModule(self: *Self, name: []const u8, table: *TableType) !void {

@@ -340,6 +340,9 @@ pub fn Library(comptime Core: type) type {
             inline for (.{ "sub", "rep", "byte", "char", "find", "format", "gsub", "pack", "unpack", "packsize" }) |name|
                 try table.set(.{ .string = name }, .{ .native = @field(@This(), name) });
             try env.registerModule("string", table);
+            const metatable = try env.newTable();
+            try metatable.set(.{ .string = "__index" }, .{ .table = table });
+            env.string_metatable = metatable;
         }
     };
 }

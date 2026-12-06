@@ -464,6 +464,14 @@ pub fn openLibraries(environment: *Environment) !void {
     environment.builtins_installed = true;
 }
 
+pub fn rawMetatable(environment: *Environment, value: Constant) ?*Table {
+    return switch (value) {
+        .table => |table| table.metatable,
+        .string => environment.string_metatable,
+        else => null,
+    };
+}
+
 pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype, environment: ?*Environment) !?Constant {
     return executePreparedBudget(allocator, prepared, environment, null, 0);
 }
@@ -658,7 +666,12 @@ const Execution = struct {
                     }
                 },
                 opcode_not => registers[a] = .{ .boolean = !truthy(try readRegister(registers, b)) },
-                opcode_bnot => registers[a] = .{ .integer = ~try self.bitwiseOperand(frame, pc, b) },
+                opcode_bnot => {
+                    const value = try readRegister(registers, b);
+                    const integer: ?i64 = bitwiseInteger(value) catch null;
+                    registers[a] = if (integer) |n| .{ .integer = ~n } else (try self.bitwiseMetamethod("__bnot", value, value)) orelse
+                        .{ .integer = ~try self.bitwiseOperand(frame, pc, b) };
+                },
                 opcode_unm => {
                     const value = try readRegister(registers, b);
                     registers[a] = switch (value) {
@@ -812,13 +825,18 @@ const Execution = struct {
                     pc += 1; // validated numeric MMBINI companion
                 },
                 opcode_shl_i, opcode_shr_i => {
-                    const operand = try self.bitwiseOperand(frame, pc, b);
+                    const value = try readRegister(registers, b);
+                    const operand: ?i64 = bitwiseInteger(value) catch null;
                     const immediate: i64 = @as(i64, @intCast(c)) - 127;
                     // Unlike SHRI, SHLI puts the immediate on the left.
-                    registers[a] = .{ .integer = if (op == opcode_shl_i)
-                        bitwise(opcode_shl, immediate, operand)
-                    else
-                        bitwise(opcode_shr, operand, immediate) };
+                    if (operand) |n| {
+                        registers[a] = .{ .integer = if (op == opcode_shl_i)
+                            bitwise(opcode_shl, immediate, n)
+                        else
+                            bitwise(opcode_shr, n, immediate) };
+                    } else {
+                        registers[a] = try self.bitwiseCompanion(frame, pc, b, null);
+                    }
                     pc += 1;
                 },
                 opcode_add_k...opcode_idiv_k, opcode_add...opcode_idiv => {
@@ -843,9 +861,14 @@ const Execution = struct {
                     pc += 1; // validated numeric MMBIN or MMBINK companion
                 },
                 opcode_band_k...opcode_bxor_k, opcode_band...opcode_shr => {
-                    const left = try self.bitwiseOperand(frame, pc, b);
-                    const right = if (op <= opcode_bxor_k) try bitwiseInteger(proto.constants[c]) else try self.bitwiseOperand(frame, pc, c);
-                    registers[a] = .{ .integer = bitwise(op, left, right) };
+                    const left_value = try readRegister(registers, b);
+                    const right_value = if (op <= opcode_bxor_k) proto.constants[c] else try readRegister(registers, c);
+                    const left: ?i64 = bitwiseInteger(left_value) catch null;
+                    const right: ?i64 = bitwiseInteger(right_value) catch null;
+                    registers[a] = if (left != null and right != null)
+                        .{ .integer = bitwise(op, left.?, right.?) }
+                    else
+                        try self.bitwiseCompanion(frame, pc, b, if (op <= opcode_bxor_k) null else c);
                     pc += 1;
                 },
                 opcode_return, opcode_return0, opcode_return1 => {
@@ -874,6 +897,45 @@ const Execution = struct {
         expected: ?usize,
         tail: bool,
     };
+
+    fn bitwiseMetamethod(self: *Execution, name: []const u8, left: Constant, right: Constant) anyerror!?Constant {
+        for ([_]Constant{ left, right }) |operand| {
+            const table = rawMetatable(self.env, operand) orelse continue;
+            const method = table.get(.{ .string = name });
+            if (method != .nil) return try self.invokeOne(method, &.{ left, right });
+        }
+        return null;
+    }
+
+    fn bitwiseCompanion(self: *Execution, frame: *Frame, pc: usize, register: usize, right_register: ?usize) anyerror!Constant {
+        const proto = frame.function.prototype;
+        const word = proto.code[pc + 1]; // Validated together with the operation.
+        const kind = field(word, 0, 7);
+        const event = field(word, 24, 8);
+        var left = try readRegister(frame.registers.items, field(word, 7, 8));
+        var right: Constant = switch (kind) {
+            opcode_mm_bin => try readRegister(frame.registers.items, field(word, 16, 8)),
+            opcode_mm_bin_k => proto.constants[field(word, 16, 8)],
+            opcode_mm_bin_i => .{ .integer = @as(i64, @intCast(field(word, 16, 8))) - 127 },
+            else => unreachable,
+        };
+        const original_right = right;
+        if (field(word, 15, 1) != 0) std.mem.swap(Constant, &left, &right);
+        const name: []const u8 = switch (event) {
+            13 => "__band",
+            14 => "__bor",
+            15 => "__bxor",
+            16 => "__shl",
+            17 => "__shr",
+            else => unreachable,
+        };
+        if (try self.bitwiseMetamethod(name, left, right)) |result| return result;
+        // Preserve precise conversion errors (and register provenance) when no
+        // metamethod is installed. Numeric strings are not a built-in shortcut.
+        _ = try self.bitwiseOperand(frame, pc, register);
+        if (right_register) |reg| _ = try self.bitwiseOperand(frame, pc, reg) else _ = try bitwiseInteger(original_right);
+        return error.BitwiseTypeError;
+    }
 
     fn bitwiseOperand(self: *Execution, frame: *Frame, pc: usize, register: usize) !i64 {
         return bitwiseInteger(try readRegister(frame.registers.items, register)) catch |err| {
@@ -1016,7 +1078,7 @@ const Execution = struct {
             frame.protected_prefixes = 0;
             return finishFrame(self.env.allocator, self.env, self.stack, self.pool, self.protected_output, self.transfer, values);
         }
-        if (@import("builtin").is_test) {
+        if (@import("builtin").is_test and self.native_depth == 0) {
             for (self.stack.items) |frame| {
                 std.debug.print("Uncaught {s}: PC {d}, parameters={d}\n", .{ @errorName(err), frame.pc, frame.function.prototype.parameter_count });
                 for (frame.registers.items[0..frame.function.prototype.parameter_count]) |slot| {
@@ -2027,6 +2089,7 @@ test "suite api.lua bytecode" {
         "test/fixtures/checked_in_api.luac",
         "1601abc0d700cba2240c123afd513c2bb638e378b7cf11470edbbac8291efce0",
         .{ .exact = "\n >>> testC not active: skipping API tests <<<\n\n" },
+        &.{},
     );
 }
 
@@ -2036,32 +2099,40 @@ test "suite math.lua bytecode" {
         "test/fixtures/checked_in_math.luac",
         "24b1e2a94ab2e5f70d1fca0820e0c2746deca27d7e1a6152499b033de1b463b1",
         .{ .suffix = "OK\n" },
+        &.{},
     );
 }
+
+test "suite bitwise.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/bitwise.lua",
+        "test/fixtures/checked_in_bitwise.luac",
+        "ea36f2c261483e85a65dffe41b0674fb92869a6372ac744ed7fea8304e6a8a19",
+        .{ .suffix = "OK\n" },
+        &.{.{
+            .name = "bwcoercion",
+            .source_path = "../lualike/luascripts/test/bwcoercion.lua",
+            .chunk_path = "test/fixtures/checked_in_bwcoercion.luac",
+            .source_hash = "e74cea2bb42125daca7f5536df31bb2684b74ffcbeb3b1198e31cc257aa659f6",
+        }},
+    );
+}
+
+const PinnedModule = struct {
+    name: []const u8,
+    source_path: []const u8,
+    chunk_path: []const u8,
+    source_hash: []const u8,
+};
 
 fn runPinnedSuite(
     source_path: []const u8,
     chunk_path: []const u8,
     source_hash: []const u8,
     expected: union(enum) { exact: []const u8, suffix: []const u8 },
+    dependencies: []const PinnedModule,
 ) !void {
-    const source = try std.Io.Dir.cwd().readFileAlloc(
-        std.testing.io,
-        source_path,
-        std.testing.allocator,
-        .limited(max_chunk_bytes),
-    );
-    defer std.testing.allocator.free(source);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
-    const actual = std.fmt.bytesToHex(digest, .lower);
-    try std.testing.expectEqualStrings(source_hash, &actual);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(
-        std.testing.io,
-        chunk_path,
-        std.testing.allocator,
-        .limited(max_chunk_bytes),
-    );
+    const bytes = try readPinnedChunk(source_path, chunk_path, source_hash);
     defer std.testing.allocator.free(bytes);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2073,6 +2144,23 @@ fn runPinnedSuite(
     try openLibraries(&environment);
     try environment.set("_soft", .{ .boolean = true });
     try environment.set("_port", .{ .boolean = true });
+    for (dependencies) |dependency| {
+        const module_bytes = try readPinnedChunk(dependency.source_path, dependency.chunk_path, dependency.source_hash);
+        defer std.testing.allocator.free(module_bytes);
+        var results: std.ArrayList(Constant) = .empty;
+        defer results.deinit(std.testing.allocator);
+        var ctx: NativeContext = .{
+            .environment = &environment,
+            .allocator = arena.allocator(),
+            .output = &results,
+        };
+        const load = (try environment.globalTable()).get(.{ .string = "load" }).native;
+        const loaded = try load(&ctx, &.{
+            .{ .string = module_bytes }, .{ .string = dependency.source_path }, .{ .string = "b" },
+        });
+        try std.testing.expect(loaded.len == 1 and loaded[0] == .function);
+        try (try environment.preloadModules()).set(.{ .string = dependency.name }, loaded[0]);
+    }
     const prototype = try parse(arena.allocator(), bytes);
     const result = executeWithEnvironment(arena.allocator(), prototype, &environment) catch |err| {
         std.debug.print("Suite output before failure:\n{s}\n", .{output.bytes.items});
@@ -2087,6 +2175,26 @@ fn runPinnedSuite(
         .exact => |text| try std.testing.expectEqualStrings(text, output.bytes.items),
         .suffix => |text| try std.testing.expect(std.mem.endsWith(u8, output.bytes.items, text)),
     }
+}
+
+fn readPinnedChunk(source_path: []const u8, chunk_path: []const u8, source_hash: []const u8) ![]u8 {
+    const source = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        source_path,
+        std.testing.allocator,
+        .limited(max_chunk_bytes),
+    );
+    defer std.testing.allocator.free(source);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
+    const actual = std.fmt.bytesToHex(digest, .lower);
+    try std.testing.expectEqualStrings(source_hash, &actual);
+    return std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        chunk_path,
+        std.testing.allocator,
+        .limited(max_chunk_bytes),
+    );
 }
 
 test "immediate shifts preserve operand order and companion semantics" {
@@ -2110,6 +2218,45 @@ test "immediate shifts preserve operand order and companion semantics" {
         try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = case.result }), try execute(std.testing.allocator, testPrototype(&code, &constants, 1)));
         code[2] ^= 1 << 24; // Wrong metamethod event must not be silently skipped.
         try std.testing.expectError(error.InvalidArithmeticCompanion, execute(std.testing.allocator, testPrototype(&code, &constants, 1)));
+    }
+}
+
+test "immediate metamethod calls use original operands and direction" {
+    const Check = struct {
+        fn invoke(ctx: *NativeContext, args: []const Constant) anyerror![]const Constant {
+            const globals = try ctx.environment.globalTable();
+            try std.testing.expectEqual(@as(usize, 2), args.len);
+            try std.testing.expectEqualDeep(globals.get(.{ .string = "left" }), args[0]);
+            try std.testing.expectEqualDeep(globals.get(.{ .string = "right" }), args[1]);
+            try ctx.output.append(ctx.environment.allocator, .{ .boolean = true });
+            return ctx.output.items;
+        }
+    };
+    const Case = struct { op: u32, immediate: i32, companion: i32, event: u32, flipped: bool };
+    for ([_]Case{
+        .{ .op = opcode_shl_i, .immediate = 2, .companion = 2, .event = 16, .flipped = true },
+        .{ .op = opcode_shr_i, .immediate = -2, .companion = 2, .event = 16, .flipped = false },
+        .{ .op = opcode_shr_i, .immediate = -2, .companion = -2, .event = 17, .flipped = false },
+    }) |case| {
+        var env: Environment = .{ .allocator = std.testing.allocator };
+        defer env.deinit();
+        const table = try env.newTable();
+        const meta = try env.newTable();
+        table.metatable = meta;
+        try meta.set(.{ .string = if (case.event == 16) "__shl" else "__shr" }, .{ .native = Check.invoke });
+        const object: Constant = .{ .table = table };
+        const immediate: Constant = .{ .integer = case.companion };
+        try env.set("left", if (case.flipped) immediate else object);
+        try env.set("right", if (case.flipped) object else immediate);
+        var constants = [_]Constant{object};
+        const code = [_]u32{
+            opcode_load_k,
+            case.op | (@as(u32, @intCast(case.immediate + 127)) << 24),
+            opcode_mm_bin_i | (@as(u32, @intCast(case.companion + 127)) << 16) |
+                (case.event << 24) | (@as(u32, @intFromBool(case.flipped)) << 15),
+            opcode_return1 | (2 << 16),
+        };
+        try std.testing.expectEqualDeep(@as(?Constant, .{ .boolean = true }), try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &constants, 1), &env));
     }
 }
 
