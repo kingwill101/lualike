@@ -47,6 +47,10 @@ pub fn Library(comptime Core: type) type {
         fn printValues(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             for (args, 0..) |value, index| {
                 if (index != 0) try ctx.environment.writeOutput("\t");
+                if (Core.metamethod(ctx.environment, value, "__tostring") != .nil) {
+                    try ctx.environment.writeOutput((try ctx.toString(value)).string);
+                    continue;
+                }
                 var buffer: [64]u8 = undefined;
                 try ctx.environment.writeOutput(try Core.valueText(&buffer, value));
             }
@@ -121,10 +125,20 @@ pub fn Library(comptime Core: type) type {
         }
         fn toString(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0) return Adapter.fail(ctx, null, "value expected");
-            if (args[0] == .string) return Adapter.one(ctx, args[0]);
-            var buffer: [64]u8 = undefined;
-            const text = try Core.valueText(&buffer, args[0]);
-            return Adapter.one(ctx, .{ .string = try ctx.allocator.dupe(u8, text) });
+            return Adapter.one(ctx, try ctx.toString(args[0]));
+        }
+        fn rawLen(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0) return Adapter.fail(ctx, null, "table or string expected");
+            const length: i64 = switch (args[0]) {
+                .string => |text| @intCast(text.len),
+                .table => |table| table.length(),
+                else => return Adapter.fail(ctx, null, "table or string expected"),
+            };
+            return Adapter.one(ctx, .{ .integer = length });
+        }
+        fn rawEqual(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len < 2) return Adapter.fail(ctx, null, "two values expected");
+            return Adapter.one(ctx, .{ .boolean = Core.rawEqual(args[0], args[1]) });
         }
         fn nextValue(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0 or args[0] != .table) return Adapter.fail(ctx, null, "table expected");
@@ -234,6 +248,8 @@ pub fn Library(comptime Core: type) type {
         }
         pub fn install(env: *Core.Environment) !void {
             try env.set("rawget", .{ .native = rawGet });
+            try env.set("rawlen", .{ .native = rawLen });
+            try env.set("rawequal", .{ .native = rawEqual });
             try env.set("getmetatable", .{ .native = getMetatable });
             try env.set("setmetatable", .{ .native = setMetatable });
             try env.set("load", .{ .native = loadChunk });

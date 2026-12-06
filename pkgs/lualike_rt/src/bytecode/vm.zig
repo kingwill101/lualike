@@ -155,10 +155,12 @@ pub const Constant = union(enum) {
     string: []const u8,
     table: *Table,
     function: *Closure,
+    userdata: *Userdata,
     native: NativeFunction,
     /// Opaque, non-owning identity for a VM object such as an upvalue cell.
     light_userdata: usize,
 };
+pub const Userdata = @import("userdata.zig").FileUserdata(Table);
 
 /// Synchronous typed native calls. Results may borrow arguments, static storage,
 /// context.output, or context.allocator, never the native function's stack.
@@ -209,6 +211,20 @@ pub const NativeContext = struct {
     pub fn collect(self: *NativeContext) !void {
         const execution = self.execution orelse return error.CollectionRequiresVm;
         try execution.collect();
+    }
+
+    pub fn toString(self: *NativeContext, value: Constant) !Constant {
+        if (rawMetatable(self.environment, value)) |meta| {
+            const method = meta.get(.{ .string = "__tostring" });
+            if (method != .nil) {
+                const result = try self.callOne(method, &.{value});
+                if (result != .string) return error.InvalidToStringResult;
+                return result;
+            }
+        }
+        if (value == .string) return value;
+        var buffer: [64]u8 = undefined;
+        return .{ .string = try self.allocator.dupe(u8, try valueText(&buffer, value)) };
     }
 };
 
@@ -573,14 +589,29 @@ pub fn openLibraries(environment: *Environment) !void {
     try @import("stdlib/utf8.zig").Library(@This()).install(environment);
     try @import("stdlib/table.zig").Library(@This()).install(environment);
     try @import("stdlib/debug.zig").Library(@This()).install(environment);
+    try @import("stdlib/io.zig").Library(@This()).install(environment);
     environment.builtins_installed = true;
+}
+
+pub fn metamethod(environment: *Environment, value: Constant, name: []const u8) Constant {
+    const meta = rawMetatable(environment, value) orelse return .nil;
+    return meta.get(.{ .string = name });
+}
+
+pub fn rawEqual(left: Constant, right: Constant) bool {
+    return comparison(opcode_eq, left, right) catch unreachable;
 }
 
 pub fn rawMetatable(environment: *Environment, value: Constant) ?*Table {
     return switch (value) {
         .table => |table| table.metatable,
+        .userdata => |userdata| userdata.metatable,
         .string => environment.string_metatable,
-        else => null,
+        .integer, .number => environment.number_metatable,
+        .boolean => environment.boolean_metatable,
+        .nil => environment.nil_metatable,
+        .function, .native => environment.function_metatable,
+        .light_userdata => environment.light_userdata_metatable,
     };
 }
 
@@ -887,17 +918,22 @@ const Execution = struct {
                 opcode_bnot => {
                     const value = try readRegister(registers, b);
                     const integer: ?i64 = bitwiseInteger(value) catch null;
-                    registers[a] = if (integer) |n| .{ .integer = ~n } else (try self.bitwiseMetamethod("__bnot", value, value)) orelse
+                    registers[a] = if (integer) |n| .{ .integer = ~n } else (try self.binaryMetamethod("__bnot", value, value)) orelse
                         .{ .integer = ~try self.bitwiseOperand(frame, pc, b) };
                 },
                 opcode_unm => {
                     const value = try readRegister(registers, b);
-                    registers[a] = switch (value) {
+                    const result: Constant = switch (value) {
                         .integer => |n| .{ .integer = 0 -% n },
                         .number => |n| .{ .number = -n },
-                        .string => .{ .number = -try numericFloat(value) },
-                        else => return error.ArithmeticTypeError,
+                        else => (try self.binaryMetamethod("__unm", value, value)) orelse
+                            switch (try arithmeticNumber(value)) {
+                                .integer => |n| .{ .integer = 0 -% n },
+                                .number => |n| .{ .number = -n },
+                                else => unreachable,
+                            },
                     };
+                    registers[a] = result;
                 },
                 opcode_new_table => {
                     registers[a] = .{ .table = try env.newTable() };
@@ -915,14 +951,14 @@ const Execution = struct {
                     registers[a] = value;
                 },
                 opcode_set_table, opcode_set_i, opcode_set_field => {
-                    const table = try requireTable(try readRegister(registers, a));
+                    const receiver = try readRegister(registers, a);
                     const key: Constant = switch (op) {
                         opcode_set_table => try readRegister(registers, b),
                         opcode_set_i => .{ .integer = @intCast(b) },
                         else => proto.constants[b],
                     };
                     const value = if (k) proto.constants[c] else try readRegister(registers, c);
-                    try table.set(key, value);
+                    try self.setIndex(receiver, key, value);
                 },
                 opcode_set_list => {
                     const table = try requireTable(try readRegister(registers, a));
@@ -938,23 +974,24 @@ const Execution = struct {
                 },
                 opcode_len => {
                     const value = try readRegister(registers, b);
-                    registers[a] = .{ .integer = switch (value) {
-                        .string => |s| @intCast(s.len),
-                        .table => |t| t.length(),
+                    const result: Constant = if (value == .string) .{ .integer = @intCast(value.string.len) } else (try self.binaryMetamethod("__len", value, value)) orelse switch (value) {
+                        .table => |t| .{ .integer = t.length() },
                         else => return error.LengthTypeError,
-                    } };
+                    };
+                    registers[a] = result;
                 },
                 opcode_concat => {
-                    registers[a] = try concatenate(allocator, registers[a .. a + b], &self.string_budget);
+                    const result = try self.concat(registers[a .. a + b]);
+                    registers[a] = result;
                 },
                 opcode_get_tab_up => {
                     const receiver = try frame.function.upvalues[b].get();
                     registers[a] = try copyRead(allocator, try self.getIndex(receiver, proto.constants[c]), &self.string_budget);
                 },
                 opcode_set_tab_up => {
-                    const table = try requireTable(try frame.function.upvalues[a].get());
+                    const receiver = try frame.function.upvalues[a].get();
                     const value = if (k) proto.constants[c] else try readRegister(registers, c);
-                    try table.set(proto.constants[b], value);
+                    try self.setIndex(receiver, proto.constants[b], value);
                 },
                 opcode_jmp => {
                     frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len);
@@ -968,10 +1005,10 @@ const Execution = struct {
                         const right: Constant = if (op == opcode_eq_k)
                             proto.constants[b]
                         else if (op >= opcode_eq_i)
-                            .{ .integer = @as(i64, @intCast(b)) - 127 }
+                            (if (c != 0) .{ .number = @floatFromInt(@as(i64, @intCast(b)) - 127) } else .{ .integer = @as(i64, @intCast(b)) - 127 })
                         else
                             try readRegister(registers, b);
-                        break :blk try comparison(op, left, right);
+                        break :blk try self.compare(op, left, right);
                     };
                     if (condition != k) {
                         pc += 1;
@@ -1041,12 +1078,13 @@ const Execution = struct {
                 opcode_add_i => {
                     if (b >= registers.len) return error.InvalidRegister;
                     const immediate = @as(i32, @intCast(c)) - 127;
-                    registers[a] = switch (try readRegister(registers, b)) {
+                    const value = try readRegister(registers, b);
+                    const result: Constant = switch (value) {
                         .integer => |v| .{ .integer = v +% immediate },
                         .number => |v| .{ .number = v + @as(f64, @floatFromInt(immediate)) },
-                        .string => |s| .{ .number = try numericFloat(.{ .string = s }) + @as(f64, @floatFromInt(immediate)) },
-                        else => return error.ArithmeticTypeError,
+                        else => try self.arithmeticCompanion(frame, pc),
                     };
+                    registers[a] = result;
                     pc += 1; // validated numeric MMBINI companion
                 },
                 opcode_shl_i, opcode_shr_i => {
@@ -1077,12 +1115,15 @@ const Execution = struct {
                     const left = try readRegister(registers, b);
                     // Division and power always return floats, even for two integers.
                     // Read both operands before writing: A may alias B or C.
-                    registers[a] = if (left == .integer and rhs == .integer and
+                    const result: Constant = if (left == .integer and rhs == .integer and
                         op != opcode_div and op != opcode_div_k and
                         op != opcode_pow and op != opcode_pow_k)
                         .{ .integer = try integerArithmetic(op, left.integer, rhs.integer) }
+                    else if ((left == .integer or left == .number) and (rhs == .integer or rhs == .number))
+                        .{ .number = floatArithmetic(op, try numericFloat(left), try numericFloat(rhs)) }
                     else
-                        .{ .number = floatArithmetic(op, try numericFloat(left), try numericFloat(rhs)) };
+                        try self.arithmeticCompanion(frame, pc);
+                    registers[a] = result;
                     pc += 1; // validated numeric MMBIN or MMBINK companion
                 },
                 opcode_band_k...opcode_bxor_k, opcode_band...opcode_shr => {
@@ -1146,10 +1187,28 @@ const Execution = struct {
         return error.IndexChainLimit;
     }
 
-    fn bitwiseMetamethod(self: *Execution, name: []const u8, left: Constant, right: Constant) anyerror!?Constant {
+    fn setIndex(self: *Execution, receiver: Constant, key: Constant, value: Constant) anyerror!void {
+        var object = receiver;
+        for (0..128) |_| {
+            if (object == .table and object.table.get(key) != .nil)
+                return object.table.set(key, value);
+            const method = metamethod(self.env, object, "__newindex");
+            if (method == .nil) {
+                if (object == .table) return object.table.set(key, value);
+                return error.TableTypeError;
+            }
+            if (method == .function or method == .native) {
+                _ = try self.invokeOne(method, &.{ object, key, value });
+                return;
+            }
+            object = method;
+        }
+        return error.NewIndexChainLimit;
+    }
+
+    fn binaryMetamethod(self: *Execution, name: []const u8, left: Constant, right: Constant) anyerror!?Constant {
         for ([_]Constant{ left, right }) |operand| {
-            const table = rawMetatable(self.env, operand) orelse continue;
-            const method = table.get(.{ .string = name });
+            const method = metamethod(self.env, operand, name);
             if (method != .nil) return try self.invokeOne(method, &.{ left, right });
         }
         return null;
@@ -1177,12 +1236,89 @@ const Execution = struct {
             17 => "__shr",
             else => unreachable,
         };
-        if (try self.bitwiseMetamethod(name, left, right)) |result| return result;
+        if (try self.binaryMetamethod(name, left, right)) |result| return result;
         // Preserve precise conversion errors (and register provenance) when no
         // metamethod is installed. Numeric strings are not a built-in shortcut.
         _ = try self.bitwiseOperand(frame, pc, register);
         if (right_register) |reg| _ = try self.bitwiseOperand(frame, pc, reg) else _ = try bitwiseInteger(original_right);
         return error.BitwiseTypeError;
+    }
+
+    fn arithmeticCompanion(self: *Execution, frame: *Frame, pc: usize) anyerror!Constant {
+        const proto = frame.function.prototype;
+        const word = proto.code[pc + 1];
+        const kind = field(word, 0, 7);
+        const event = field(word, 24, 8);
+        var left = try readRegister(frame.registers.items, field(word, 7, 8));
+        var right: Constant = switch (kind) {
+            opcode_mm_bin => try readRegister(frame.registers.items, field(word, 16, 8)),
+            opcode_mm_bin_k => proto.constants[field(word, 16, 8)],
+            opcode_mm_bin_i => .{ .integer = @as(i64, @intCast(field(word, 16, 8))) - 127 },
+            else => unreachable,
+        };
+        if (field(word, 15, 1) != 0) std.mem.swap(Constant, &left, &right);
+        const names = [_][]const u8{ "__add", "__sub", "__mul", "__mod", "__pow", "__div", "__idiv" };
+        if (try self.binaryMetamethod(names[event - 6], left, right)) |result| return result;
+        // Preserve numeric-string coercion after explicit metamethod lookup.
+        const op: u32 = opcode_add + event - 6;
+        const l = try arithmeticNumber(left);
+        const r = try arithmeticNumber(right);
+        return if (l == .integer and r == .integer and op != opcode_div and op != opcode_pow)
+            .{ .integer = try integerArithmetic(op, l.integer, r.integer) }
+        else
+            .{ .number = floatArithmetic(op, try numericFloat(l), try numericFloat(r)) };
+    }
+
+    fn compare(self: *Execution, op: u32, left: Constant, right: Constant) anyerror!bool {
+        if (op == opcode_eq or op == opcode_eq_k or op == opcode_eq_i) {
+            if (try comparison(op, left, right)) return true;
+            if (op != opcode_eq or std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            if (left != .table and left != .userdata) return false;
+            if (try self.binaryMetamethod("__eq", left, right)) |value| return truthy(value);
+            return false;
+        }
+        if ((left == .string and right == .string) or
+            ((left == .integer or left == .number) and (right == .integer or right == .number)))
+            return comparison(op, left, right);
+        const reversed = op == opcode_gt_i or op == opcode_ge_i;
+        const name: []const u8 = if (op == opcode_le or op == opcode_le_i or op == opcode_ge_i) "__le" else "__lt";
+        if (try self.binaryMetamethod(name, if (reversed) right else left, if (reversed) left else right)) |value|
+            return truthy(value);
+        return error.ComparisonTypeError;
+    }
+
+    fn concat(self: *Execution, registers: []const ?Constant) anyerror!Constant {
+        var all_primitive = true;
+        for (registers) |slot| {
+            const value = slot orelse return error.UninitializedRegister;
+            if (value != .string and value != .integer and value != .number) all_primitive = false;
+        }
+        if (all_primitive) return concatenate(self.allocator, registers, &self.string_budget);
+        var result = registers[registers.len - 1].?;
+        var index = registers.len - 1;
+        while (index != 0) {
+            index -= 1;
+            const left = registers[index].?;
+            if ((left == .string or left == .integer or left == .number) and
+                (result == .string or result == .integer or result == .number))
+            {
+                // Join the whole primitive run once, just as on the fast path.
+                // Pairwise rebuilding would turn a long mixed concat quadratic.
+                var start = index;
+                while (start > 0) {
+                    const preceding = registers[start - 1].?;
+                    if (preceding != .string and preceding != .integer and preceding != .number) break;
+                    start -= 1;
+                }
+                var operands: [255]?Constant = undefined;
+                const count = index - start + 1;
+                @memcpy(operands[0..count], registers[start .. index + 1]);
+                operands[count] = result;
+                result = try concatenate(self.allocator, operands[0 .. count + 1], &self.string_budget);
+                index = start;
+            } else result = (try self.binaryMetamethod("__concat", left, result)) orelse return error.ConcatTypeError;
+        }
+        return result;
     }
 
     fn bitwiseOperand(self: *Execution, frame: *Frame, pc: usize, register: usize) !i64 {
@@ -1228,7 +1364,19 @@ const Execution = struct {
         var prefixes: usize = 0;
         // pcall(pcall, ...) creates nested boundaries without recursive native
         // calls. Every wrapper removes one argument, so this loop is bounded.
-        while (callee == .native and callee.native == protectedCall) {
+        var call_chain: usize = 0;
+        while (true) {
+            if (callee != .function and callee != .native) {
+                const method = metamethod(self.env, callee, "__call");
+                if (method == .nil) break;
+                if (call_chain >= 128) return self.callFailure(site, prefixes, error.CallDepthExceeded);
+                call_chain += 1;
+                if (self.transfer.items.len >= max_values) return self.callFailure(site, prefixes, error.ArgumentLimitExceeded);
+                self.transfer.insert(heap, 0, callee) catch |err| return self.callFailure(site, prefixes, err);
+                callee = method;
+                continue;
+            }
+            if (callee != .native or callee.native != protectedCall) break;
             if (self.transfer.items.len == 0) {
                 self.env.setError(.{ .string = "bad argument #1 to 'pcall' (value expected)" }) catch |err|
                     return self.callFailure(site, prefixes, err);
@@ -1356,6 +1504,7 @@ fn runtimeErrorMessage(err: anyerror) []const u8 {
         error.NotInteger => "number has no integer representation",
         error.TableTypeError => "attempt to index a non-table value",
         error.IndexChainLimit => "'__index' chain too long; possible loop",
+        error.NewIndexChainLimit => "'__newindex' chain too long; possible loop",
         error.LengthTypeError => "attempt to get length of an unsupported value",
         error.NilTableKey => "table index is nil",
         error.NaNTableKey => "table index is NaN",
@@ -1367,7 +1516,7 @@ fn runtimeErrorMessage(err: anyerror) []const u8 {
 
 fn rootResult(value: ?Constant, environment: ?*Environment) !?Constant {
     if (value) |result| {
-        if (environment == null and (result == .table or result == .function))
+        if (environment == null and (result == .table or result == .function or result == .userdata))
             return error.MissingEnvironment;
     }
     return value;
@@ -1847,6 +1996,7 @@ pub fn valueText(buffer: []u8, value: Constant) ![]const u8 {
         .table => |p| std.fmt.bufPrint(buffer, "table: 0x{x}", .{@intFromPtr(p)}),
         .function => |p| std.fmt.bufPrint(buffer, "function: 0x{x}", .{@intFromPtr(p)}),
         .native => |p| std.fmt.bufPrint(buffer, "function: 0x{x}", .{@intFromPtr(p)}),
+        .userdata => |p| std.fmt.bufPrint(buffer, "file: 0x{x}", .{@intFromPtr(p)}),
         .light_userdata => |p| std.fmt.bufPrint(buffer, "userdata: 0x{x}", .{p}),
     };
 }
@@ -1931,6 +2081,7 @@ fn comparison(op: u32, left: Constant, right: Constant) !bool {
             .string => |s| std.mem.eql(u8, s, right.string),
             .table => |t| t == right.table,
             .function => |f| f == right.function,
+            .userdata => |p| p == right.userdata,
             .native => |f| f == right.native,
             .light_userdata => |p| p == right.light_userdata,
             else => false,
@@ -2089,6 +2240,17 @@ fn metamethodEvent(op: u32) u32 {
 }
 
 /// Only numeric loads/arithmetic pass validation in this execution slice.
+fn arithmeticNumber(value: Constant) !Constant {
+    return switch (value) {
+        .integer, .number => value,
+        .string => |text| switch (@import("../shared/base_operations.zig").parseNumber(text) catch return error.ArithmeticTypeError) {
+            .integer => |n| .{ .integer = n },
+            .number => |n| .{ .number = n },
+        },
+        else => error.ArithmeticTypeError,
+    };
+}
+
 fn numericFloat(value: Constant) !f64 {
     return switch (value) {
         .integer => |integer| @floatFromInt(integer),
@@ -2513,6 +2675,53 @@ test "NOT preserves aliased nonboolean operands before writing its result" {
     }
 }
 
+test "userdata equality dispatch keeps operands live during collection" {
+    const Callback = struct {
+        fn equal(ctx: *NativeContext, args: []const Constant) anyerror![]const Constant {
+            try ctx.collect();
+            try std.testing.expect(args[0] == .userdata and args[1] == .userdata);
+            try std.testing.expect(args[0].userdata != args[1].userdata);
+            try std.testing.expectEqual(std.Io.File.stdin().handle, args[0].userdata.file.handle);
+            try ctx.output.append(ctx.environment.heap(), .{ .boolean = true });
+            return ctx.output.items;
+        }
+    };
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const first = try env.newFileUserdata(std.Io.File.stdin());
+    const second = try env.newFileUserdata(std.Io.File.stdin());
+    const meta = try env.newTable();
+    try meta.set(.{ .string = "__eq" }, .{ .native = Callback.equal });
+    first.metatable = meta;
+    var constants = [_]Constant{ .{ .userdata = first }, .{ .userdata = second } };
+    var code = [_]u32{
+        opcode_load_k,
+        testAbc(opcode_load_k, 1, 0, 0) | (1 << 15),
+        testAbc(opcode_eq, 0, 1, 0) | (1 << 15),
+        opcode_jmp | (0x1000000 << 7),
+        opcode_false_skip,
+        opcode_load_true,
+        testAbc(opcode_return1, 0, 2, 0),
+    };
+    try std.testing.expectEqualDeep(@as(?Constant, .{ .boolean = true }), try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &constants, 2), &env));
+    try std.testing.expect(!rawEqual(constants[0], constants[1]));
+    try std.testing.expectEqual(@as(usize, 2), env.userdatas.items.len);
+    try env.collect(&.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 0), env.userdatas.items.len);
+    try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), env.closure_budget);
+}
+
+test "suite events.lua bytecode" {
+    try runPinnedSuiteResult(
+        "../lualike/luascripts/test/events.lua",
+        "test/fixtures/checked_in_events.luac",
+        "4b7f4996ded5196e27d181a3b9e43e04de1fe9d7ddafde82beb4c325c5237d49",
+        .{ .suffix = "OK\n" },
+        &.{},
+        .{ .integer = 12 },
+    );
+}
+
 test "suite closure.lua bytecode" {
     try runPinnedSuite(
         "../lualike/luascripts/test/closure.lua",
@@ -2595,12 +2804,25 @@ const PinnedModule = struct {
     source_hash: []const u8,
 };
 
+const PinnedOutput = union(enum) { exact: []const u8, suffix: []const u8 };
+
 fn runPinnedSuite(
     source_path: []const u8,
     chunk_path: []const u8,
     source_hash: []const u8,
-    expected: union(enum) { exact: []const u8, suffix: []const u8 },
+    expected: PinnedOutput,
     dependencies: []const PinnedModule,
+) !void {
+    try runPinnedSuiteResult(source_path, chunk_path, source_hash, expected, dependencies, null);
+}
+
+fn runPinnedSuiteResult(
+    source_path: []const u8,
+    chunk_path: []const u8,
+    source_hash: []const u8,
+    expected: PinnedOutput,
+    dependencies: []const PinnedModule,
+    expected_result: ?Constant,
 ) !void {
     const bytes = try readPinnedChunk(source_path, chunk_path, source_hash);
     defer std.testing.allocator.free(bytes);
@@ -2640,7 +2862,7 @@ fn runPinnedSuite(
         }
         return err;
     };
-    try std.testing.expectEqual(@as(?Constant, null), result);
+    try std.testing.expectEqualDeep(expected_result, result);
     switch (expected) {
         .exact => |text| try std.testing.expectEqualStrings(text, output.bytes.items),
         .suffix => |text| try std.testing.expect(std.mem.endsWith(u8, output.bytes.items, text)),
@@ -3105,6 +3327,7 @@ fn testAbc(op: u32, a: u8, b: u8, c: u8) u32 {
 
 test {
     _ = @import("heap.zig");
+    _ = @import("stdlib/io.zig");
     _ = @import("collector_tests.zig");
     _ = @import("../frontend/readonly.zig");
 }

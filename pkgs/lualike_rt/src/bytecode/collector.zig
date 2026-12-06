@@ -6,11 +6,13 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
     return struct {
         const Self = @This();
         const PrototypePtr = @FieldType(Function, "prototype");
+        const Userdata = @typeInfo(@FieldType(Value, "userdata")).pointer.child;
         const Task = union(enum) { value: Value, cell: *Cell, prototype: PrototypePtr };
         allocator: std.mem.Allocator,
         functions: std.AutoHashMap(*Function, void),
         cells: std.AutoHashMap(*Cell, void),
         tables: std.AutoHashMap(*Table, void),
+        userdatas: std.AutoHashMap(*Userdata, void),
         prototypes: std.AutoHashMap(PrototypePtr, void),
         pending: std.ArrayList(Task) = .empty,
         ephemerons: std.ArrayList(*Table) = .empty,
@@ -22,6 +24,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
                 .functions = std.AutoHashMap(*Function, void).init(allocator),
                 .cells = std.AutoHashMap(*Cell, void).init(allocator),
                 .tables = std.AutoHashMap(*Table, void).init(allocator),
+                .userdatas = std.AutoHashMap(*Userdata, void).init(allocator),
                 .prototypes = std.AutoHashMap(PrototypePtr, void).init(allocator),
             };
         }
@@ -31,12 +34,14 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
             self.functions.deinit();
             self.cells.deinit();
             self.tables.deinit();
+            self.userdatas.deinit();
             self.prototypes.deinit();
         }
         pub fn value(self: *Self, item: Value) !void {
             const known = switch (item) {
                 .table => |ptr| (try self.tables.getOrPut(ptr)).found_existing,
                 .function => |ptr| (try self.functions.getOrPut(ptr)).found_existing,
+                .userdata => |ptr| (try self.userdatas.getOrPut(ptr)).found_existing,
                 else => return,
             };
             if (!known) try self.pending.append(self.allocator, .{ .value = item });
@@ -53,6 +58,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
             return switch (item) {
                 .table => |ptr| self.tables.contains(ptr),
                 .function => |ptr| self.functions.contains(ptr),
+                .userdata => |ptr| self.userdatas.contains(ptr),
                 else => true,
             };
         }
@@ -85,6 +91,9 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
                         .function => |function| {
                             for (function.upvalues) |upvalue| try self.cell(upvalue);
                             try self.prototype(function.prototype);
+                        },
+                        .userdata => |userdata| {
+                            if (userdata.metatable) |mt| try self.value(.{ .table = mt });
                         },
                         else => unreachable,
                     },

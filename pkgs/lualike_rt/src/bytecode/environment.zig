@@ -11,7 +11,13 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         loaded_modules: ?*TableType = null,
         preloaded_modules: ?*TableType = null,
         string_metatable: ?*TableType = null,
+        number_metatable: ?*TableType = null,
+        boolean_metatable: ?*TableType = null,
+        nil_metatable: ?*TableType = null,
+        function_metatable: ?*TableType = null,
+        light_userdata_metatable: ?*TableType = null,
         tables: std.ArrayList(*TableType) = .empty,
+        userdatas: std.ArrayList(*UserdataType) = .empty,
         table_budget: usize = 16 * 1024 * 1024,
         functions: std.ArrayList(*Function) = .empty,
         cells: std.ArrayList(*Cell) = .empty,
@@ -28,6 +34,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             write: *const fn (*anyopaque, []const u8) anyerror!void,
         } = null,
         const TableType = @import("table.zig").Table(Value);
+        const UserdataType = @import("userdata.zig").FileUserdata(TableType);
 
         /// Allocator for environment-owned objects; caller allocator remains
         /// available for borrowed input and execution-arena storage.
@@ -57,6 +64,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 self.heap().destroy(table);
             }
             self.tables.deinit(self.heap());
+            for (self.userdatas.items) |userdata| self.heap().destroy(userdata);
+            self.userdatas.deinit(self.heap());
             for (self.functions.items) |function| {
                 self.heap().free(function.upvalues);
                 self.heap().destroy(function);
@@ -87,6 +96,18 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             const table = try self.newTable();
             self.globals = table;
             return table;
+        }
+
+        /// Owns the userdata wrapper, not the borrowed process stream.
+        pub fn newFileUserdata(self: *Self, file: std.Io.File) !*UserdataType {
+            if (self.closure_budget < @sizeOf(UserdataType)) return error.ClosureMemoryLimit;
+            const allocator = self.heap();
+            const userdata = try allocator.create(UserdataType);
+            errdefer allocator.destroy(userdata);
+            userdata.* = .{ .file = file };
+            try self.userdatas.append(allocator, userdata);
+            self.closure_budget -= @sizeOf(UserdataType);
+            return userdata;
         }
 
         pub fn loadedModules(self: *Self) !*TableType {
@@ -206,6 +227,11 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             if (self.loaded_modules) |table| try marks.value(.{ .table = table });
             if (self.preloaded_modules) |table| try marks.value(.{ .table = table });
             if (self.string_metatable) |table| try marks.value(.{ .table = table });
+            if (self.number_metatable) |table| try marks.value(.{ .table = table });
+            if (self.boolean_metatable) |table| try marks.value(.{ .table = table });
+            if (self.nil_metatable) |table| try marks.value(.{ .table = table });
+            if (self.function_metatable) |table| try marks.value(.{ .table = table });
+            if (self.light_userdata_metatable) |table| try marks.value(.{ .table = table });
             if (self.last_error) |value| try marks.value(value);
 
             try marks.trace();
@@ -266,6 +292,18 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 self.heap().destroy(cell);
                 self.closure_budget += @sizeOf(Cell);
                 _ = self.cells.swapRemove(ci);
+            }
+            var ui: usize = 0;
+            while (ui < self.userdatas.items.len) {
+                const userdata = self.userdatas.items[ui];
+                if (marks.userdatas.contains(userdata)) {
+                    ui += 1;
+                    continue;
+                }
+                // Userdata owns only its wrapper; borrowed host resources stay open.
+                self.heap().destroy(userdata);
+                self.closure_budget += @sizeOf(UserdataType);
+                _ = self.userdatas.swapRemove(ui);
             }
             self.tracked.allocation_debt = 0;
         }

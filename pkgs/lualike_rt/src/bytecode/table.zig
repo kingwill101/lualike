@@ -37,6 +37,10 @@ pub fn Table(comptime Value: type) type {
                         break :blk std.hash.Wyhash.hash(8, std.mem.asBytes(&address));
                     },
                     .light_userdata => |address| std.hash.Wyhash.hash(9, std.mem.asBytes(&address)),
+                    .userdata => |ptr| blk: {
+                        const address = @intFromPtr(ptr);
+                        break :blk std.hash.Wyhash.hash(10, std.mem.asBytes(&address));
+                    },
                 };
             }
 
@@ -52,6 +56,7 @@ pub fn Table(comptime Value: type) type {
                     .function => |v| v == b.function,
                     .native => |v| v == b.native,
                     .light_userdata => |v| v == b.light_userdata,
+                    .userdata => |v| v == b.userdata,
                 };
             }
         };

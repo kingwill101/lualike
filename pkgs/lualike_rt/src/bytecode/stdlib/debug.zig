@@ -75,11 +75,34 @@ pub fn Library(comptime Core: type) type {
             return &.{};
         }
 
+        fn setMetatable(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len < 2 or (args[1] != .table and args[1] != .nil))
+                return error.InvalidDebugSetMetatableArguments;
+            const metatable: ?*Core.Table = if (args[1] == .table) args[1].table else null;
+            if (metatable) |table| {
+                if (table.get(.{ .string = "__gc" }) != .nil)
+                    return error.UnsupportedFinalizers;
+            }
+            switch (args[0]) {
+                .table => |table| table.metatable = metatable,
+                .userdata => |value| value.metatable = metatable,
+                .string => ctx.environment.string_metatable = metatable,
+                .integer, .number => ctx.environment.number_metatable = metatable,
+                .boolean => ctx.environment.boolean_metatable = metatable,
+                .nil => ctx.environment.nil_metatable = metatable,
+                .function, .native => ctx.environment.function_metatable = metatable,
+                .light_userdata => ctx.environment.light_userdata_metatable = metatable,
+            }
+            try ctx.output.append(ctx.environment.heap(), args[0]);
+            return ctx.output.items;
+        }
+
         pub fn install(env: *Core.Environment) !void {
             const table = try env.newTable();
             try table.set(.{ .string = "getinfo" }, .{ .native = getInfo });
             try table.set(.{ .string = "upvalueid" }, .{ .native = upvalueId });
             try table.set(.{ .string = "upvaluejoin" }, .{ .native = upvalueJoin });
+            try table.set(.{ .string = "setmetatable" }, .{ .native = setMetatable });
             try env.registerModule("debug", table);
         }
     };

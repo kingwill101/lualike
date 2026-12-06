@@ -182,7 +182,10 @@ pub fn Library(comptime Core: type) type {
                     'd', 'i' => try std.fmt.bufPrint(&buffer, "{d}", .{try integer(ctx, value)}),
                     'x' => try std.fmt.bufPrint(&buffer, "{x}", .{@as(u64, @bitCast(try integer(ctx, value)))}),
                     'X' => try std.fmt.bufPrint(&buffer, "{X}", .{@as(u64, @bitCast(try integer(ctx, value)))}),
-                    's' => try Core.valueText(&buffer, value),
+                    's' => if (Core.metamethod(ctx.environment, value, "__tostring") != .nil)
+                        (try ctx.toString(value)).string
+                    else
+                        try Core.valueText(&buffer, value),
                     'p' => blk: {
                         const address: ?usize = switch (value) {
                             .string => |s| @intFromPtr(s.ptr),
@@ -190,6 +193,7 @@ pub fn Library(comptime Core: type) type {
                             .function => |p| @intFromPtr(p),
                             .native => |p| @intFromPtr(p),
                             .light_userdata => |p| if (p == 0) null else p,
+                            .userdata => |p| @intFromPtr(p),
                             else => null,
                         };
                         break :blk if (address) |p| try std.fmt.bufPrint(&buffer, "0x{x}", .{p}) else "(null)";

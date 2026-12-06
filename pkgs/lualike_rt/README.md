@@ -122,7 +122,7 @@ upvalue use a per-session environment that can also retain tables.
 Bytecode globals persist between bytecode calls but are separate from the source
 interpreter's globals. The initial bytecode base library provides `assert`,
 `type`, `select`, `error`, `pcall`, `print`, `tonumber`, `tostring`, `next`,
-`pairs`, `ipairs`, `rawget`, `rawset`, `getmetatable`, `setmetatable`, `require`,
+`pairs`, `ipairs`, `rawget`, `rawset`, `rawlen`, `rawequal`, `getmetatable`, `setmetatable`, `require`,
 and bounded `load`, plus `_G` and
 `_VERSION`. Native calls use typed values
 directly, preserving exact integers and table/function identity. These functions
@@ -132,10 +132,14 @@ for both value representations and the legacy type-query ABI.
 
 Bytecode also supports numeric `BNOT`, `BAND`, `BOR`, `BXOR`, their constant
 forms, register-based `SHL`/`SHR`, and immediate `SHLI`/`SHRI`. Bitwise operators
-dispatch table/string metamethods when numeric conversion fails, respecting
-left-before-right lookup and original operand order. Reads also support `__index`
-functions and table chains, including `gsub` replacement tables. Other metamethod
-families remain unsupported. Printing and numeric concatenation share Zig-native number
+dispatch metamethods when numeric conversion fails, respecting left-before-right
+lookup and original operand order. Arithmetic, unary minus, length, comparison,
+concatenation, and calls also dispatch their corresponding metamethods.
+`__index` and `__newindex` support functions and bounded table/delegation chains.
+`__call` preserves all requested results; `__tostring` is shared by `tostring`,
+printing, and `%s` formatting. Raw operations bypass dispatch. Concatenation
+preserves right-to-left metamethod order and joins primitive runs in one pass.
+Printing and numeric concatenation share Zig-native number
 formatting. `print` uses the session output callback, or the existing native
 runtime's stderr sink when no callback is installed, and returns no values.
 
@@ -249,7 +253,7 @@ Encoding is shared with the frontend's short-string escape decoding, including
 `\u{...}`. Long strings remain literal. `string.gmatch` stores its iterator
 state in ordinary bytecode closures, including across session executions.
 The initial bytecode `table` module provides `concat`, `pack`, `unpack`, and `remove`;
-metamethod-aware table-library operations are not implemented yet.
+full table-library metamethod coverage remains incomplete.
 
 `pm.lua` reaches its final `OK` with the standard `_soft=true` setting:
 
@@ -328,6 +332,29 @@ pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
   pkgs/lualike/luascripts/test/closure.lua
 ```
 
+`events.lua` reaches its final `OK` and its explicit `return 12`:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite events.lua bytecode'
+```
+
+The unchanged, hash-checked file exercises dispatch precedence, operand types,
+delegation, protected metatables, primitive metatables, and collection during
+metamethod calls. Its existing `T == nil` branch skips the private C API userdata
+tests; that skipped block is not a conformance claim. Regenerate the fixture:
+
+```sh
+pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+  -o pkgs/lualike_rt/test/fixtures/checked_in_events.luac \
+  pkgs/lualike/luascripts/test/events.lua
+```
+
+The initial bytecode `io` module exposes `io.stdin` as actual file userdata
+wrapping the host's borrowed standard-input handle, plus `io.type`. Identity and
+metatables participate in normal userdata dispatch and collection. Collection
+and session teardown free only the wrapper; they never close borrowed stdin.
+File opening, reading, writing, and closing APIs are not implemented.
+
 `load` accepts source or binary strings, enforces text/binary mode, and binds
 the supplied environment to the first upvalue. Text compilation currently
 supports empty chunks and return expressions (literals, locals, globals,
@@ -360,6 +387,9 @@ unrepresented protected/native-callback frames fails explicitly.
 `debug.upvalueid` returns a non-owning light-userdata cell identity;
 `debug.upvaluejoin` redirects a Lua closure's selected upvalue to the other
 closure's actual cell. Identities are not numbers and do not keep cells alive.
+`debug.setmetatable` bypasses `__metatable` protection and supports table/userdata
+metatables and shared primitive-type metatables. Primitive metatables remain
+rooted across executions until replaced or removed.
 The Dart scalar-result API does not expose light userdata. Other debug options,
 hooks, and metadata facilities remain unsupported.
 
@@ -384,7 +414,7 @@ an entry; nil and NaN are rejected as write keys. `LEN` returns a Lua border,
 not a count of entries in a sparse table. `SELF` preserves the receiver for
 method calls.
 
-Tables, closures, and capture cells use non-incremental mark/sweep collection.
+Tables, userdata wrappers, closures, and capture cells use non-incremental mark/sweep collection.
 Tracing is iterative, follows prototype constants and captures, and handles weak
 keys/values plus ephemeron chains. Roots include globals/module registries,
 active frames and transient buffers across nested native callbacks, and explicit
@@ -418,7 +448,7 @@ Captured locals share cells that close on block exit, return, tail call, or erro
 tables, functions, and byte strings), and closes only frames inside the protected
 boundary. Nested protected wrappers and tail calls do not recurse through the
 host stack. Contiguous protected wrappers have a limit of 128. Native-library
-callbacks such as `gsub`, preload loaders, and bitwise metamethods re-enter the VM synchronously with a separate limit
+callbacks such as `gsub`, preload loaders, and operator metamethods re-enter the VM synchronously with a separate limit
 of 16 native callback levels and share the outer instruction budget.
 The Dart API exposes only the first scalar return, not tables/functions or a
 multiple-result list. Execution-only callers can use `discardResult: true`.
@@ -434,7 +464,7 @@ Incremental/generational collection and other control modes (`step`, `stop`,
 conformance; in particular, strings and code are not individually traced.
 
 Other standard-library functions (including `xpcall`), full `load` compilation,
-metamethods other than bitwise operators and `__index`, coroutines, and
+finalization and closing metamethods, coroutines, and
 to-be-closed (`TBC`) variables remain unsupported.
 Numeric `for` accepts
 numeric operands, not numeric-string coercions yet. String comparisons use byte

@@ -2304,7 +2304,7 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
             };
             session.result = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = string } };
         },
-        .table, .function, .native, .light_userdata => {
+        .table, .function, .native, .light_userdata, .userdata => {
             session.setError("unsupported bytecode result type");
             return 2;
         },
