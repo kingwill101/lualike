@@ -47,6 +47,23 @@ LuaBytecodePrototype _lower(LualikeIrPrototype prototype) {
 
 void main() {
   group('IR bytecode lowering contract', () {
+    test('NEWTABLE always emits the Lua 5.5 extra word, including zero', () {
+      for (final source in ['local t = {}; return t', 'return {1, 2, 3}']) {
+        final artifact = CompilePipeline(
+          config: CompilePipelineConfig.luaBytecodeOptimized(),
+        ).compileSource(source);
+        final code = const LuaBytecodeParser()
+            .parse(artifact.serializedBytes)
+            .mainPrototype
+            .code;
+        final pc = code.indexWhere((word) => word.opcode == Opcode.newTable);
+        expect(pc, greaterThanOrEqualTo(0));
+        expect(code[pc].kFlag, isFalse);
+        expect(code[pc + 1].opcode, Opcode.extraArg);
+        expect(code[pc + 1].ax, 0);
+      }
+    });
+
     test('main chunks use Lua 5.5 vararg and return frame markers', () {
       final artifact = CompilePipeline(
         config: CompilePipelineConfig.luaBytecodeOptimized(),

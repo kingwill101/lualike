@@ -29,10 +29,12 @@ extension LuaBytecodeInstructionWordAnalysis on LuaBytecodeInstructionWord {
     Opcode.closure => false,
     Opcode.getTable => b == register || c == register,
     Opcode.getI || Opcode.getField => b == register,
-    Opcode.setTabUp => a == register || b == register,
+    Opcode.setTabUp => !kFlag && c == register,
     Opcode.setUpval => a == register,
-    Opcode.setTable => a == register || b == register || c == register,
-    Opcode.setI || Opcode.setField => a == register || b == register,
+    Opcode.setTable =>
+      a == register || b == register || (!kFlag && c == register),
+    Opcode.setI ||
+    Opcode.setField => a == register || (!kFlag && c == register),
     Opcode.self => b == register,
     Opcode.add ||
     Opcode.sub ||
@@ -58,9 +60,9 @@ extension LuaBytecodeInstructionWordAnalysis on LuaBytecodeInstructionWord {
     Opcode.borK ||
     Opcode.bxorK => b == register,
     Opcode.unm || Opcode.bnot || Opcode.notOp || Opcode.len => b == register,
-    Opcode.concat => register >= b && register <= c,
+    Opcode.concat => register >= a && register < a + b,
     Opcode.jmp => false,
-    Opcode.eq || Opcode.lt || Opcode.le => b == register || c == register,
+    Opcode.eq || Opcode.lt || Opcode.le => a == register || b == register,
     Opcode.eqK ||
     Opcode.eqI ||
     Opcode.ltI ||
@@ -78,7 +80,8 @@ extension LuaBytecodeInstructionWordAnalysis on LuaBytecodeInstructionWord {
       1 => false,
       _ => register >= a && register < a + (b - 1),
     },
-    Opcode.return0 || Opcode.return1 => false,
+    Opcode.return0 => false,
+    Opcode.return1 => a == register,
     Opcode.forLoop => register >= a && register <= a + 2,
     Opcode.forPrep => register >= a && register <= a + 2,
     Opcode.tForPrep => register >= a && register <= a + 3,
@@ -87,10 +90,10 @@ extension LuaBytecodeInstructionWordAnalysis on LuaBytecodeInstructionWord {
     Opcode.tForLoop => register >= a && register <= a + 3,
     Opcode.setList => register >= a && register <= a + b,
     Opcode.close || Opcode.tbc => false,
-    Opcode.mmBin ||
-    Opcode.mmBinI ||
-    Opcode.mmBinK => a == register || b == register,
-    Opcode.extraArg || Opcode.checkGlobal || Opcode.errNNil => false,
+    Opcode.mmBin => a == register || b == register,
+    Opcode.mmBinI || Opcode.mmBinK => a == register,
+    Opcode.errNNil => a == register,
+    Opcode.extraArg || Opcode.checkGlobal => false,
   };
 
   /// Whether this instruction writes [register].

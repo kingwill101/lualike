@@ -1216,11 +1216,11 @@ List<LuaBytecodeInstructionWord> _lowerNewTableSequence({
       c: inlineArraySize,
       k: extraArg != 0,
     ),
-    if (extraArg != 0)
-      LuaBytecodeInstructionWord.ax(
-        opcode: LuaBytecodeOpcodes.byName('EXTRAARG').code,
-        ax: extraArg,
-      ),
+    // Lua 5.5 consumes this word even when k is false and Ax is zero.
+    LuaBytecodeInstructionWord.ax(
+      opcode: LuaBytecodeOpcodes.byName('EXTRAARG').code,
+      ax: extraArg,
+    ),
   ];
 }
 

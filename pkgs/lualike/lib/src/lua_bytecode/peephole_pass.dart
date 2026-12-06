@@ -26,6 +26,7 @@ library;
 
 import 'package:lualike/src/lua_bytecode/chunk.dart';
 import 'package:lualike/src/lua_bytecode/instruction.dart';
+import 'package:lualike/src/lua_bytecode/instruction_analysis.dart';
 import 'package:lualike/src/lua_bytecode/opcode.dart' show Opcode;
 
 /// Applies peephole optimizations to a Lua 5.5 chunk after emission.
@@ -379,8 +380,31 @@ class LuaBytecodePeepholePass {
     for (var j = startIndex; j < code.length; j++) {
       if (removePcs.contains(j)) continue;
       final later = code[j];
-      // If this instruction writes to reg, the use is dead — stop.
-      if (later.a == reg) break;
+      // A is not always a destination (TEST, comparisons, returns, and
+      // metamethod companions read it). Reads must precede overwrite checks.
+      if (later.readsRegister(reg)) return true;
+      // This linear scan cannot prove liveness across alternative successors,
+      // implicit loop/call windows, or captures. Keep the original definition.
+      if (_isJmp(later) ||
+          _isConditionalSkipNext(later) ||
+          const {
+            Opcode.lFalseSkip,
+            Opcode.forLoop,
+            Opcode.forPrep,
+            Opcode.tForLoop,
+            Opcode.tForPrep,
+            Opcode.tForCall,
+            Opcode.call,
+            Opcode.tailCall,
+            Opcode.closure,
+            Opcode.varArg,
+            Opcode.setList,
+            Opcode.close,
+            Opcode.tbc,
+          }.contains(later.opcode)) {
+        return true;
+      }
+      if (later.writesRegister(reg)) break;
       // Only ABC-format instructions use B/C as register operands.
       // ASBx/ABx/Ax instructions encode immediates in those fields.
       if (_abcFormatWithRegisterB(later)) {
