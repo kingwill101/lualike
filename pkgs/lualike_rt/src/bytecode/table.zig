@@ -47,7 +47,7 @@ pub fn Table(comptime Value: type) type {
             }
         };
 
-        fn normalize(key: Value) Value {
+        pub fn normalize(key: Value) Value {
             if (key == .number and key.number >= -0x1p63 and key.number < 0x1p63 and
                 @trunc(key.number) == key.number)
                 return .{ .integer = @intFromFloat(key.number) };
@@ -84,6 +84,17 @@ pub fn Table(comptime Value: type) type {
         pub fn get(self: *Self, key: Value) Value {
             if (key == .nil or (key == .number and std.math.isNan(key.number))) return .nil;
             return self.entries.get(normalize(key)) orelse .nil;
+        }
+
+        pub fn next(self: *Self, key: Value) !?struct { key: Value, value: Value } {
+            var found = key == .nil;
+            var iterator = self.entries.iterator();
+            while (iterator.next()) |entry| {
+                if (found) return .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* };
+                if (KeyContext.eql(.{}, normalize(key), entry.key_ptr.*)) found = true;
+            }
+            if (!found) return error.InvalidNextKey;
+            return null;
         }
 
         pub fn set(self: *Self, raw_key: Value, value: Value) !void {

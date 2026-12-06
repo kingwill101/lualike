@@ -3,7 +3,7 @@
 //! Builds an arena-allocated AST from Lua source code.
 //!
 //! Usage:
-//!   const parser = @import("parser.zig");
+//!   const parser = @import("frontend/parser.zig");
 //!   var p = parser.Parser.init("return 1 + 2");
 //!   defer p.deinit();
 //!   const chunk = try p.parseChunk();
@@ -671,6 +671,14 @@ pub const Parser = struct {
             len += 1;
         }
         return Chunk{ .stats = try self.allocStats(buf[0..len]) };
+    }
+
+    /// Loading a complete source string must not ignore tokens after RETURN.
+    pub fn parseCompleteChunk(self: *Parser) PErr!Chunk {
+        const chunk = try self.parseChunk();
+        if ((try self.peekT()).kind == .semicolon) _ = try self.nextT();
+        if ((try self.peekT()).kind != .eof) return error.ParseError;
+        return chunk;
     }
 
     // -------- statements --------

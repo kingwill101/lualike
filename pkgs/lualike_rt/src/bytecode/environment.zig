@@ -1,4 +1,4 @@
-//! Owned globals and table objects for a bytecode session. No host IO.
+//! Owned globals and table objects, with an optional borrowed host output sink.
 const std = @import("std");
 
 pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell: type) type {
@@ -6,6 +6,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         const Self = @This();
         allocator: std.mem.Allocator,
         globals: ?*TableType = null,
+        loaded_modules: ?*TableType = null,
         tables: std.ArrayList(*TableType) = .empty,
         table_budget: usize = 16 * 1024 * 1024,
         functions: std.ArrayList(*Function) = .empty,
@@ -14,8 +15,22 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         code_arenas: std.ArrayList(std.heap.ArenaAllocator) = .empty,
         code_budget: usize = 64 * 1024 * 1024,
         builtins_installed: bool = false,
+        random: @import("../shared/random.zig").Random = .init(0, 0),
         last_error: ?Value = null,
-        const TableType = @import("bytecode_table.zig").Table(Value);
+        output: ?struct {
+            context: *anyopaque,
+            write: *const fn (*anyopaque, []const u8) anyerror!void,
+        } = null,
+        const TableType = @import("table.zig").Table(Value);
+
+        pub fn writeOutput(self: *Self, bytes: []const u8) !void {
+            if (self.output) |sink| {
+                try sink.write(sink.context, bytes);
+            } else {
+                // Match the existing native source runtime's default sink.
+                std.debug.print("{s}", .{bytes});
+            }
+        }
 
         pub fn deinit(self: *Self) void {
             self.clearError();
@@ -55,6 +70,21 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             const table = try self.newTable();
             self.globals = table;
             return table;
+        }
+
+        pub fn loadedModules(self: *Self) !*TableType {
+            if (self.loaded_modules) |table| return table;
+            const loaded = try self.newTable();
+            const package = try self.newTable();
+            try package.set(.{ .string = "loaded" }, .{ .table = loaded });
+            try self.set("package", .{ .table = package });
+            self.loaded_modules = loaded;
+            return loaded;
+        }
+
+        pub fn registerModule(self: *Self, name: []const u8, table: *TableType) !void {
+            try (try self.loadedModules()).set(.{ .string = name }, .{ .table = table });
+            try self.set(name, .{ .table = table });
         }
 
         pub fn newCell(self: *Self) !*Cell {

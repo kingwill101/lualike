@@ -1,3 +1,5 @@
+const logarithm = @import("../../shared/math.zig").logarithm;
+
 /// Math library implementations. Core supplies the runtime value types and
 /// primitive operations, while the PRNG remains owned by this library.
 pub fn Library(comptime Core: type) type {
@@ -78,7 +80,7 @@ pub fn Library(comptime Core: type) type {
         pub fn stdMathLog(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             unary(args, n, r, nr, struct {
                 fn f(v: f64) f64 {
-                    return @log(v);
+                    return logarithm(v, null);
                 }
             }.f);
         }

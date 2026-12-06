@@ -1,5 +1,5 @@
 const std = @import("std");
-const pattern = @import("../pattern.zig");
+const pattern = @import("../../shared/pattern.zig");
 
 pub fn Library(comptime Core: type) type {
     return struct {

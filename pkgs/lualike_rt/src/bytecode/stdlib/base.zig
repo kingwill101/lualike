@@ -1,0 +1,188 @@
+//! Base library for the typed bytecode VM.
+const std = @import("std");
+const shared = @import("../../shared/base_operations.zig");
+
+pub fn Library(comptime Core: type) type {
+    return struct {
+        const Adapter = struct {
+            const Value = Core.Constant;
+            pub const ValueType = Value;
+            pub const Context = Core.NativeContext;
+            pub fn nilValue() Value {
+                return .nil;
+            }
+            pub fn truthy(value: Value) bool {
+                return Core.truthy(value);
+            }
+            pub fn text(value: Value) ?[]const u8 {
+                return if (value == .string) value.string else null;
+            }
+            pub fn integer(value: Value) !i64 {
+                return switch (value) {
+                    .integer => |n| n,
+                    .number => |n| shared.integerFromFloat(n),
+                    .string => |s| shared.integerFromString(s),
+                    else => error.ExpectedNumber,
+                };
+            }
+            pub fn integerResult(_: *Context, value: i64) Value {
+                return .{ .integer = value };
+            }
+            pub fn string(_: *Context, bytes: []const u8) Value {
+                return .{ .string = bytes };
+            }
+            pub fn one(ctx: *Context, value: Value) ![]const Value {
+                try ctx.output.append(ctx.environment.allocator, value);
+                return ctx.output.items;
+            }
+            pub fn tag(value: Value) std.meta.Tag(Value) {
+                return std.meta.activeTag(value);
+            }
+            pub fn fail(ctx: *Context, value: ?Value, fallback: []const u8) anyerror {
+                ctx.environment.setError(value orelse .{ .string = fallback }) catch |err| return err;
+                return error.LuaError;
+            }
+        };
+        const Common = shared.Operations(Adapter);
+        fn printValues(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            for (args, 0..) |value, index| {
+                if (index != 0) try ctx.environment.writeOutput("\t");
+                var buffer: [64]u8 = undefined;
+                try ctx.environment.writeOutput(try Core.valueText(&buffer, value));
+            }
+            try ctx.environment.writeOutput("\n");
+            return &.{};
+        }
+        fn requireLoaded(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0 or args[0] != .string)
+                return Adapter.fail(ctx, null, "bad argument #1 to 'require' (string expected)");
+            const value = (try ctx.environment.loadedModules()).get(args[0]);
+            if (Core.truthy(value)) return Adapter.one(ctx, value);
+            const message = try std.fmt.allocPrint(ctx.allocator, "module '{s}' not found (native bytecode loaders are not installed)", .{args[0].string});
+            defer ctx.allocator.free(message);
+            return Adapter.fail(ctx, null, message);
+        }
+        fn toNumber(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0) return Adapter.fail(ctx, null, "value expected");
+            if (args.len > 1 and args[1] != .nil) {
+                const base = Adapter.integer(args[1]) catch return Adapter.fail(ctx, null, "number expected");
+                if (base < 2 or base > 36) return Adapter.fail(ctx, null, "base out of range");
+                if (args[0] != .string) return Adapter.fail(ctx, null, "string expected");
+                var text = std.mem.trim(u8, args[0].string, " \t\n\r\x0b\x0c");
+                if (text.len == 0) return Adapter.one(ctx, .nil);
+                const negative = text[0] == '-';
+                if (negative or text[0] == '+') text = text[1..];
+                if (text.len == 0) return Adapter.one(ctx, .nil);
+                var value: u64 = 0;
+                for (text) |byte| {
+                    const digit = std.fmt.charToDigit(byte, @intCast(base)) catch return Adapter.one(ctx, .nil);
+                    value = value *% @as(u64, @intCast(base)) +% digit;
+                }
+                return Adapter.one(ctx, .{ .integer = @bitCast(if (negative) 0 -% value else value) });
+            }
+            if (args[0] == .integer or args[0] == .number) return Adapter.one(ctx, args[0]);
+            if (args[0] != .string) return Adapter.one(ctx, .nil);
+            const parsed = shared.parseNumber(args[0].string) catch return Adapter.one(ctx, .nil);
+            return Adapter.one(ctx, switch (parsed) {
+                .integer => |n| .{ .integer = n },
+                .number => |n| .{ .number = n },
+            });
+        }
+        fn toString(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0) return Adapter.fail(ctx, null, "value expected");
+            var buffer: [64]u8 = undefined;
+            const text = try Core.valueText(&buffer, args[0]);
+            return Adapter.one(ctx, .{ .string = try ctx.allocator.dupe(u8, text) });
+        }
+        fn nextValue(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0 or args[0] != .table) return Adapter.fail(ctx, null, "table expected");
+            const entry = try args[0].table.next(if (args.len > 1) args[1] else .nil) orelse return Adapter.one(ctx, .nil);
+            for ([_]Core.Constant{ entry.key, entry.value }) |value| {
+                const owned = if (value == .string) Core.Constant{ .string = try ctx.allocator.dupe(u8, value.string) } else value;
+                try ctx.output.append(ctx.environment.allocator, owned);
+            }
+            return ctx.output.items;
+        }
+        fn pairsValues(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0 or args[0] != .table) return Adapter.fail(ctx, null, "table expected");
+            try ctx.output.appendSlice(ctx.environment.allocator, &.{ .{ .native = nextValue }, args[0], .nil });
+            return ctx.output.items;
+        }
+        fn ipairsNext(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len < 2 or args[0] != .table) return Adapter.fail(ctx, null, "table expected");
+            const index = (try Adapter.integer(args[1])) +% 1;
+            const value = args[0].table.get(.{ .integer = index });
+            if (value == .nil) return Adapter.one(ctx, .nil);
+            const owned = if (value == .string) Core.Constant{ .string = try ctx.allocator.dupe(u8, value.string) } else value;
+            try ctx.output.appendSlice(ctx.environment.allocator, &.{ .{ .integer = index }, owned });
+            return ctx.output.items;
+        }
+        fn ipairsValues(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0 or args[0] != .table) return Adapter.fail(ctx, null, "table expected");
+            try ctx.output.appendSlice(ctx.environment.allocator, &.{ .{ .native = ipairsNext }, args[0], .{ .integer = 0 } });
+            return ctx.output.items;
+        }
+        fn rawSet(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len < 3 or args[0] != .table) return Adapter.fail(ctx, null, "table and value expected");
+            try args[0].table.set(args[1], args[2]);
+            return Adapter.one(ctx, args[0]);
+        }
+        fn loadFailure(ctx: *Core.NativeContext, message: []const u8) ![]const Core.Constant {
+            try ctx.output.appendSlice(ctx.environment.allocator, &.{
+                .nil, .{ .string = try ctx.allocator.dupe(u8, message) },
+            });
+            return ctx.output.items;
+        }
+        fn loadChunk(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0 or args[0] != .string)
+                return Adapter.fail(ctx, null, "load currently requires a source or binary string");
+            const source = args[0].string;
+            if (source.len > Core.max_chunk_bytes) return loadFailure(ctx, "ChunkLimitExceeded");
+            const binary = source.len != 0 and source[0] == 0x1b;
+            const mode = if (args.len > 2 and args[2] != .nil) Adapter.text(args[2]) orelse
+                return Adapter.fail(ctx, null, "load mode must be a string") else "bt";
+            if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
+                return loadFailure(ctx, "chunk type is not permitted by load mode");
+            var arena = std.heap.ArenaAllocator.init(ctx.environment.allocator);
+            defer arena.deinit();
+            const allocator = arena.allocator();
+            const prototype = if (binary) blk: {
+                const bytes = try allocator.dupe(u8, source);
+                const p = try allocator.create(Core.Prototype);
+                p.* = Core.parse(allocator, bytes) catch |err| return loadFailure(ctx, @errorName(err));
+                break :blk p;
+            } else @import("../compiler.zig").compile(allocator, source) catch |err|
+                return loadFailure(ctx, @errorName(err));
+            _ = Core.prepare(allocator, prototype.*) catch |err| return loadFailure(ctx, @errorName(err));
+            try ctx.environment.retainCode(&arena);
+            const closure = try ctx.environment.newFunction(prototype);
+            for (closure.upvalues, 0..) |*slot, index| {
+                const cell = try ctx.environment.newCell();
+                if (index == 0) {
+                    const value = if (args.len > 3) args[3] else Core.Constant{ .table = try ctx.environment.globalTable() };
+                    cell.closed = try ctx.environment.ownCapture(value);
+                }
+                slot.* = cell;
+            }
+            return Adapter.one(ctx, .{ .function = closure });
+        }
+        pub fn install(env: *Core.Environment) !void {
+            try env.set("load", .{ .native = loadChunk });
+            try env.set("tonumber", .{ .native = toNumber });
+            try env.set("tostring", .{ .native = toString });
+            try env.set("next", .{ .native = nextValue });
+            try env.set("pairs", .{ .native = pairsValues });
+            try env.set("ipairs", .{ .native = ipairsValues });
+            try env.set("rawset", .{ .native = rawSet });
+            try env.set("require", .{ .native = requireLoaded });
+            try env.set("print", .{ .native = printValues });
+            try env.set("assert", .{ .native = Common.assertValues });
+            try env.set("type", .{ .native = Common.typeValues });
+            try env.set("select", .{ .native = Common.selectValues });
+            try env.set("error", .{ .native = Common.errorValues });
+            try env.set("pcall", .{ .native = Core.protectedCall });
+            try env.set("_G", .{ .table = try env.globalTable() });
+            try env.set("_VERSION", .{ .string = "Lua 5.5" });
+        }
+    };
+}

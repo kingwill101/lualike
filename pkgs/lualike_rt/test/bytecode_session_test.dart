@@ -13,6 +13,121 @@ void main() {
         .serializedBytes,
   );
 
+  test('native load compiles source into persistent bytecode closures', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'return assert(load("return 6*7"))()==42',
+      'return assert(load("return 9223372036854775807"))()==9223372036854775807',
+      'local f=assert(load("return 20,nil,22")); local a,b,c=f(); return a+c==42 and b==nil',
+      'return select("#",assert(load(""))())==0',
+      'local env={answer=42}; return assert(load("return answer",nil,"t",env))()==42',
+      'local env={answer=42}; return assert(load("return _ENV",nil,"t",env))()==env',
+      'saved=assert(load("return answer")); answer=41; return saved()==41',
+      'answer=42; return saved()==42',
+      'local ok,e=pcall(assert(load("return 2 // 0"))); return not ok and string.find(e,"divide by zero")~=nil',
+      'local ok,e=pcall(assert(load("return math.huge << 1"))); return not ok and string.find(e,"field")~=nil',
+      'local f,e=load("return 1; return 2"); return f==nil and type(e)=="string"',
+      'local f,e=load("return 1","test","b"); return f==nil and type(e)=="string"',
+      'local f,e=load("local x=1; return x"); return f==nil and e=="UnsupportedSourceStatement"',
+      'local f,e=load("return function() return 1 end"); return f==nil and e=="UnsupportedSourceExpression"',
+      'local f,e=load("return "..string.rep("- ",300).."1"); return f==nil and e=="SourceCompileLimit"',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+  });
+
+  test('native load accepts binary chunks and respects mode', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final bytes = File('test/fixtures/upstream_return_42.luac')
+        .readAsBytesSync();
+    final literal =
+        '"${bytes.map((b) => '\\${b.toString().padLeft(3, '0')}').join()}"';
+    expect(
+      session.executeBytecode(
+        compile('return assert(load($literal,nil,"b"))()==42'),
+      ),
+      isTrue,
+    );
+    expect(
+      session.executeBytecode(
+        compile(
+          'local f,e=load($literal,nil,"t"); return f==nil and type(e)=="string"',
+        ),
+      ),
+      isTrue,
+    );
+  });
+
+  test('gsub callbacks execute bytecode and preserve unwinding', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'local n=0; local s,c=string.gsub("a1b2","%d",function(x) n=n+1; return tonumber(x)+1 end); return s=="a2b3" and c==2 and n==2',
+      'local s,c=string.gsub("abc","", "-"); return s=="-a-b-c-" and c==4',
+      'local s,c=string.gsub("abc","^", "-"); return s=="-abc" and c==1',
+      'local s,c=string.gsub("abc",".", {a="A",b=false}); return s=="Abc" and c==3',
+      'local s,c=string.gsub("a1b2","(%d)","[%1]",1); return s=="a[1]b2" and c==1',
+      'local marker={}; local get; local ok,e=pcall(string.gsub,"a",".",function() local x=42; get=function() return x end; error(marker) end); return not ok and e==marker and get()==42',
+      'local function f() return string.gsub("a",".",f) end; local ok,e=pcall(f); return not ok and e=="stack overflow"',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+  });
+
+  test('binary string fields preserve integers endianness and float bits', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'local s=string.pack("<j",9223372036854775807); local n,p=string.unpack("<j",s); return n==9223372036854775807 and p==9 and #s==string.packsize("j")',
+      'local s=string.pack(">i2I2",-2,258); local a,b,p=string.unpack(">i2I2",s); return a==-2 and b==258 and p==5 and string.byte(s,1)==255 and string.byte(s,4)==2',
+      'local s=string.pack("<n",-0.0); local n=string.unpack("<n",s); return 1/n==-math.huge',
+      'return not pcall(string.pack,"i1",128)',
+      'return not pcall(string.unpack,"j","short")',
+      'return not pcall(string.packsize,"i0")',
+      'return not pcall(string.packsize,"z")',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+  });
+
+  test('Lua random vectors replay without sharing state between sessions', () {
+    final first = NativeLuaSession();
+    final second = NativeLuaSession();
+    addTearDown(first.close);
+    addTearDown(second.close);
+    final seed = compile('math.randomseed(1007,0)');
+    first.executeBytecode(seed);
+    second.executeBytecode(seed);
+    final random = compile('return math.random(0)');
+    expect(first.executeBytecode(random), 0x7a7040a5a323c9d6);
+    first.executeBytecode(random);
+    expect(second.executeBytecode(random), 0x7a7040a5a323c9d6);
+    expect(
+      first.executeBytecode(
+        compile(
+          'local a,b=math.randomseed(); local n=math.random(0); math.randomseed(a,b); return n==math.random(0)',
+        ),
+      ),
+      isTrue,
+    );
+  });
+
+  test('conditional fallthrough and computed callees keep valid frames', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'local function f(n) if n>0 then return n,f(n-1) end end; '
+          'return select("#",f(0))==0 and select("#",f(3))==3',
+      'return (missing or select)("#",42)==1',
+      'local function f(a,b) return a==42 and b==43 end; '
+          'return (missing or f)(missing or 42,43)',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+  });
+
   test(
     'protected calls preserve success results and original error objects',
     () {
@@ -645,7 +760,7 @@ void main() {
   test('missing stdlib calls fail rather than entering source execution', () {
     final artifact = CompilePipeline(
       config: CompilePipelineConfig.luaBytecodeOptimized(),
-    ).compileSource('return print("not called")');
+    ).compileSource('return collectgarbage("count")');
     final session = NativeLuaSession();
     try {
       expect(

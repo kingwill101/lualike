@@ -1,4 +1,4 @@
-//! Stable scalar ABI for the experimental direct interpreter.
+//! Stable scalar session ABI for source and bytecode execution.
 //! No runtime imports: the bindings generator sees only this public surface.
 
 extern fn rt_session_create() ?*anyopaque;

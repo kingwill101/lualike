@@ -3,7 +3,7 @@
 Experimental Zig runtime and optional Dart native-asset package. This is **not**
 upstream Lua, and it is not yet Lua 5.5 conformant.
 
-There are two execution paths:
+The package exposes these execution paths:
 
 - The `lualike --native` compiler emits LLVM machine code linked with the runtime.
 - `NativeLuaSession` executes source using the runtime's own Zig parser and
@@ -17,12 +17,35 @@ The core `lualike` Dart package does not depend on this package.
 
 ## Runtime layout
 
-`src/lualike_rt.zig` owns values, state, execution, and library registration.
-Standard-library implementations live in `src/stdlib/`: `base.zig`, `math.zig`,
-`string.zig` (with `string_patterns.zig`), `table.zig`, `package.zig`, `io.zig`, `os.zig`,
-`debug.zig`, and `utf8.zig`. Each module receives the core value operations
-through a compile-time `Library(Core)` parameter rather than importing the
-runtime back into itself.
+```text
+src/
+  frontend/parser.zig       Lexer, parser, and syntax tree
+  source/
+    runtime.zig             Source interpreter, AOT ABI, and session bridge
+    stdlib/                 Source-engine libraries
+  bytecode/
+    vm.zig                  Chunk reader, validation, and bytecode execution
+    compiler.zig            Initial bounded source-to-bytecode lowering
+    environment.zig         Bytecode globals, modules, and object ownership
+    frame.zig               Calls and captured locals
+    table.zig               Typed bytecode tables
+    stdlib/                 Bytecode-engine libraries
+  shared/                   Patterns, numeric parsing/formatting, common rules
+  lualike_rt.zig             Native/AOT build entry point
+  native.zig                Dart native-asset entry point
+  api.zig                   Public scalar session ABI
+  bytecode_tests.zig        Standalone bytecode test entry point
+  parser_tests.zig          Standalone frontend test entry point
+```
+
+Each engine owns its library implementations and value representation.
+`Library(Core)` binds a library to its own engine at compile time, not through
+a runtime interface or conversion into the other engine's values. Shared
+utilities have no dependency on either execution engine. The existing session
+bridge remains in `source/runtime.zig` and explicitly selects source execution
+or the bytecode VM; neither path silently falls back to the other.
+The frontend is shared with the initial bytecode compiler. General source
+compilation and Zig bytecode serialization are still incomplete.
 
 ## Host integration and browser direction
 
@@ -98,11 +121,77 @@ Global reads and writes through the main `_ENV`
 upvalue use a per-session environment that can also retain tables.
 Bytecode globals persist between bytecode calls but are separate from the source
 interpreter's globals. The initial bytecode base library provides `assert`,
-`type`, `select`, `error`, and `pcall`, plus `_G` and `_VERSION`. Native calls use typed values
+`type`, `select`, `error`, `pcall`, `print`, `tonumber`, `tostring`, `next`,
+`pairs`, `ipairs`, `rawset`, `require`, and bounded `load`, plus `_G` and
+`_VERSION`. Native calls use typed values
 directly, preserving exact integers and table/function identity. These functions
 share value-only rules with the existing native source-engine adapters; protected
 call boundaries are managed by the VM. Type-name spelling has one shared mapping
 for both value representations and the legacy type-query ABI.
+
+Bytecode also supports numeric `BNOT`, `BAND`, `BOR`, `BXOR`, their constant
+forms, register-based `SHL`/`SHR`, and immediate `SHLI`/`SHRI`. Metamethod fallback
+remains unsupported. Printing and numeric concatenation share Zig-native number
+formatting. `print` uses the session output callback, or the existing native
+runtime's stderr sink when no callback is installed, and returns no values.
+
+### Pinned Zig suite test
+
+From `pkgs/lualike_rt`, run:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite api.lua bytecode'
+```
+
+The test reads the hardcoded `test/fixtures/checked_in_api.luac` path, checks
+the original `api.lua` source hash, and asserts the exact skip notice. This
+passes the file's `T == nil` path; it does **not** exercise the private C API
+tests. Ordinary reruns invoke only Zig. To regenerate the fixture after a
+compiler change, use `dart run tool/compile_api_fixture.dart` with Zig 0.16.0
+on `PATH`. The Lua source is not modified.
+
+`math.lua` now runs through its final `OK` in the pinned Zig test:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite math.lua bytecode'
+```
+
+Its fixture is generated with upstream Lua 5.5 `luac`, not the Dart compiler
+(direct compilation currently encounters a constant-folding recursion failure).
+From the repository root, regenerate it with:
+
+```sh
+pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+  -o pkgs/lualike_rt/test/fixtures/checked_in_math.luac \
+  pkgs/lualike/luascripts/test/math.lua
+```
+
+The Zig test checks the unmodified source hash, uses the runner's existing
+`_soft=true`/`_port=true` settings, and requires the final `OK` output. This
+includes native compilation through `load`, protected arithmetic errors,
+function replacements in `gsub`, random-number checks, and binary float
+round-trips. It is not a pass of the entire Lua suite or every math-test mode.
+The typed `math` and `string` modules remain partial implementations:
+binary string packing currently supports fixed-width numeric fields and
+padding, not variable strings/alignment directives; position captures in
+`gsub` are explicitly unsupported.
+`require` currently resolves cached modules through `package.loaded` only;
+filesystem, preload, and native module loaders remain unsupported.
+
+`load` accepts source or binary strings, enforces text/binary mode, and binds
+the supplied environment to the first upvalue. Text compilation currently
+supports empty chunks and return expressions (literals, globals, indexing,
+unary operations, arithmetic, and bitwise operators). Statements, calls,
+varargs, and other unsupported expressions return `nil, error`; there is no
+AST execution fallback. Source lowering has a 256-token limit, a 64-level
+expression-depth limit, and the VM's 255-register limit. Loaded prototypes
+are retained under the session's code-memory budget. Reader-function inputs
+and full source-location diagnostics are not implemented.
+
+The random generator is per-session xoshiro256**, with Lua-compatible explicit
+seeding and unbiased integer intervals. Without host entropy, the initial state
+is deterministic and no-argument `randomseed()` derives a new seed pair from
+the current generator. It does not provide cryptographic randomness.
 
 The loader validates the Lua 5.5 header, prototype sections, operand bounds,
 and branch destinations, including rejecting jumps into companion/data words.
@@ -128,13 +217,15 @@ have a 128-frame limit, and open argument/result windows are limited to 4096 slo
 Captured locals share cells that close on block exit, return, tail call, or error.
 `pcall` preserves all success results and original error objects (including nil,
 tables, functions, and byte strings), and closes only frames inside the protected
-boundary. Nested native wrappers and tail calls do not recurse through the host
-stack. Contiguous protected wrappers have a limit of 128.
+boundary. Nested protected wrappers and tail calls do not recurse through the
+host stack. Contiguous protected wrappers have a limit of 128. Native-library
+callbacks such as `gsub` re-enter the VM synchronously with a separate limit
+of 16 native callback levels and share the outer instruction budget.
 The Dart API exposes only the first scalar return, not tables/functions or a
 multiple-result list. Execution-only callers can use `discardResult: true`.
 
-Most standard-library functions (including `print`, `xpcall`, and `load`),
-generic `for`, named-vararg tables,
+Other standard-library functions (including `xpcall`), full `load` compilation,
+named-vararg tables,
 metamethods, coroutines, and to-be-closed (`TBC`) variables remain unsupported.
 Numeric `for` accepts
 numeric operands, not numeric-string coercions yet. String comparisons use byte
@@ -168,7 +259,7 @@ internal declarations currently exceed the generator's supported source surface.
 
 ```sh
 # Fast parser-only check of the checked-in Lua files; no Dart launcher.
-zig test src/parser.zig -fllvm -flld -lc \
+zig test src/parser_tests.zig -fllvm -flld -lc \
   --test-filter 'checked-in Lua scripts parse individually'
 
 # Existing exported C ABI regression functions, discovered automatically.

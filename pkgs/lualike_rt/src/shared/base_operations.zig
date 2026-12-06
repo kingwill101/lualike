@@ -1,6 +1,8 @@
 //! Representation-independent base-library semantics, shared by both engines.
 const std = @import("std");
-const parser = @import("../parser.zig");
+const parser = @import("../frontend/parser.zig");
+
+pub const floatText = @import("number_format.zig").floatText;
 
 /// One spelling rule for both runtime representations. Adapters expose only
 /// their physical tag; this mapping is specialized at compile time.
@@ -24,6 +26,16 @@ pub fn integerFromFloat(number: f64) error{NotInteger}!i64 {
 }
 
 pub fn integerFromString(bytes: []const u8) error{ ExpectedNumber, NotInteger }!i64 {
+    return switch (try parseNumber(bytes)) {
+        .integer => |n| n,
+        .number => |n| integerFromFloat(n),
+    };
+}
+
+pub const Numeric = union(enum) { integer: i64, number: f64 };
+
+/// Shared lexical rules for tonumber, arithmetic coercion, and math arguments.
+pub fn parseNumber(bytes: []const u8) error{ExpectedNumber}!Numeric {
     const text = std.mem.trim(u8, bytes, " \t\n\r\x0b\x0c");
     if (text.len == 0) return error.ExpectedNumber;
     const negative = text[0] == '-';
@@ -40,13 +52,13 @@ pub fn integerFromString(bytes: []const u8) error{ ExpectedNumber, NotInteger }!
         var value: u64 = 0;
         for (unsigned[2..]) |byte|
             value = value *% 16 +% (std.fmt.charToDigit(byte, 16) catch return error.ExpectedNumber);
-        return @bitCast(if (negative) 0 -% value else value);
+        return .{ .integer = @bitCast(if (negative) 0 -% value else value) };
     }
     if (!hexadecimal) {
-        if (std.fmt.parseInt(i64, text, 10)) |value| return value else |_| {}
+        if (std.fmt.parseInt(i64, text, 10)) |value| return .{ .integer = value } else |_| {}
     }
     const number = parser.parseLuaFloat(unsigned) catch return error.ExpectedNumber;
-    return integerFromFloat(if (negative) -number else number);
+    return .{ .number = if (negative) -number else number };
 }
 
 pub fn Operations(comptime Adapter: type) type {

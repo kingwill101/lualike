@@ -10,11 +10,24 @@
 //!   pattern.gmatchNext(&state)                    → MatchResult or null
 //!
 //! Test:
-//!   zig test src/pattern.zig
+//!   zig test src/shared/pattern.zig
 
 const std = @import("std");
 const mem = std.mem;
 const ascii = std.ascii;
+
+test "terminal classes and zero-width end matches" {
+    const digit = strFind("a1b2", "%d", 0).?;
+    try std.testing.expectEqual(@as(usize, 1), digit.start);
+    try std.testing.expectEqual(@as(usize, 2), digit.end);
+    try std.testing.expect(strFind("ab", "[ab]", 0) != null);
+    try std.testing.expect(strFind("", "", 0) != null);
+    try std.testing.expect(strFind("a", "", 1) != null);
+    try std.testing.expect(strFind("a", "", 2) == null);
+    const frontier = strFind("a", "%f[%z]", 0).?;
+    try std.testing.expectEqual(@as(usize, 1), frontier.start);
+    try std.testing.expectEqual(frontier.start, frontier.end);
+}
 
 pub const LUA_MAXCAPTURES = 32;
 pub const CAP_UNFINISHED: i32 = -1;
@@ -106,7 +119,10 @@ fn matchClass(c: u8, cl: u8) bool {
 fn matchbracketclass(c: u8, p: []const u8, ec: usize) bool {
     var sig = true;
     var i: usize = 1; // skip '['
-    if (i < ec and p[i] == '^') { sig = false; i += 1; }
+    if (i < ec and p[i] == '^') {
+        sig = false;
+        i += 1;
+    }
     while (i < ec) {
         if (p[i] == L_ESC) {
             i += 1;
@@ -142,8 +158,10 @@ fn matchbalance(ms: *MatchState, s: usize, p: []const u8) ?usize {
     var cont: i32 = 1;
     var pos = s + 1;
     while (pos < ms.src.len) {
-        if (ms.src[pos] == e) { cont -= 1; if (cont == 0) return pos + 1; }
-        else if (ms.src[pos] == p[0]) cont += 1;
+        if (ms.src[pos] == e) {
+            cont -= 1;
+            if (cont == 0) return pos + 1;
+        } else if (ms.src[pos] == p[0]) cont += 1;
         pos += 1;
     }
     return null;
@@ -174,7 +192,10 @@ fn startCapture(ms: *MatchState, s: usize, p: []const u8, what: i32) ?usize {
     ms.capture[level] = .{ .init = ms.src.ptr + s, .len = what };
     ms.level = level + 1;
     const res = match_impl(ms, s, p);
-    if (res == null) { ms.capture[level].len = CAP_UNFINISHED; ms.level = level; }
+    if (res == null) {
+        ms.capture[level].len = CAP_UNFINISHED;
+        ms.level = level;
+    }
     return res;
 }
 
@@ -211,77 +232,96 @@ fn match_impl(ms: *MatchState, start_s: usize, pat: []const u8) ?usize {
             '(' => {
                 if (pi + 1 < pat.len and pat[pi + 1] == ')') {
                     s = startCapture(ms, s, pat[pi + 2 ..], CAP_POSITION) orelse {
-                        ms.matchdepth_ += 1; return null;
+                        ms.matchdepth_ += 1;
+                        return null;
                     };
                     pi = pat.len; // consumed
                 } else {
                     s = startCapture(ms, s, pat[pi + 1 ..], CAP_UNFINISHED) orelse {
-                        ms.matchdepth_ += 1; return null;
+                        ms.matchdepth_ += 1;
+                        return null;
                     };
                     pi = pat.len; // consumed
                 }
             },
             ')' => {
                 s = endCapture(ms, s, pat[pi + 1 ..]) orelse {
-                    ms.matchdepth_ += 1; return null;
+                    ms.matchdepth_ += 1;
+                    return null;
                 };
                 pi = pat.len; // consumed
             },
             '$' => {
                 if (pi + 1 == pat.len) { // $ at end
                     const result = if (s == ms.src.len) s else null;
-                    ms.matchdepth_ += 1; return result;
+                    ms.matchdepth_ += 1;
+                    return result;
                 }
                 // $ not at end — fall through to default (treat as literal)
                 s = dflt(ms, s, pat[pi..], &pi) orelse {
-                    ms.matchdepth_ += 1; return null;
+                    ms.matchdepth_ += 1;
+                    return null;
                 };
             },
             L_ESC => {
-                if (pi + 1 >= pat.len) { ms.matchdepth_ += 1; return null; }
+                if (pi + 1 >= pat.len) {
+                    ms.matchdepth_ += 1;
+                    return null;
+                }
                 switch (pat[pi + 1]) {
                     'b' => {
                         s = matchbalance(ms, s, pat[pi + 2 ..]) orelse {
-                            ms.matchdepth_ += 1; return null;
+                            ms.matchdepth_ += 1;
+                            return null;
                         };
-                        pi += 4; continue; // skip %bxy
+                        pi += 4;
+                        continue; // skip %bxy
                     },
                     'f' => {
                         pi += 2; // skip %f
                         if (pi >= pat.len or pat[pi] != '[') {
-                            ms.matchdepth_ += 1; return null;
+                            ms.matchdepth_ += 1;
+                            return null;
                         }
                         const ep = classend(pat[pi..]) catch {
-                            ms.matchdepth_ += 1; return null;
+                            ms.matchdepth_ += 1;
+                            return null;
                         };
                         const actual_ep = pi + ep;
                         const previous: u8 = if (s == 0) 0 else ms.src[s - 1];
+                        const current: u8 = if (s == ms.src.len) 0 else ms.src[s];
                         if (!matchbracketclass(previous, pat[pi .. pi + ep], ep - 1) and
-                            matchbracketclass(ms.src[s], pat[pi .. pi + ep], ep - 1))
+                            matchbracketclass(current, pat[pi .. pi + ep], ep - 1))
                         {
-                            pi = actual_ep; continue;
+                            pi = actual_ep;
+                            continue;
                         }
-                        ms.matchdepth_ += 1; return null;
+                        ms.matchdepth_ += 1;
+                        return null;
                     },
                     '0'...'9' => {
                         // %0 = full match, %1 = first capture, etc.
                         // In Lua: '1' -> index 0, '2' -> index 1, ...
                         const cap_idx = if (pat[pi + 1] == '0') @as(usize, 0) else pat[pi + 1] - '1';
                         s = matchCapture(ms, s, cap_idx) orelse {
-                            ms.matchdepth_ += 1; return null;
+                            ms.matchdepth_ += 1;
+                            return null;
                         };
-                        pi += 2; continue;
+                        pi += 2;
+                        continue;
                     },
                     else => {
                         s = dflt(ms, s, pat[pi..], &pi) orelse {
-                            ms.matchdepth_ += 1; return null;
+                            ms.matchdepth_ += 1;
+                            return null;
                         };
                     },
                 }
             },
             else => {
                 s = dflt(ms, s, pat[pi..], &pi) orelse {
-                    ms.matchdepth_ += 1; return null;
+                    ms.matchdepth_ += 1;
+                    return null;
                 };
             },
         }
@@ -308,7 +348,7 @@ fn dflt(ms: *MatchState, s: usize, p: []const u8, pi: *usize) ?usize {
 
     if (ep >= p.len) {
         // No suffix — match one char
-        pi.* += 1;
+        pi.* += ep;
         return s + 1;
     }
 
@@ -356,13 +396,16 @@ pub fn strMatch(src: []const u8, pattern: []const u8, init: usize) ?MatchResult 
 }
 
 fn strFindAux(src: []const u8, pattern: []const u8, init: usize, is_find: bool) ?MatchResult {
-    if (init >= src.len) return null;
+    if (init > src.len) return null;
 
     // Check for special characters
     var has_specials = false;
     outer: for (pattern) |c| {
         for (SPECIALS) |s| {
-            if (c == s) { has_specials = true; break :outer; }
+            if (c == s) {
+                has_specials = true;
+                break :outer;
+            }
         }
     }
 
