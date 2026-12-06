@@ -85,11 +85,21 @@ final class NativeLuaSession {
 
   /// Executes an official Lua 5.5 binary chunk in the native register VM.
   ///
-  /// This experimental first slice returns one numeric result and supports
-  /// immediate/constant loads, register arithmetic, and numeric returns.
+  /// Supports scalar loads, arithmetic, comparisons, branches, numeric loops,
+  /// raw table operations, and globals through the main chunk's `_ENV` upvalue.
+  /// Integer results are exact signed 64-bit [int] values; floating-point
+  /// results are [double]. Nil/empty returns produce `null`; booleans are [bool]
+  /// and strings are copied [Uint8List] values.
+  ///
+  /// Bytecode globals persist across bytecode calls in this session. They are
+  /// separate from the source interpreter's globals and have no stdlib yet.
+  /// Tables stay in the native session until [close]; allocation is bounded
+  /// but unreachable table objects are not yet collected during execution.
   /// Unsupported chunks and opcodes raise [NativeLuaException]; no source
   /// interpreter fallback is attempted.
-  Object? executeBytecode(Uint8List bytes) {
+  /// Set [discardResult] for execution-only callers such as the suite runner;
+  /// successful table results are then discarded instead of crossing the ABI.
+  Object? executeBytecode(Uint8List bytes, {bool discardResult = false}) {
     if (isClosed) throw StateError('Native LuaLike session is closed');
     if (bytes.length > _maxBytecodeChunkBytes) {
       throw const NativeLuaException(1, 'ChunkLimitExceeded');
@@ -102,16 +112,24 @@ final class NativeLuaSession {
         buffer,
         bytes.length,
       );
-      if (status != 0) {
+      if (status != 0 && !(discardResult && status == 2)) {
         final message = native
             .lualike_session_error(_handle)
             .cast<Utf8>()
             .toDartString();
         throw NativeLuaException(status, message);
       }
+      if (discardResult) return null;
       return switch (native.lualike_session_result_type(_handle)) {
         0 => null,
         2 => native.lualike_session_number(_handle),
+        4 => native.lualike_session_integer(_handle),
+        1 => native.lualike_session_boolean(_handle),
+        3 => Uint8List.fromList(
+          native
+              .lualike_session_string(_handle)
+              .asTypedList(native.lualike_session_string_length(_handle)),
+        ),
         final tag => throw StateError(
           'Unsupported native bytecode result tag: $tag',
         ),

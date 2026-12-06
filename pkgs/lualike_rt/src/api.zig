@@ -7,6 +7,7 @@ extern fn rt_session_execute(session: *anyopaque, source: [*]const u8, length: u
 extern fn rt_session_execute_bytecode(session: *anyopaque, bytes: [*]const u8, length: usize) i32;
 extern fn rt_session_result_type(session: *anyopaque) u32;
 extern fn rt_session_number(session: *anyopaque) f64;
+extern fn rt_session_integer(session: *anyopaque) i64;
 extern fn rt_session_boolean(session: *anyopaque) bool;
 extern fn rt_session_string(session: *anyopaque) ?[*]const u8;
 extern fn rt_session_string_length(session: *anyopaque) usize;
@@ -33,13 +34,18 @@ export fn lualike_session_execute_bytecode(session: *anyopaque, bytes: [*]const 
     return rt_session_execute_bytecode(session, bytes, length);
 }
 
-/// Result tag: nil=0, boolean=1, number=2, byte string=3.
+/// Result tag: nil=0, boolean=1, number=2, byte string=3, bytecode integer=4.
 export fn lualike_session_result_type(session: *anyopaque) u32 {
     return rt_session_result_type(session);
 }
 
 export fn lualike_session_number(session: *anyopaque) f64 {
     return rt_session_number(session);
+}
+
+/// Exact signed 64-bit bytecode result; source execution still returns numbers.
+export fn lualike_session_integer(session: *anyopaque) i64 {
+    return rt_session_integer(session);
 }
 
 export fn lualike_session_boolean(session: *anyopaque) bool {

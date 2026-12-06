@@ -6,6 +6,219 @@ import 'package:lualike_rt/lualike_rt.dart';
 import 'package:test/test.dart';
 
 void main() {
+  Uint8List compile(String source) => Uint8List.fromList(
+    CompilePipeline(config: CompilePipelineConfig.luaBytecodeOptimized())
+        .compileSource(source)
+        .serializedBytes,
+  );
+
+  test('executes table constructors, typed keys and raw length', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final entry in <String, Object?>{
+      'local t = {}; t.answer = 42; return t.answer': 42,
+      'local t = {10, 20, 30}; return t[1] + t[2] + t[3]': 60,
+      'local t = {10, 20, 30}; return #t': 3,
+      'local t = {10, 20, 30}; t[3] = nil; return #t': 2,
+      'local t = {}; t[1] = 10; t["1"] = 20; t[true] = 30; return t[1] + t["1"] + t[true]':
+          60,
+      'local t = {}; t[1.0] = 3; t[1] = 4; return t[1.0]': 4,
+      'local t = {}; t[-0.0] = 42; return t[0]': 42,
+      'local t = {}; t[9007199254740993] = 11; t[9007199254740992.0] = 22; return t[9007199254740993] + t[9007199254740992.0]':
+          33,
+      'local t = {}; local a = {}; local b = {}; t[a] = 42; return t[a] == 42 and t[b] == nil':
+          true,
+      'local t = {}; t.self = t; return t.self == t': true,
+      'local t = {}; return t[nil]': null,
+      'local t = {}; local nan = 0/0; return t[nan]': null,
+      r'return #"a\000\255"': 3,
+      'local t = {answer = 42}; local key = "answer"; return t[key]': 42,
+    }.entries) {
+      Object? result;
+      try {
+        result = session.executeBytecode(compile(entry.key));
+      } catch (error) {
+        fail('${entry.key}: $error');
+      }
+      expect(result, entry.value, reason: entry.key);
+    }
+  });
+
+  test('table objects and byte strings persist safely between chunks', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final bytes = compile(r'saved = {}; saved["k\000"] = "v\255"; return 42');
+    expect(session.executeBytecode(bytes), 42);
+    bytes.fillRange(0, bytes.length, 0);
+    expect(session.executeBytecode(compile(r'return saved["k\000"]')), [
+      118,
+      255,
+    ]);
+    expect(
+      session.executeBytecode(
+        compile(
+          r'local old = saved["k\000"]; saved["k\000"] = "new"; return old',
+        ),
+      ),
+      [118, 255],
+    );
+    expect(
+      session.executeBytecode(compile('return saved'), discardResult: true),
+      isNull,
+    );
+    expect(
+      () => session.executeBytecode(compile('return saved')),
+      throwsA(isA<NativeLuaException>().having((e) => e.status, 'status', 2)),
+    );
+  });
+
+  test(
+    'table key and receiver errors cannot turn into successful execution',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      for (final source in [
+        'local t = {}; t[nil] = 1',
+        'local t = {}; local nan = 0/0; t[nan] = 1',
+        'local t = 1; return t.answer',
+      ]) {
+        expect(
+          () => session.executeBytecode(compile(source), discardResult: true),
+          throwsA(
+            isA<NativeLuaException>().having((e) => e.status, 'status', 1),
+          ),
+        );
+      }
+    },
+  );
+
+  test('executes upstream Lua table bytecode with typed keys', () async {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final bytes = await File('test/fixtures/upstream_tables.luac')
+        .readAsBytes();
+    expect(session.executeBytecode(bytes), 42);
+  });
+
+  test('executes scalar loads, globals and conditional selection', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final entry in <String, Object?>{
+      'return true': true,
+      'return false': false,
+      'local x; return x': null,
+      'local a = 3.0; return a': 3.0,
+      '_soft = true; _port = true; return _soft and _port': true,
+      'local x = 0; return not x': false,
+      'local x = false; return x or 42': 42,
+      'local x = true; return x and 42': 42,
+      'local a = 2; local b = 3; return a < b': true,
+      'local a = 3; local b = 3; return a == b': true,
+      'local a = 9007199254740993; local b = 9007199254740992.0; return a == b':
+          false,
+      'local a = 9007199254740993; local b = 9007199254740992.0; return a > b':
+          true,
+      'local a = 0/0; return a < 1': false,
+      'local a = 0/0; return a == a': false,
+    }.entries) {
+      Object? result;
+      try {
+        result = session.executeBytecode(compile(entry.key));
+      } catch (error) {
+        fail('${entry.key}: $error');
+      }
+      expect(result, entry.value, reason: entry.key);
+      if (entry.value is double) expect(result, isA<double>());
+    }
+  });
+
+  test('owns byte strings and exact globals across bytecode calls', () {
+    final session = NativeLuaSession();
+    final other = NativeLuaSession();
+    addTearDown(session.close);
+    addTearDown(other.close);
+    final chunk = compile(
+      r'value = "a\000\255"; exact = 9223372036854775807; return value',
+    );
+    final result = session.executeBytecode(chunk) as Uint8List;
+    chunk.fillRange(
+      0,
+      chunk.length,
+      0,
+    ); // Globals cannot borrow FFI input bytes.
+    expect(result, [97, 0, 255]);
+    expect(
+      session.executeBytecode(compile('return exact')),
+      9223372036854775807,
+    );
+    expect(
+      session.executeBytecode(
+        compile('local old = value; value = "new"; return old'),
+      ),
+      [97, 0, 255],
+    );
+    expect(other.executeBytecode(compile('return exact')), isNull);
+    expect(result, [
+      97,
+      0,
+      255,
+    ]); // Returned bytes remain valid after execution.
+  });
+
+  test('executes numeric loops and branches emitted by Dart', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final entry in <String, num>{
+      'local sum = 0; for i = 1, 4 do sum = sum + i end; return sum': 10,
+      'local sum = 0; for i = 4, 1, -1 do sum = sum + i end; return sum': 10,
+      'local sum = 0; for i = 4, 1 do sum = sum + i end; return sum': 0,
+      'local sum = 0; for i = 0.5, 2, 0.5 do sum = sum + i end; return sum':
+          5.0,
+      'local sum = 0; for i = 1, 3.9 do sum = sum + i end; return sum': 6,
+      'local sum = 0; for i = 3, 0.1, -1 do sum = sum + i end; return sum': 6,
+      'local n = 0; while n < 4 do n = n + 1 end; return n': 4,
+      'local n = 0; repeat n = n + 1 until n >= 4; return n': 4,
+      'local n = 2; if n == 2 then n = 42 else n = 0 end; return n': 42,
+      'local n = 0; for i = 9223372036854775806, 9223372036854775807 do n = n + 1 end; return n':
+          2,
+      'local n = 0; for i = 0x8000000000000001, 0x8000000000000000, -1 do n = n + 1 end; return n':
+          2,
+      'local n = 0; for i = 9223372036854775807, 0x8000000000000000, 0x8000000000000000 do n = n + 1 end; return n':
+          2,
+    }.entries) {
+      expect(
+        session.executeBytecode(compile(entry.key)),
+        entry.value,
+        reason: entry.key,
+      );
+    }
+  });
+
+  test('executes upstream Lua 5.5 control-flow bytecode', () async {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final bytes = await File('test/fixtures/upstream_control_flow.luac')
+        .readAsBytes();
+    expect(session.executeBytecode(bytes), 42);
+  });
+
+  test(
+    'reports invalid arithmetic and zero for steps rather than trapping',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      for (final source in [
+        'local x = true; return x + 1',
+        'local n = 0; for i = 1, 3, 0 do n = n + 1 end; return n',
+      ]) {
+        expect(
+          () => session.executeBytecode(compile(source)),
+          throwsA(isA<NativeLuaException>()),
+        );
+      }
+    },
+  );
+
   test('executes register arithmetic emitted by the Dart compiler', () {
     final artifact = CompilePipeline(
       config: CompilePipelineConfig.luaBytecodeOptimized(),
@@ -177,48 +390,96 @@ void main() {
     },
   );
 
-  test(
-    'rejects integer constants outside the ABI safe-integer range',
-    () async {
-      final session = NativeLuaSession();
-      try {
-        for (final source in <String>[
-          'return 9007199254740992',
-          'return 9223372036854775807',
-        ]) {
-          final artifact = CompilePipeline(
-            config: CompilePipelineConfig.luaBytecodeOptimized(),
-          ).compileSource(source);
-          expect(
-            () => session.executeBytecode(
-              Uint8List.fromList(artifact.serializedBytes),
-            ),
-            throwsA(
-              isA<NativeLuaException>().having(
-                (error) => error.message,
-                'message',
-                'UnsupportedIntegerPrecision',
-              ),
-            ),
-            reason: source,
-          );
-        }
-        final upstreamInteger = await File(
-          'test/fixtures/upstream_integer_max.luac',
-        ).readAsBytes();
-        expect(
-          () => session.executeBytecode(Uint8List.fromList(upstreamInteger)),
-          throwsA(
-            isA<NativeLuaException>().having(
-              (error) => error.message,
-              'message',
-              'UnsupportedIntegerPrecision',
-            ),
-          ),
+  test('preserves exact integer constants through the native ABI', () async {
+    final session = NativeLuaSession();
+    try {
+      for (final value in <int>[
+        9007199254740993,
+        9223372036854775807,
+        -9223372036854775808,
+      ]) {
+        // Decimal 9223372036854775808 is a float before unary minus.
+        // Lua's hexadecimal syntax represents mininteger as an integer.
+        final source = value == -9223372036854775808
+            ? 'return 0x8000000000000000'
+            : 'return $value';
+        final artifact = CompilePipeline(
+          config: CompilePipelineConfig.luaBytecodeOptimized(),
+        ).compileSource(source);
+        final result = session.executeBytecode(
+          Uint8List.fromList(artifact.serializedBytes),
         );
-      } finally {
-        session.close();
+        expect(result, isA<int>(), reason: source);
+        expect(result, value, reason: source);
       }
-    },
-  );
+      final upstreamInteger = await File(
+        'test/fixtures/upstream_integer_max.luac',
+      ).readAsBytes();
+      expect(
+        session.executeBytecode(Uint8List.fromList(upstreamInteger)),
+        9223372036854775807,
+      );
+    } finally {
+      session.close();
+    }
+  });
+
+  test('wraps integer arithmetic and keeps floating results distinct', () {
+    final pipeline = CompilePipeline(
+      config: CompilePipelineConfig.luaBytecodeOptimized(),
+    );
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final cases = <String, num>{
+      'local x = 9223372036854775807; return x + 1': -9223372036854775808,
+      'local x = 0x8000000000000000; return x - 1': 9223372036854775807,
+      'local x = 9223372036854775807; local y = 2; return x * y': -2,
+      'local x = 0x8000000000000000; local y = -1; return x // y':
+          -9223372036854775808,
+      'local x = 0x8000000000000000; local y = -1; return x % y': 0,
+      'local x = -5; local y = 3; return x // y': -2,
+      'local x = 5; local y = -3; return x % y': -1,
+      'local x = 5; local y = 2; return x / y': 2.5,
+      'local x = 5; local y = 2.5; return x + y': 7.5,
+      'local x = 2; local y = 3; return x ^ y': 8.0,
+      'local x = 1.0000000000000002; local y = 3196577161301000000; return x ^ y':
+          double.infinity,
+    };
+    for (final entry in cases.entries) {
+      final result = session.executeBytecode(
+        Uint8List.fromList(pipeline.compileSource(entry.key).serializedBytes),
+      );
+      expect(result, entry.value, reason: entry.key);
+      expect(
+        result,
+        entry.value is int ? isA<int>() : isA<double>(),
+        reason: entry.key,
+      );
+    }
+  });
+
+  test('clears exact integer result across errors and source execution', () {
+    final pipeline = CompilePipeline(
+      config: CompilePipelineConfig.luaBytecodeOptimized(),
+    );
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final bytes = Uint8List.fromList(
+      pipeline.compileSource('return 9223372036854775807').serializedBytes,
+    );
+    expect(session.executeBytecode(bytes), 9223372036854775807);
+    expect(session.execute('return 7'), allOf(isA<double>(), 7.0));
+    expect(session.executeBytecode(bytes), 9223372036854775807);
+    expect(
+      () => session.executeBytecode(Uint8List(0)),
+      throwsA(isA<NativeLuaException>()),
+    );
+    expect(
+      session.executeBytecode(
+        Uint8List.fromList(pipeline.compileSource('return').serializedBytes),
+      ),
+      isNull,
+    );
+    expect(session.executeBytecode(bytes), 9223372036854775807);
+  });
 }

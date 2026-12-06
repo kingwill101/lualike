@@ -89,17 +89,40 @@ is exposed as `null`, `bool`, `double`, or a copied `Uint8List` for Lua byte
 strings. Use `utf8.decode` for strings known to contain UTF-8. Complex results are
 rejected; this API does not expose tables, functions, callbacks, or coroutines.
 
-The bytecode entry point currently supports `LOADI`, numeric `LOADK`, `ADDI`,
-register arithmetic (`ADD`, `SUB`, `MUL`, `MOD`, `POW`, `DIV`, `IDIV`), their
-supported constant-right-hand-side forms, and single-value/empty returns. It
-also handles `VARARGPREP` and skips the numeric fast-path `MMBIN*` companion
-instruction. The loader validates the official Lua 5.5 header, prototype
-sections, bounds, and numeric layout. Unsupported instructions and nonnumeric
-constant loads fail explicitly. Because the scalar ABI uses `f64`, integer
-constants and integer arithmetic outside the conservative safe-integer range
-(`-2^53 + 1` through `2^53 - 1`) are rejected rather than rounded.
-Control-flow loops, calls, closures, globals,
-tables, and multi-value returns are not implemented by this bytecode slice.
+The bytecode entry point supports scalar moves/loads (including `LOADKX`),
+arithmetic (`ADD`, `SUB`, `MUL`, `MOD`, `POW`, `DIV`, `IDIV` and supported
+immediate/constant forms), boolean tests and scalar comparisons, branches,
+integer/float numeric `for` loops, raw table constructors/access, and
+single-value/empty returns. Global reads and writes through the main `_ENV`
+upvalue use a per-session environment that can also retain tables.
+Bytecode globals persist between bytecode calls but are separate from the source
+interpreter's globals. There are no bytecode standard-library functions yet.
+
+The loader validates the Lua 5.5 header, prototype sections, operand bounds,
+and branch destinations, including rejecting jumps into companion/data words.
+Register reads are checked at execution time, so skipped definitions do not
+silently initialize values. Unsupported instructions fail explicitly.
+`executeBytecode()` preserves signed 64-bit
+integer constants and returns them as Dart `int`; floating-point results remain
+`double`. Integer addition, subtraction, and multiplication wrap at 64 bits,
+while mixed arithmetic uses Lua's floating-point conversion rules. Source
+execution through `execute()` is unchanged and still uses `double` numbers.
+Boolean, nil, and copied byte-string results are also supported.
+Table keys preserve their types and identity: `1` and `1.0` address the same
+entry, but `"1"`, `true`, and table objects remain distinct keys. Nil removes
+an entry; nil and NaN are rejected as write keys. `LEN` returns a Lua border,
+not a count of entries in a sparse table. `SELF` performs method lookup but
+calling the resulting value is not supported yet.
+
+Table storage lives until session close, including unreachable tables and
+cycles. It has a bounded allocation budget, not a tracing collector; long-lived
+sessions that repeatedly allocate tables can exhaust that budget. Tables do not
+cross the Dart scalar API. Execution-only callers can use `discardResult: true`.
+
+Calls, closures, replacement of `_ENV`, generic `for`,
+metamethods, and multi-value returns remain unsupported. Numeric `for` accepts
+numeric operands, not numeric-string coercions yet. String comparisons use byte
+ordering (the default C locale), not locale-aware collation.
 
 Always close sessions explicitly. Do not run this runtime concurrently from
 multiple isolates: it still contains process-global state. It has no execution
@@ -183,12 +206,31 @@ or alternate suite directory is needed.
 The adapter runs source files directly rather than calling the runtime's current
 `dofile` placeholder.
 
+### Native bytecode mode
+
+From `pkgs/lualike`, use `dart run tool/test.dart --native-bytecode` to
+compile each selected source file to Lua 5.5 bytecode and execute it in Zig.
+Selection, `_soft`/`_port` defaults, subprocess timeouts, and reporting reuse
+the existing runner. `--native-rt` continues to run the source interpreter.
+The bytecode mode never falls back to source execution. Temporary chunks are
+removed even when compilation, process startup, or execution fails.
+
+This mode is a bring-up path, not a conformance pass. The normal `_soft` and
+`_port` assignments now work; simple arithmetic, branches and numeric loops can
+run through `--native-bytecode --exec`. Standard-library calls and other missing
+VM features still fail explicitly. Fixed-count `SETLIST` constructors work;
+open-result constructor tails still require the call/multiple-return work.
+Compiler failures are reported per test and
+do not abort the remaining selected files. The subprocess timeout covers native
+execution, not the in-process Dart compilation stage.
+
 ## Known runtime limitations
 
 - Parsing support is ahead of execution: global declarations, declaration
   attributes, goto/labels, named varargs, and explicit multi-expression iterator
   clauses retain their AST information but currently report unsupported execution.
-- Numbers use `f64`; integer precision and behavior differ from upstream Lua.
+- Source-interpreter numbers use `f64`; integer precision and behavior differ
+  from upstream Lua. The bytecode VM preserves distinct `i64` and `f64` values.
 - Table keys are stringified, so some distinct Lua keys collide.
 - `require` resolves registered built-in modules through a per-state loaded
   cache. Searchers, external module/file loading, and coroutine execution remain

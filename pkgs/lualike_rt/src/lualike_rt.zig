@@ -2125,11 +2125,15 @@ const RtSession = struct {
     state: *State,
     vm: Ivm,
     result: Value = nilV(),
+    exact_integer: i64 = 0,
+    has_exact_integer: bool = false,
+    bytecode_globals: bytecode.Environment = .{ .allocator = Alloc },
     error_message: [256]u8 = [_]u8{0} ** 256,
     source_arenas: std.ArrayList(std.heap.ArenaAllocator) = .empty,
 
     fn destroy(self: *RtSession) void {
         release(self.result);
+        self.bytecode_globals.deinit();
         self.vm.deinit();
         lualike_freestate(self.state);
         for (self.source_arenas.items) |*arena| arena.deinit();
@@ -2174,6 +2178,7 @@ export fn rt_session_execute(handle: *anyopaque, source: [*]const u8, len: usize
     const session: *RtSession = @ptrCast(@alignCast(handle));
     release(session.result);
     session.result = nilV();
+    session.has_exact_integer = false;
     session.error_message[0] = 0;
     session.state.err = 0;
     if (session.vm.cur()) |frame| {
@@ -2228,6 +2233,7 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
     const session: *RtSession = @ptrCast(@alignCast(handle));
     release(session.result);
     session.result = nilV();
+    session.has_exact_integer = false;
     session.error_message[0] = 0;
     session.state.err = 0;
 
@@ -2237,14 +2243,34 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
         session.setError(@errorName(err));
         return 1;
     };
-    const maybe_number = bytecode.execute(arena.allocator(), proto) catch |err| {
+    const result = bytecode.executeWithEnvironment(arena.allocator(), proto, &session.bytecode_globals) catch |err| {
         session.setError(@errorName(err));
         return 1;
     };
-    session.result = if (maybe_number) |number|
-        Value{ .type = .number, ._pad = undefined, .payload = .{ .n = number } }
-    else
-        nilV();
+    if (result) |value| switch (value) {
+        .integer => |integer| {
+            session.exact_integer = integer;
+            session.has_exact_integer = true;
+        },
+        .number => |number| {
+            session.result = Value{ .type = .number, ._pad = undefined, .payload = .{ .n = number } };
+        },
+        .nil => {},
+        .boolean => |boolean| {
+            session.result = Value{ .type = .boolean, ._pad = undefined, .payload = .{ .b = boolean } };
+        },
+        .string => |bytes_value| {
+            const string = String.init(bytes_value) catch {
+                session.setError("out of memory");
+                return 1;
+            };
+            session.result = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = string } };
+        },
+        .table => {
+            session.setError("unsupported bytecode result type");
+            return 2;
+        },
+    };
     return 0;
 }
 
@@ -2260,7 +2286,13 @@ fn ownedChunkCount(owner: *State) usize {
 
 export fn rt_session_result_type(handle: *anyopaque) u32 {
     const session: *RtSession = @ptrCast(@alignCast(handle));
+    // Tag 4 is local to the scalar session ABI, not the runtime Value enum.
+    if (session.has_exact_integer) return 4;
     return @intFromEnum(session.result.type);
+}
+export fn rt_session_integer(handle: *anyopaque) i64 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    return if (session.has_exact_integer) session.exact_integer else 0;
 }
 export fn rt_session_number(handle: *anyopaque) f64 {
     const session: *RtSession = @ptrCast(@alignCast(handle));

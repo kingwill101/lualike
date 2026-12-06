@@ -1,12 +1,33 @@
 //! Bounded reader and small register VM for Lua 5.5 binary chunks.
 const std = @import("std");
 
+// Match Lua's luai_numpow/libm behavior at overflow and underflow boundaries.
+// This native runtime already links libc; a Wasm host needs the same contract.
+extern "c" fn pow(f64, f64) f64;
+
 const max_chunk_bytes: usize = 16 * 1024 * 1024;
 const max_items: usize = 1_000_000;
 const max_saved_strings: usize = 262_144;
 const max_source_line: usize = std.math.maxInt(i32);
+const opcode_move = 0;
 const opcode_load_i = 1;
+const opcode_load_f = 2;
 const opcode_load_k = 3;
+const opcode_load_kx = 4;
+const opcode_load_false = 5;
+const opcode_false_skip = 6;
+const opcode_load_true = 7;
+const opcode_load_nil = 8;
+const opcode_get_tab_up = 11;
+const opcode_get_table = 12;
+const opcode_get_i = 13;
+const opcode_get_field = 14;
+const opcode_set_tab_up = 15;
+const opcode_set_table = 16;
+const opcode_set_i = 17;
+const opcode_set_field = 18;
+const opcode_new_table = 19;
+const opcode_self = 20;
 const opcode_add_i = 21;
 const opcode_add_k = 22;
 const opcode_sub_k = 23;
@@ -25,10 +46,29 @@ const opcode_idiv = 40;
 const opcode_mm_bin = 46;
 const opcode_mm_bin_i = 47;
 const opcode_mm_bin_k = 48;
+const opcode_unm = 49;
+const opcode_not = 51;
+const opcode_len = 52;
+const opcode_jmp = 56;
+const opcode_eq = 57;
+const opcode_lt = 58;
+const opcode_le = 59;
+const opcode_eq_k = 60;
+const opcode_eq_i = 61;
+const opcode_lt_i = 62;
+const opcode_le_i = 63;
+const opcode_gt_i = 64;
+const opcode_ge_i = 65;
+const opcode_test = 66;
+const opcode_test_set = 67;
 const opcode_return = 70;
 const opcode_return0 = 71;
 const opcode_return1 = 72;
+const opcode_for_loop = 73;
+const opcode_for_prep = 74;
+const opcode_set_list = 78;
 const opcode_vararg_prep = 83;
+const opcode_extra_arg = 84;
 
 pub const Constant = union(enum) {
     nil,
@@ -36,7 +76,11 @@ pub const Constant = union(enum) {
     integer: i64,
     number: f64,
     string: []const u8,
+    table: *Table,
 };
+
+pub const Table = @import("bytecode_table.zig").Table(Constant);
+pub const Environment = @import("bytecode_environment.zig").Environment(Constant);
 
 pub const Prototype = struct {
     code: []u32,
@@ -273,21 +317,23 @@ fn field(word: u32, shift: u5, bits: u5) u32 {
 }
 
 /// Executes the supported register subset. Unsupported opcodes fail closed.
-pub fn execute(allocator: std.mem.Allocator, proto: Prototype) !?f64 {
-    try validateInstructions(proto);
+pub fn execute(allocator: std.mem.Allocator, proto: Prototype) !?Constant {
+    return executeWithEnvironment(allocator, proto, null);
+}
+
+/// Strings borrow the prototype or are copied into the caller's execution arena.
+/// Globals use a separate, explicitly owned environment, never process globals.
+pub fn executeWithEnvironment(allocator: std.mem.Allocator, proto: Prototype, environment: ?*Environment) !?Constant {
+    try validateInstructions(allocator, proto);
     if (proto.child_count != 0) return error.UnsupportedNestedPrototype;
-    const registers = try allocator.alloc(f64, proto.max_stack);
+    const registers = try allocator.alloc(?Constant, proto.max_stack);
     defer allocator.free(registers);
-    @memset(registers, 0);
-    const integer_registers = try allocator.alloc(bool, proto.max_stack);
-    defer allocator.free(integer_registers);
-    @memset(integer_registers, false);
-    const integer_values = try allocator.alloc(i64, proto.max_stack);
-    defer allocator.free(integer_values);
-    @memset(integer_values, 0);
+    @memset(registers, null);
+    var loop_ready = [_]bool{false} ** 255;
+    var string_budget: usize = max_chunk_bytes;
     var pc: usize = 0;
     var steps: usize = 0;
-    while (pc < proto.code.len) : (pc += 1) {
+    while (pc < proto.code.len) {
         steps += 1;
         if (steps > 10_000_000) return error.InstructionLimitExceeded;
         const word = proto.code[pc];
@@ -295,115 +341,184 @@ pub fn execute(allocator: std.mem.Allocator, proto: Prototype) !?f64 {
         const a: usize = field(word, 7, 8);
         const b: usize = field(word, 16, 8);
         const c: usize = field(word, 24, 8);
+        const k = field(word, 15, 1) != 0;
         switch (op) {
+            opcode_move => registers[a] = try readRegister(registers, b),
             opcode_load_i => { // LOADI
                 const bx = (word >> 15) & 0x1ffff;
                 const value = @as(i32, @intCast(bx)) - 0xffff;
-                registers[a] = @floatFromInt(value);
-                integer_values[a] = value;
-                integer_registers[a] = true;
+                registers[a] = .{ .integer = value };
             },
-            2 => return error.UnsupportedOpcode,
-            opcode_load_k => { // LOADK
-                const bx = word >> 15;
-                if (bx >= proto.constants.len) return error.InvalidConstant;
-                switch (proto.constants[bx]) {
-                    .integer => |v| {
-                        if (!isSafeLuaInteger(v)) return error.UnsupportedIntegerPrecision;
-                        registers[a] = @floatFromInt(v);
-                        integer_values[a] = v;
-                        integer_registers[a] = true;
-                    },
-                    .number => |v| {
-                        registers[a] = v;
-                        integer_registers[a] = false;
-                    },
-                    else => return error.UnsupportedConstant,
+            opcode_load_f => registers[a] = .{ .number = @floatFromInt(@as(i32, @intCast(word >> 15)) - 0xffff) },
+            opcode_load_k => registers[a] = proto.constants[word >> 15],
+            opcode_load_kx => {
+                pc += 1;
+                registers[a] = proto.constants[proto.code[pc] >> 7];
+            },
+            opcode_load_false, opcode_false_skip => {
+                registers[a] = .{ .boolean = false };
+                if (op == opcode_false_skip) pc += 1;
+            },
+            opcode_load_true => registers[a] = .{ .boolean = true },
+            opcode_load_nil => {
+                for (registers[a .. a + b + 1]) |*slot| slot.* = .nil;
+            },
+            opcode_not => registers[a] = .{ .boolean = !truthy(try readRegister(registers, b)) },
+            opcode_unm => {
+                const value = try readRegister(registers, b);
+                registers[a] = switch (value) {
+                    .integer => |n| .{ .integer = 0 -% n },
+                    .number => |n| .{ .number = -n },
+                    else => return error.ArithmeticTypeError,
+                };
+            },
+            opcode_new_table => {
+                const env = environment orelse return error.MissingEnvironment;
+                registers[a] = .{ .table = try env.newTable() };
+                pc += 1; // NEWTABLE always owns its EXTRAARG, including zero.
+            },
+            opcode_get_table, opcode_get_i, opcode_get_field, opcode_self => {
+                const receiver = try readRegister(registers, b);
+                const table = try requireTable(receiver);
+                const key: Constant = switch (op) {
+                    opcode_get_table => try readRegister(registers, c),
+                    opcode_get_i => .{ .integer = @intCast(c) },
+                    else => proto.constants[c],
+                };
+                const value = try copyRead(allocator, table.get(key), &string_budget);
+                if (op == opcode_self) registers[a + 1] = receiver;
+                registers[a] = value;
+            },
+            opcode_set_table, opcode_set_i, opcode_set_field => {
+                const table = try requireTable(try readRegister(registers, a));
+                const key: Constant = switch (op) {
+                    opcode_set_table => try readRegister(registers, b),
+                    opcode_set_i => .{ .integer = @intCast(b) },
+                    else => proto.constants[b],
+                };
+                const value = if (k) proto.constants[c] else try readRegister(registers, c);
+                try table.set(key, value);
+            },
+            opcode_set_list => {
+                const table = try requireTable(try readRegister(registers, a));
+                const count: usize = field(word, 16, 6);
+                var offset: i64 = word >> 22;
+                if (k) {
+                    pc += 1;
+                    offset += @as(i64, proto.code[pc] >> 7) * 1024;
                 }
+                for (0..count) |index|
+                    try table.set(.{ .integer = offset + @as(i64, @intCast(index)) + 1 }, try readRegister(registers, a + index + 1));
+            },
+            opcode_len => {
+                const value = try readRegister(registers, b);
+                registers[a] = .{ .integer = switch (value) {
+                    .string => |s| @intCast(s.len),
+                    .table => |t| t.length(),
+                    else => return error.LengthTypeError,
+                } };
+            },
+            opcode_get_tab_up => {
+                const env = environment orelse return error.MissingEnvironment;
+                registers[a] = try env.get(allocator, proto.constants[c].string, &string_budget);
+            },
+            opcode_set_tab_up => {
+                const env = environment orelse return error.MissingEnvironment;
+                const value = if (k) proto.constants[c] else try readRegister(registers, c);
+                try env.set(proto.constants[b].string, value);
+            },
+            opcode_jmp => {
+                pc = try jumpTarget(pc, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len);
+                continue;
+            },
+            opcode_eq...opcode_ge_i, opcode_test, opcode_test_set => {
+                const condition = if (op == opcode_test or op == opcode_test_set)
+                    truthy(try readRegister(registers, if (op == opcode_test) a else b))
+                else blk: {
+                    const left = try readRegister(registers, a);
+                    const right: Constant = if (op == opcode_eq_k)
+                        proto.constants[b]
+                    else if (op >= opcode_eq_i)
+                        .{ .integer = @as(i64, @intCast(b)) - 127 }
+                    else
+                        try readRegister(registers, b);
+                    break :blk try comparison(op, left, right);
+                };
+                if (condition != k) {
+                    pc += 1;
+                } else if (op == opcode_test_set) {
+                    registers[a] = try readRegister(registers, b);
+                }
+            },
+            opcode_for_prep => {
+                const skip = try forPrep(registers, a);
+                loop_ready[a] = !skip;
+                if (skip) {
+                    pc = try jumpTarget(pc, @as(i64, @intCast(word >> 15)) + 1, proto.code.len);
+                    continue;
+                }
+            },
+            opcode_for_loop => {
+                if (!loop_ready[a]) return error.InvalidForState;
+                if (try forLoop(registers, a)) {
+                    pc = try jumpTarget(pc, -@as(i64, @intCast(word >> 15)), proto.code.len);
+                    continue;
+                }
+                loop_ready[a] = false;
             },
             opcode_vararg_prep => {}, // VARARGPREP has no runtime effect.
             opcode_add_i => {
                 if (b >= registers.len) return error.InvalidRegister;
                 const immediate = @as(i32, @intCast(c)) - 127;
-                if (integer_registers[b]) {
-                    const sum = @addWithOverflow(integer_values[b], immediate);
-                    if (sum[1] != 0 or !isSafeLuaInteger(sum[0]))
-                        return error.UnsupportedIntegerPrecision;
-                    integer_values[a] = sum[0];
-                    registers[a] = @floatFromInt(sum[0]);
-                    integer_registers[a] = true;
-                } else {
-                    registers[a] = registers[b] + @as(f64, @floatFromInt(immediate));
-                    integer_registers[a] = false;
-                }
+                registers[a] = switch (try readRegister(registers, b)) {
+                    .integer => |v| .{ .integer = v +% immediate },
+                    .number => |v| .{ .number = v + @as(f64, @floatFromInt(immediate)) },
+                    else => return error.ArithmeticTypeError,
+                };
                 pc += 1; // validated numeric MMBINI companion
             },
             opcode_add_k...opcode_idiv_k, opcode_add...opcode_idiv => {
                 if (b >= registers.len) return error.InvalidRegister;
                 const constant_rhs = op >= opcode_add_k and op <= opcode_idiv_k;
-                const rhs = if (constant_rhs) blk: {
+                const rhs: Constant = if (constant_rhs) blk: {
                     if (c >= proto.constants.len) return error.InvalidConstant;
-                    break :blk switch (proto.constants[c]) {
-                        .integer => |v| {
-                            if (!isSafeLuaInteger(v)) return error.UnsupportedIntegerPrecision;
-                            break :blk @as(f64, @floatFromInt(v));
-                        },
-                        .number => |v| v,
-                        else => return error.UnsupportedConstant,
-                    };
+                    break :blk proto.constants[c];
                 } else blk: {
                     if (c >= registers.len) return error.InvalidRegister;
-                    break :blk registers[c];
+                    break :blk try readRegister(registers, c);
                 };
-                const rhs_is_integer = if (constant_rhs) proto.constants[c] == .integer else integer_registers[c];
-                const integer_result = integer_registers[b] and rhs_is_integer and
-                    (op == opcode_add or op == opcode_sub or op == opcode_mul or
-                        op == opcode_mod or op == opcode_idiv or op == opcode_add_k or
-                        op == opcode_sub_k or op == opcode_mul_k or op == opcode_mod_k or
-                        op == opcode_idiv_k);
-                if (integer_result) {
-                    const rhs_integer: i64 = if (constant_rhs) switch (proto.constants[c]) {
-                        .integer => |v| v,
-                        else => unreachable,
-                    } else integer_values[c];
-                    const result_integer = try integerArithmetic(op, integer_values[b], rhs_integer);
-                    if (!isSafeLuaInteger(result_integer))
-                        return error.UnsupportedIntegerPrecision;
-                    integer_values[a] = result_integer;
-                    registers[a] = @floatFromInt(result_integer);
-                    integer_registers[a] = true;
-                } else {
-                    const result = switch (op) {
-                        opcode_add, opcode_add_k => registers[b] + rhs,
-                        opcode_sub, opcode_sub_k => registers[b] - rhs,
-                        opcode_mul, opcode_mul_k => registers[b] * rhs,
-                        opcode_mod, opcode_mod_k => luaFloatMod(registers[b], rhs),
-                        opcode_pow, opcode_pow_k => std.math.pow(f64, registers[b], rhs),
-                        opcode_div, opcode_div_k => registers[b] / rhs,
-                        opcode_idiv, opcode_idiv_k => @floor(registers[b] / rhs),
-                        else => unreachable,
-                    };
-                    registers[a] = result;
-                    integer_registers[a] = false;
-                }
+                const left = try readRegister(registers, b);
+                // Division and power always return floats, even for two integers.
+                // Read both operands before writing: A may alias B or C.
+                registers[a] = if (left == .integer and rhs == .integer and
+                    op != opcode_div and op != opcode_div_k and
+                    op != opcode_pow and op != opcode_pow_k)
+                    .{ .integer = try integerArithmetic(op, left.integer, rhs.integer) }
+                else
+                    .{ .number = floatArithmetic(op, try numericFloat(left), try numericFloat(rhs)) };
                 pc += 1; // validated numeric MMBIN or MMBINK companion
             },
             opcode_return => { // RETURN A B; B=0 means open-ended.
                 if (b == 0 or b > 2) return error.UnsupportedReturnShape;
                 if (b == 1) return null;
-                return registers[a];
+                return try readRegister(registers, a);
             },
             opcode_return0 => return null,
-            opcode_return1 => return registers[a],
+            opcode_return1 => return try readRegister(registers, a),
             opcode_mm_bin, opcode_mm_bin_i, opcode_mm_bin_k => return error.UnsupportedMetamethodOpcode,
             else => return error.UnsupportedOpcode,
         }
+        pc += 1;
     }
     return error.MissingReturn;
 }
 
-fn validateInstructions(proto: Prototype) !void {
-    var initialized = [_]bool{false} ** 255;
+fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
+    if (proto.max_stack == 0 or proto.max_stack > 255 or proto.code.len == 0 or proto.code.len > max_items)
+        return error.InvalidPrototype;
+    const starts = try allocator.alloc(bool, proto.code.len);
+    defer allocator.free(starts);
+    @memset(starts, false);
     const has_vararg_metadata = (proto.flags & 0x03) != 0;
     const has_hidden_varargs = (proto.flags & 0x01) != 0;
     if (has_vararg_metadata and
@@ -411,6 +526,7 @@ fn validateInstructions(proto: Prototype) !void {
         return error.MissingVarargPrep;
     var pc: usize = 0;
     while (pc < proto.code.len) : (pc += 1) {
+        starts[pc] = true;
         const word = proto.code[pc];
         const op = field(word, 0, 7);
         const a: usize = field(word, 7, 8);
@@ -418,18 +534,82 @@ fn validateInstructions(proto: Prototype) !void {
         const c: usize = field(word, 24, 8);
         const k = field(word, 15, 1) != 0;
         switch (op) {
-            opcode_load_i, opcode_load_k => {
+            opcode_load_i, opcode_load_f, opcode_load_k, opcode_load_kx, opcode_load_false, opcode_load_true, opcode_false_skip => {
                 if (a >= proto.max_stack) return error.InvalidRegister;
                 if (op == opcode_load_k) {
                     const bx = word >> 15;
                     if (bx >= proto.constants.len) return error.InvalidConstant;
-                    if (proto.constants[bx] != .integer and proto.constants[bx] != .number)
-                        return error.UnsupportedConstant;
-                    if (proto.constants[bx] == .integer and
-                        !isSafeLuaInteger(proto.constants[bx].integer))
-                        return error.UnsupportedIntegerPrecision;
                 }
-                initialized[a] = true;
+                if (op == opcode_load_kx) {
+                    if (pc + 1 >= proto.code.len or field(proto.code[pc + 1], 0, 7) != opcode_extra_arg)
+                        return error.InvalidExtraArg;
+                    if (proto.code[pc + 1] >> 7 >= proto.constants.len)
+                        return error.InvalidConstant;
+                    pc += 1;
+                }
+            },
+            opcode_load_nil => {
+                if (a + b >= proto.max_stack) return error.InvalidRegister;
+            },
+            opcode_move, opcode_unm, opcode_not, opcode_len, opcode_test_set => {
+                if (a >= proto.max_stack or b >= proto.max_stack) return error.InvalidRegister;
+            },
+            opcode_new_table => {
+                if (a >= proto.max_stack) return error.InvalidRegister;
+                if (pc + 1 >= proto.code.len or field(proto.code[pc + 1], 0, 7) != opcode_extra_arg)
+                    return error.InvalidExtraArg;
+                if (!k and proto.code[pc + 1] >> 7 != 0) return error.InvalidExtraArg;
+                pc += 1;
+            },
+            opcode_get_table, opcode_get_i, opcode_get_field, opcode_self => {
+                if (a >= proto.max_stack or b >= proto.max_stack or
+                    (op == opcode_self and a + 1 >= proto.max_stack))
+                    return error.InvalidRegister;
+                if (op == opcode_get_table and c >= proto.max_stack) return error.InvalidRegister;
+                if (op == opcode_get_field or op == opcode_self) {
+                    if (c >= proto.constants.len or proto.constants[c] != .string) return error.InvalidConstant;
+                }
+            },
+            opcode_set_table, opcode_set_i, opcode_set_field => {
+                if (a >= proto.max_stack or (op == opcode_set_table and b >= proto.max_stack))
+                    return error.InvalidRegister;
+                if (op == opcode_set_field and
+                    (b >= proto.constants.len or proto.constants[b] != .string))
+                    return error.InvalidConstant;
+                if (k) {
+                    if (c >= proto.constants.len) return error.InvalidConstant;
+                } else if (c >= proto.max_stack) return error.InvalidRegister;
+            },
+            opcode_set_list => {
+                const count = field(word, 16, 6);
+                if (count == 0) return error.UnsupportedOpenResults;
+                if (a + count >= proto.max_stack) return error.InvalidRegister;
+                if (k) {
+                    if (pc + 1 >= proto.code.len or field(proto.code[pc + 1], 0, 7) != opcode_extra_arg)
+                        return error.InvalidExtraArg;
+                    pc += 1;
+                }
+            },
+            opcode_get_tab_up => {
+                if (a >= proto.max_stack) return error.InvalidRegister;
+                if (b != 0 or proto.upvalue_count == 0) return error.UnsupportedUpvalue;
+                if (c >= proto.constants.len or proto.constants[c] != .string) return error.InvalidGlobalName;
+            },
+            opcode_set_tab_up => {
+                if (a != 0 or proto.upvalue_count == 0) return error.UnsupportedUpvalue;
+                if (b >= proto.constants.len or proto.constants[b] != .string) return error.InvalidGlobalName;
+                if (k) {
+                    if (c >= proto.constants.len) return error.InvalidConstant;
+                } else if (c >= proto.max_stack) return error.InvalidRegister;
+            },
+            opcode_jmp => {},
+            opcode_eq...opcode_ge_i, opcode_test => {
+                if (a >= proto.max_stack) return error.InvalidRegister;
+                if (op <= opcode_le and b >= proto.max_stack) return error.InvalidRegister;
+                if (op == opcode_eq_k and b >= proto.constants.len) return error.InvalidConstant;
+            },
+            opcode_for_prep, opcode_for_loop => {
+                if (a + 2 >= proto.max_stack) return error.InvalidRegister;
             },
             opcode_vararg_prep => {
                 if (pc != 0 or proto.flags & 0x03 == 0 or a != 0 or
@@ -443,38 +623,29 @@ fn validateInstructions(proto: Prototype) !void {
             opcode_return1 => {
                 if (b != 2 or c != 0 or k or has_hidden_varargs)
                     return error.UnsupportedReturnClose;
-                if (a >= proto.max_stack or !initialized[a])
-                    return error.UninitializedRegister;
+                if (a >= proto.max_stack) return error.InvalidRegister;
             },
             opcode_add_i => {
                 if (a >= proto.max_stack or b >= proto.max_stack) return error.InvalidRegister;
-                if (!initialized[b]) return error.UninitializedRegister;
                 try validateCompanion(proto, pc, opcode_mm_bin_i);
-                initialized[a] = true;
                 pc += 1;
             },
             opcode_add_k...opcode_idiv_k, opcode_add...opcode_idiv => {
                 if (a >= proto.max_stack or b >= proto.max_stack)
                     return error.InvalidRegister;
-                if (!initialized[b]) return error.UninitializedRegister;
                 const constant_rhs = op >= opcode_add_k and op <= opcode_idiv_k;
                 if (constant_rhs) {
                     if (c >= proto.constants.len) return error.InvalidConstant;
                     if (proto.constants[c] != .integer and proto.constants[c] != .number)
                         return error.UnsupportedConstant;
-                    if (proto.constants[c] == .integer and
-                        !isSafeLuaInteger(proto.constants[c].integer))
-                        return error.UnsupportedIntegerPrecision;
                 } else {
                     if (c >= proto.max_stack) return error.InvalidRegister;
-                    if (!initialized[c]) return error.UninitializedRegister;
                 }
                 try validateCompanion(
                     proto,
                     pc,
                     if (constant_rhs) opcode_mm_bin_k else opcode_mm_bin,
                 );
-                initialized[a] = true;
                 pc += 1;
             },
             opcode_return => {
@@ -489,7 +660,6 @@ fn validateInstructions(proto: Prototype) !void {
                     return error.InvalidReturnFlags;
                 if (count == 2) {
                     if (a >= proto.max_stack) return error.InvalidRegister;
-                    if (!initialized[a]) return error.UninitializedRegister;
                 } else if (a > proto.max_stack) {
                     return error.InvalidRegister;
                 }
@@ -497,6 +667,182 @@ fn validateInstructions(proto: Prototype) !void {
             else => return error.UnsupportedOpcode,
         }
     }
+    // No branch may land in an EXTRAARG or arithmetic companion word. Check all
+    // instructions, including unreachable ones, before executing any side effect.
+    for (proto.code, 0..) |word, index| {
+        if (!starts[index]) continue;
+        const op = field(word, 0, 7);
+        const destination: ?usize = switch (op) {
+            opcode_jmp => try jumpTarget(index, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len),
+            opcode_false_skip => try jumpTarget(index, 1, proto.code.len),
+            opcode_for_loop => try jumpTarget(index, -@as(i64, @intCast(word >> 15)), proto.code.len),
+            opcode_for_prep => try jumpTarget(index, @as(i64, @intCast(word >> 15)) + 1, proto.code.len),
+            else => null,
+        };
+        if (destination) |target| {
+            if (!starts[target]) return error.InvalidJumpTarget;
+        }
+        if (op >= opcode_eq and op <= opcode_test_set) {
+            if (index + 2 >= proto.code.len or !starts[index + 1] or !starts[index + 2] or
+                field(proto.code[index + 1], 0, 7) != opcode_jmp)
+                return error.InvalidConditionalJump;
+        }
+        if (op == opcode_for_prep) {
+            const loop_pc = (destination orelse unreachable) - 1;
+            if (!starts[loop_pc] or field(proto.code[loop_pc], 0, 7) != opcode_for_loop or
+                field(proto.code[loop_pc], 7, 8) != field(word, 7, 8) or
+                try jumpTarget(loop_pc, -@as(i64, @intCast(proto.code[loop_pc] >> 15)), proto.code.len) != index + 1)
+                return error.InvalidForState;
+        }
+    }
+}
+
+fn readRegister(registers: []const ?Constant, index: usize) !Constant {
+    return registers[index] orelse error.UninitializedRegister;
+}
+
+fn requireTable(value: Constant) !*Table {
+    return if (value == .table) value.table else error.TableTypeError;
+}
+
+fn copyRead(allocator: std.mem.Allocator, value: Constant, budget: *usize) !Constant {
+    if (value != .string) return value;
+    if (value.string.len > budget.*) return error.ExecutionMemoryLimit;
+    budget.* -= value.string.len;
+    return .{ .string = try allocator.dupe(u8, value.string) };
+}
+
+fn truthy(value: Constant) bool {
+    return switch (value) {
+        .nil => false,
+        .boolean => |b| b,
+        else => true,
+    };
+}
+
+fn jumpTarget(pc: usize, displacement: i64, length: usize) !usize {
+    const target = @as(i64, @intCast(pc)) + 1 + displacement;
+    if (target < 0 or target >= length) return error.InvalidJumpTarget;
+    return @intCast(target);
+}
+
+fn integerFloatOrder(integer: i64, number: f64) ?std.math.Order {
+    if (std.math.isNan(number)) return null;
+    if (number >= 0x1p63) return .lt;
+    if (number < -0x1p63) return .gt;
+    const truncated: i64 = @intFromFloat(number);
+    const order = std.math.order(integer, truncated);
+    if (order != .eq) return order;
+    return if (number > @trunc(number)) .lt else if (number < @trunc(number)) .gt else .eq;
+}
+
+fn numericOrder(left: Constant, right: Constant) !?std.math.Order {
+    if (left == .integer and right == .integer) return std.math.order(left.integer, right.integer);
+    if (left == .integer and right == .number) return integerFloatOrder(left.integer, right.number);
+    if (left == .number and right == .integer) {
+        const order = integerFloatOrder(right.integer, left.number) orelse return null;
+        return switch (order) {
+            .lt => .gt,
+            .eq => .eq,
+            .gt => .lt,
+        };
+    }
+    const l = try numericFloat(left);
+    const r = try numericFloat(right);
+    if (std.math.isNan(l) or std.math.isNan(r)) return null;
+    return std.math.order(l, r);
+}
+
+fn comparison(op: u32, left: Constant, right: Constant) !bool {
+    const is_equal = op == opcode_eq or op == opcode_eq_i or op == opcode_eq_k;
+    if (is_equal) {
+        if ((left == .integer or left == .number) and (right == .integer or right == .number))
+            return (try numericOrder(left, right)) == .eq;
+        if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+        return switch (left) {
+            .nil => true,
+            .boolean => |b| b == right.boolean,
+            .string => |s| std.mem.eql(u8, s, right.string),
+            .table => |t| t == right.table,
+            else => false,
+        };
+    }
+    // Byte ordering matches the default C locale; locale-aware string collation
+    // and metamethod comparison are not part of this scalar VM slice.
+    const order = if (left == .string and right == .string)
+        std.mem.order(u8, left.string, right.string)
+    else
+        (try numericOrder(left, right)) orelse return false;
+    return switch (op) {
+        opcode_lt, opcode_lt_i => order == .lt,
+        opcode_le, opcode_le_i => order != .gt,
+        opcode_gt_i => order == .gt,
+        opcode_ge_i => order != .lt,
+        else => unreachable,
+    };
+}
+
+// Lua 5.5 forprep/forloop use three slots: count-or-limit, step, and index.
+fn forPrep(registers: []?Constant, a: usize) !bool {
+    const initial = try readRegister(registers, a);
+    const limit = try readRegister(registers, a + 1);
+    const step = try readRegister(registers, a + 2);
+    if (initial == .integer and step == .integer) {
+        const start = initial.integer;
+        const increment = step.integer;
+        if (increment == 0) return error.ForStepZero;
+        const end: i64 = if (limit == .integer) limit.integer else blk: {
+            const n = try numericFloat(limit);
+            const rounded = if (increment > 0) @floor(n) else @ceil(n);
+            if (rounded >= -0x1p63 and rounded < 0x1p63) break :blk @intFromFloat(rounded);
+            if (n > 0) {
+                if (increment < 0) return true;
+                break :blk std.math.maxInt(i64);
+            } else {
+                if (increment > 0) return true;
+                break :blk std.math.minInt(i64);
+            }
+        };
+        if (if (increment > 0) start > end else start < end) return true;
+        const count: u64 = if (increment > 0)
+            (@as(u64, @bitCast(end)) -% @as(u64, @bitCast(start))) / @as(u64, @intCast(increment))
+        else
+            (@as(u64, @bitCast(start)) -% @as(u64, @bitCast(end))) / (0 -% @as(u64, @bitCast(increment)));
+        registers[a] = .{ .integer = @bitCast(count) };
+        registers[a + 1] = step;
+        registers[a + 2] = initial;
+    } else {
+        const start = try numericFloat(initial);
+        const end = try numericFloat(limit);
+        const increment = try numericFloat(step);
+        if (increment == 0) return error.ForStepZero;
+        if (if (increment > 0) end < start else start < end) return true;
+        registers[a] = .{ .number = end };
+        registers[a + 1] = .{ .number = increment };
+        registers[a + 2] = .{ .number = start };
+    }
+    return false;
+}
+
+fn forLoop(registers: []?Constant, a: usize) !bool {
+    const count = try readRegister(registers, a);
+    const step = try readRegister(registers, a + 1);
+    const index = try readRegister(registers, a + 2);
+    if (step == .integer) {
+        if (count != .integer or index != .integer or step.integer == 0) return error.InvalidForState;
+        const remaining: u64 = @bitCast(count.integer);
+        if (remaining == 0) return false;
+        registers[a] = .{ .integer = @bitCast(remaining - 1) };
+        registers[a + 2] = .{ .integer = index.integer +% step.integer };
+        return true;
+    }
+    if (step != .number or count != .number or index != .number or step.number == 0) return error.InvalidForState;
+    const next = index.number + step.number;
+    if (if (step.number > 0) next <= count.number else next >= count.number) {
+        registers[a + 2] = .{ .number = next };
+        return true;
+    }
+    return false;
 }
 
 fn validateCompanion(proto: Prototype, pc: usize, expected_opcode: u32) !void {
@@ -553,33 +899,47 @@ fn metamethodEvent(op: u32) u32 {
     };
 }
 
-fn isSafeLuaInteger(value: i64) bool {
-    return value >= -9_007_199_254_740_991 and value <= 9_007_199_254_740_991;
+/// Only numeric loads/arithmetic pass validation in this execution slice.
+fn numericFloat(value: Constant) !f64 {
+    return switch (value) {
+        .integer => |integer| @floatFromInt(integer),
+        .number => |number| number,
+        else => error.ArithmeticTypeError,
+    };
+}
+
+fn floatArithmetic(op: u32, left: f64, right: f64) f64 {
+    return switch (op) {
+        opcode_add, opcode_add_k => left + right,
+        opcode_sub, opcode_sub_k => left - right,
+        opcode_mul, opcode_mul_k => left * right,
+        opcode_mod, opcode_mod_k => luaFloatMod(left, right),
+        opcode_pow, opcode_pow_k => pow(left, right),
+        opcode_div, opcode_div_k => left / right,
+        opcode_idiv, opcode_idiv_k => @floor(left / right),
+        else => unreachable,
+    };
 }
 
 fn integerArithmetic(op: u32, left: i64, right: i64) !i64 {
     switch (op) {
         opcode_add, opcode_add_k => {
-            const result = @addWithOverflow(left, right);
-            if (result[1] != 0) return error.UnsupportedIntegerPrecision;
-            return result[0];
+            return left +% right;
         },
         opcode_sub, opcode_sub_k => {
-            const result = @subWithOverflow(left, right);
-            if (result[1] != 0) return error.UnsupportedIntegerPrecision;
-            return result[0];
+            return left -% right;
         },
         opcode_mul, opcode_mul_k => {
-            const result = @mulWithOverflow(left, right);
-            if (result[1] != 0) return error.UnsupportedIntegerPrecision;
-            return result[0];
+            return left *% right;
         },
         opcode_mod, opcode_mod_k => {
             if (right == 0) return error.IntegerDivisionByZero;
+            if (right == -1) return 0; // Includes minInt % -1 without overflow.
             return @mod(left, right);
         },
         opcode_idiv, opcode_idiv_k => {
             if (right == 0) return error.IntegerDivisionByZero;
+            if (left == std.math.minInt(i64) and right == -1) return std.math.minInt(i64);
             return @divFloor(left, right);
         },
         else => unreachable,
@@ -591,6 +951,154 @@ fn luaFloatMod(left: f64, right: f64) f64 {
     if (remainder == 0 or !std.math.isFinite(remainder))
         return remainder;
     return if ((remainder < 0) != (right < 0)) remainder + right else remainder;
+}
+
+fn testPrototype(code: []const u32, constants: []const Constant, stack: usize) Prototype {
+    return .{
+        .code = @constCast(code),
+        .constants = @constCast(constants),
+        .max_stack = stack,
+        .parameter_count = 0,
+        .flags = 0,
+        .upvalue_count = 0,
+        .child_count = 0,
+    };
+}
+
+test "skipped register definitions cannot initialize later reads" {
+    const code = [_]u32{
+        opcode_false_skip,
+        opcode_load_i | (@as(u32, 1) << 7) | (@as(u32, 0x10029) << 15),
+        opcode_return1 | (@as(u32, 1) << 7) | (@as(u32, 2) << 16),
+    };
+    try std.testing.expectError(error.UninitializedRegister, execute(std.testing.allocator, testPrototype(&code, &.{}, 2)));
+    const branch = [_]u32{
+        opcode_jmp | (@as(u32, 0x1000000) << 7), // skip R0 definition
+        opcode_load_i | (@as(u32, 0x10029) << 15),
+        opcode_return1 | (@as(u32, 2) << 16),
+    };
+    try std.testing.expectError(error.UninitializedRegister, execute(std.testing.allocator, testPrototype(&branch, &.{}, 1)));
+}
+
+test "LOADKX pairs EXTRAARG and rejects jumps into data words" {
+    const code = [_]u32{ opcode_load_kx, opcode_extra_arg, opcode_return1 | (@as(u32, 2) << 16) };
+    const constants = [_]Constant{.{ .string = "bytes\x00\xff" }};
+    try std.testing.expectEqualDeep(@as(?Constant, constants[0]), try execute(std.testing.allocator, testPrototype(&code, &constants, 1)));
+    const jump = [_]u32{
+        opcode_jmp | (@as(u32, 0x1000000) << 7), // target extra word at PC 2
+        opcode_load_kx,
+        opcode_extra_arg,
+        opcode_return1 | (@as(u32, 2) << 16),
+    };
+    try std.testing.expectError(error.InvalidJumpTarget, execute(std.testing.allocator, testPrototype(&jump, &constants, 1)));
+    try std.testing.expectError(error.InvalidExtraArg, execute(std.testing.allocator, testPrototype(code[0..1], &constants, 1)));
+    try std.testing.expectError(error.UnsupportedOpcode, execute(std.testing.allocator, testPrototype(code[1..], &constants, 1)));
+}
+
+test "malformed for loop cannot use unprepared registers as a counter" {
+    const code = [_]u32{
+        opcode_for_loop | (@as(u32, 1) << 15),
+        opcode_return0 | (@as(u32, 1) << 16),
+    };
+    try std.testing.expectError(error.InvalidForState, execute(std.testing.allocator, testPrototype(&code, &.{}, 3)));
+}
+
+test "backward jumps remain bounded by the instruction budget" {
+    const code = [_]u32{opcode_jmp | (@as(u32, 0xfffffe) << 7)};
+    try std.testing.expectError(error.InstructionLimitExceeded, execute(std.testing.allocator, testPrototype(&code, &.{}, 1)));
+}
+
+test "mixed comparisons preserve integer precision and NaN semantics" {
+    const max: Constant = .{ .integer = std.math.maxInt(i64) };
+    try std.testing.expect(try comparison(opcode_lt, max, .{ .number = 0x1p63 }));
+    try std.testing.expect(!try comparison(opcode_eq, max, .{ .number = 0x1p63 }));
+    try std.testing.expect(try comparison(opcode_eq, .{ .integer = std.math.minInt(i64) }, .{ .number = -0x1p63 }));
+    try std.testing.expect(!try comparison(opcode_le, max, .{ .number = std.math.nan(f64) }));
+    try std.testing.expect(try comparison(opcode_lt, .{ .integer = -2 }, .{ .number = -1.5 }));
+    try std.testing.expect(try comparison(opcode_lt, .{ .number = -1.5 }, .{ .integer = -1 }));
+}
+
+test "global strings own storage and reads survive replacing a global" {
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: usize = 100;
+    try env.set("key", .{ .string = "old" });
+    const old = try env.get(arena.allocator(), "key", &budget);
+    try env.set("key", .{ .string = "new" });
+    try std.testing.expectEqualStrings("old", old.string);
+    try std.testing.expectEqualStrings("new", (try env.get(arena.allocator(), "key", &budget)).string);
+    try env.set("key", .nil);
+    try std.testing.expectEqualDeep(@as(Constant, .nil), try env.get(arena.allocator(), "key", &budget));
+}
+
+test "raw tables normalize numeric keys without stringifying their identity" {
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const table = try env.newTable();
+    try table.set(.{ .integer = 1 }, .{ .integer = 10 });
+    try table.set(.{ .string = "1" }, .{ .integer = 20 });
+    try table.set(.{ .boolean = true }, .{ .integer = 30 });
+    try std.testing.expectEqual(@as(i64, 10), table.get(.{ .number = 1.0 }).integer);
+    try std.testing.expectEqual(@as(i64, 20), table.get(.{ .string = "1" }).integer);
+    try std.testing.expectEqual(@as(i64, 30), table.get(.{ .boolean = true }).integer);
+    try table.set(.{ .number = -0.0 }, .{ .integer = 42 });
+    try std.testing.expectEqual(@as(i64, 42), table.get(.{ .integer = 0 }).integer);
+    try table.set(.{ .integer = 9007199254740993 }, .{ .integer = 11 });
+    try table.set(.{ .number = 9007199254740992.0 }, .{ .integer = 22 });
+    try std.testing.expectEqual(@as(i64, 11), table.get(.{ .integer = 9007199254740993 }).integer);
+    try std.testing.expectEqual(@as(i64, 22), table.get(.{ .integer = 9007199254740992 }).integer);
+    try table.set(.{ .table = table }, .{ .table = table }); // Cycle freed at close.
+    try std.testing.expect(table.get(.{ .table = table }).table == table);
+    try std.testing.expectError(error.NaNTableKey, table.set(.{ .number = std.math.nan(f64) }, .nil));
+    try std.testing.expectError(error.NilTableKey, table.set(.nil, .{ .integer = 1 }));
+}
+
+test "table memory limits account for deletion and failed writes" {
+    var budget: usize = 256;
+    var table: Table = .{ .allocator = std.testing.allocator, .budget = &budget };
+    defer table.deinit();
+    try table.set(.{ .string = "key" }, .{ .string = "value" });
+    const before = budget;
+    try std.testing.expectError(error.TableMemoryLimit, table.set(.{ .string = "key" }, .{ .string = "x" ** 512 }));
+    try std.testing.expectEqual(before, budget);
+    try std.testing.expectEqualStrings("value", table.get(.{ .string = "key" }).string);
+    try table.set(.{ .string = "key" }, .nil);
+    try std.testing.expectEqual(@as(usize, 256), budget);
+}
+
+test "NEWTABLE requires its data word even with zero hints" {
+    const missing = [_]u32{ opcode_new_table, opcode_return0 | (@as(u32, 1) << 16) };
+    try std.testing.expectError(error.InvalidExtraArg, execute(std.testing.allocator, testPrototype(&missing, &.{}, 1)));
+}
+
+test "SELF preserves its receiver when the destination aliases it" {
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const code = [_]u32{
+        opcode_new_table,                                               opcode_extra_arg,
+        opcode_load_i | (@as(u32, 1) << 7) | (@as(u32, 0x10029) << 15),
+        opcode_set_field | (@as(u32, 1) << 24), // R0.m = R1
+        opcode_self, // R1 = R0; R0 = R0.m
+        opcode_return1 | (@as(u32, 1) << 7) | (@as(u32, 2) << 16),
+    };
+    const constants = [_]Constant{.{ .string = "m" }};
+    const result = (try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &constants, 2), &env)).?;
+    try std.testing.expect(result.table == env.tables.items[0]);
+    try std.testing.expectEqual(@as(i64, 42), result.table.get(constants[0]).integer);
+}
+
+test "SETLIST decodes Lua 5.5 vABC and extended offsets" {
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const code = [_]u32{
+        opcode_new_table,                                               opcode_extra_arg,
+        opcode_load_i | (@as(u32, 1) << 7) | (@as(u32, 0x10029) << 15), opcode_set_list | (@as(u32, 1) << 15) | (@as(u32, 1) << 16) | (@as(u32, 3) << 22),
+        opcode_extra_arg | (@as(u32, 1) << 7),                          opcode_load_i | (@as(u32, 1) << 7) | (@as(u32, 0xffff + 1028) << 15),
+        opcode_get_table | (@as(u32, 2) << 7) | (@as(u32, 1) << 24),    opcode_return1 | (@as(u32, 2) << 7) | (@as(u32, 2) << 16),
+    };
+    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 42 }), try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &.{}, 3), &env));
 }
 
 test "register VM executes LOADI and RETURN1" {
@@ -607,7 +1115,7 @@ test "register VM executes LOADI and RETURN1" {
         .upvalue_count = 0,
         .child_count = 0,
     };
-    try std.testing.expectEqual(@as(?f64, 42), try execute(std.testing.allocator, proto));
+    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 42 }), try execute(std.testing.allocator, proto));
 }
 
 test "register VM accepts Lua 5.5 RETURN0 field widths" {
@@ -621,7 +1129,7 @@ test "register VM accepts Lua 5.5 RETURN0 field widths" {
         .upvalue_count = 0,
         .child_count = 0,
     };
-    try std.testing.expectEqual(@as(?f64, null), try execute(std.testing.allocator, proto));
+    try std.testing.expectEqual(@as(?Constant, null), try execute(std.testing.allocator, proto));
 }
 
 test "empty RETURN does not read its one-past-end base register" {
@@ -639,7 +1147,7 @@ test "empty RETURN does not read its one-past-end base register" {
         .upvalue_count = 0,
         .child_count = 0,
     };
-    try std.testing.expectEqual(@as(?f64, null), try execute(std.testing.allocator, proto));
+    try std.testing.expectEqual(@as(?Constant, null), try execute(std.testing.allocator, proto));
 }
 
 test "Lua modulo follows the divisor sign for numeric types" {
@@ -647,6 +1155,50 @@ test "Lua modulo follows the divisor sign for numeric types" {
     try std.testing.expectEqual(@as(f64, -1), luaFloatMod(5, -3));
     try std.testing.expectEqual(std.math.inf(f64), luaFloatMod(-5.5, std.math.inf(f64)));
     try std.testing.expectEqual(-std.math.inf(f64), luaFloatMod(5.5, -std.math.inf(f64)));
+}
+
+test "integer arithmetic wraps at signed 64-bit boundaries" {
+    const min = std.math.minInt(i64);
+    const max = std.math.maxInt(i64);
+    try std.testing.expectEqual(min, try integerArithmetic(opcode_add, max, 1));
+    try std.testing.expectEqual(max, try integerArithmetic(opcode_sub, min, 1));
+    try std.testing.expectEqual(@as(i64, -2), try integerArithmetic(opcode_mul, max, 2));
+    try std.testing.expectEqual(min, try integerArithmetic(opcode_idiv, min, -1));
+    try std.testing.expectEqual(@as(i64, 0), try integerArithmetic(opcode_mod, min, -1));
+    try std.testing.expectEqual(@as(i64, -2), try integerArithmetic(opcode_idiv, -5, 3));
+    try std.testing.expectEqual(@as(i64, -2), try integerArithmetic(opcode_idiv, 5, -3));
+    try std.testing.expectError(error.IntegerDivisionByZero, integerArithmetic(opcode_idiv, min, 0));
+    try std.testing.expectError(error.IntegerDivisionByZero, integerArithmetic(opcode_mod, max, 0));
+}
+
+test "mixed power matches upstream libm overflow" {
+    try std.testing.expectEqual(
+        std.math.inf(f64),
+        floatArithmetic(opcode_pow, 1.0000000000000002, @floatFromInt(@as(i64, 3196577161301000000))),
+    );
+}
+
+test "register arithmetic retains integer precision and aliases its source" {
+    const code = [_]u32{
+        opcode_load_k,
+        opcode_add_i | (@as(u32, 128) << 24), // ADDI R0 R0 +1
+        opcode_mm_bin_i | (@as(u32, 128) << 16) | (@as(u32, 6) << 24),
+        opcode_return1 | (@as(u32, 2) << 16),
+    };
+    var constants = [_]Constant{.{ .integer = std.math.maxInt(i64) }};
+    const proto = Prototype{
+        .code = @constCast(&code),
+        .constants = &constants,
+        .max_stack = 1,
+        .parameter_count = 0,
+        .flags = 0,
+        .upvalue_count = 0,
+        .child_count = 0,
+    };
+    try std.testing.expectEqualDeep(
+        @as(?Constant, .{ .integer = std.math.minInt(i64) }),
+        try execute(std.testing.allocator, proto),
+    );
 }
 
 test "Lua integer varints preserve the entire signed 64-bit range" {
@@ -670,7 +1222,7 @@ test "Lua integer varints preserve the entire signed 64-bit range" {
 test "whole-prototype validation rejects code after an early return" {
     const code = [_]u32{
         opcode_return0 | (@as(u32, 1) << 16),
-        56, // JMP is unsupported, even after the returning instruction.
+        68, // CALL is unsupported, even after the returning instruction.
     };
     const proto = Prototype{
         .code = @constCast(&code),
@@ -792,7 +1344,7 @@ test "hidden-vararg RETURN C and VARARGPREP A follow Lua 5.5" {
         .upvalue_count = 0,
         .child_count = 0,
     };
-    try std.testing.expectEqual(@as(?f64, 42), try execute(std.testing.allocator, proto));
+    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 42 }), try execute(std.testing.allocator, proto));
 }
 
 test "vararg-table-only prototypes also allow VARARGPREP" {
@@ -810,7 +1362,7 @@ test "vararg-table-only prototypes also allow VARARGPREP" {
         .upvalue_count = 0,
         .child_count = 0,
     };
-    try std.testing.expectEqual(@as(?f64, 42), try execute(std.testing.allocator, proto));
+    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 42 }), try execute(std.testing.allocator, proto));
 }
 
 test "hidden-vararg prototypes require a prologue and full RETURN" {
