@@ -16,6 +16,10 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         nil_metatable: ?*TableType = null,
         function_metatable: ?*TableType = null,
         light_userdata_metatable: ?*TableType = null,
+        thread_metatable: ?*TableType = null,
+        threads: std.ArrayList(*ThreadType) = .empty,
+        main_thread: ?*ThreadType = null,
+        current_thread: ?*ThreadType = null,
         tables: std.ArrayList(*TableType) = .empty,
         userdatas: std.ArrayList(*UserdataType) = .empty,
         table_budget: usize = 16 * 1024 * 1024,
@@ -24,6 +28,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         closure_budget: usize = 16 * 1024 * 1024,
         code_arenas: std.ArrayList(std.heap.ArenaAllocator) = .empty,
         code_budget: usize = 64 * 1024 * 1024,
+        string_store: ?*@import("strings.zig").StringStore = null,
+        string_budget: usize = 64 * 1024 * 1024,
         builtins_installed: bool = false,
         random: @import("../shared/random.zig").Random = .init(0, 0),
         last_error: ?Value = null,
@@ -35,6 +41,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         } = null,
         const TableType = @import("table.zig").Table(Value);
         const UserdataType = @import("userdata.zig").FileUserdata(TableType);
+        const ThreadType = @typeInfo(@FieldType(Value, "thread")).pointer.child;
 
         /// Allocator for environment-owned objects; caller allocator remains
         /// available for borrowed input and execution-arena storage.
@@ -57,6 +64,11 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
 
         pub fn deinit(self: *Self) void {
             self.clearError();
+            for (self.threads.items) |thread| {
+                thread.deinit(self);
+                self.heap().destroy(thread);
+            }
+            self.threads.deinit(self.heap());
             // Objects live until session destruction. Traversing ownership,
             // rather than table references, also frees cycles exactly once.
             for (self.tables.items) |table| {
@@ -78,6 +90,30 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             self.cells.deinit(self.heap());
             for (self.code_arenas.items) |*arena| arena.deinit();
             self.code_arenas.deinit(self.heap());
+            if (self.string_store) |store| {
+                store.deinit();
+                self.heap().destroy(store);
+            }
+            self.string_store = null;
+        }
+
+        pub fn newThread(self: *Self, entry: Value) !*ThreadType {
+            if (self.closure_budget < @sizeOf(ThreadType)) return error.ClosureMemoryLimit;
+            const thread = try self.heap().create(ThreadType);
+            errdefer self.heap().destroy(thread);
+            thread.* = .{ .entry = entry };
+            try self.threads.append(self.heap(), thread);
+            self.closure_budget -= @sizeOf(ThreadType);
+            return thread;
+        }
+
+        pub fn mainThread(self: *Self) !*ThreadType {
+            if (self.main_thread) |thread| return thread;
+            const thread = try self.newThread(.nil);
+            thread.is_main = true;
+            thread.status = .running;
+            self.main_thread = thread;
+            return thread;
         }
 
         pub fn newTable(self: *Self) !*TableType {
@@ -85,7 +121,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             const allocator = self.heap();
             const table = try allocator.create(TableType);
             errdefer allocator.destroy(table);
-            table.* = .{ .allocator = allocator, .budget = &self.table_budget };
+            table.* = .{ .allocator = allocator, .budget = &self.table_budget, .string_store = try self.strings() };
             try self.tables.append(allocator, table);
             self.table_budget -= @sizeOf(TableType);
             return table;
@@ -158,16 +194,33 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return function;
         }
 
-        pub fn ownCapture(self: *Self, value: Value) !Value {
+        pub fn strings(self: *Self) !*@import("strings.zig").StringStore {
+            if (self.string_store) |store| return store;
+            const allocator = self.heap();
+            const store = try allocator.create(@import("strings.zig").StringStore);
+            store.* = @import("strings.zig").StringStore.init(allocator, self.string_budget);
+            self.string_store = store;
+            return store;
+        }
+
+        pub fn ownValue(self: *Self, value: Value) !Value {
             if (value != .string) return value;
-            if (value.string.len > self.closure_budget) return error.ClosureMemoryLimit;
-            const bytes = try self.heap().dupe(u8, value.string);
-            self.closure_budget -= bytes.len;
-            return .{ .string = bytes };
+            return .{ .string = try (try self.strings()).own(value.string) };
+        }
+
+        pub fn createString(self: *Self, bytes: []const u8) !Value {
+            return .{ .string = try (try self.strings()).create(bytes) };
+        }
+
+        pub fn ownCapture(self: *Self, value: Value) !Value {
+            return self.ownValue(value);
         }
 
         pub fn freeCapture(self: *Self, value: Value) void {
             if (value == .string) {
+                if (self.string_store) |store| {
+                    if (store.owns(value.string)) return;
+                }
                 self.closure_budget += value.string.len;
                 self.heap().free(value.string);
             }
@@ -197,14 +250,12 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             arena.* = std.heap.ArenaAllocator.init(self.allocator);
         }
 
-        /// Reads copy strings into the execution arena. A later assignment can
-        /// replace a global without invalidating an earlier register value.
+        /// Global values have session ownership, so reads preserve string identity.
         pub fn get(self: *Self, arena: std.mem.Allocator, name: []const u8, budget: *usize) !Value {
+            _ = arena;
+            _ = budget;
             const value = (try self.globalTable()).get(.{ .string = name });
-            if (value != .string) return value;
-            if (value.string.len > budget.*) return error.ExecutionMemoryLimit;
-            budget.* -= value.string.len;
-            return .{ .string = try arena.dupe(u8, value.string) };
+            return self.ownValue(value);
         }
 
         pub fn set(self: *Self, name: []const u8, value: Value) !void {
@@ -232,6 +283,9 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             if (self.nil_metatable) |table| try marks.value(.{ .table = table });
             if (self.function_metatable) |table| try marks.value(.{ .table = table });
             if (self.light_userdata_metatable) |table| try marks.value(.{ .table = table });
+            if (self.thread_metatable) |table| try marks.value(.{ .table = table });
+            if (self.main_thread) |thread| try marks.value(.{ .thread = thread });
+            if (self.current_thread) |thread| try marks.value(.{ .thread = thread });
             if (self.last_error) |value| try marks.value(value);
 
             try marks.trace();
@@ -256,6 +310,18 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             for (removals.items) |entry| try entry.table.set(entry.key, .nil);
 
             // Sweep only after marking completed successfully.
+            var thi: usize = 0;
+            while (thi < self.threads.items.len) {
+                const thread = self.threads.items[thi];
+                if (marks.threads.contains(thread)) {
+                    thi += 1;
+                    continue;
+                }
+                thread.deinit(self);
+                self.heap().destroy(thread);
+                self.closure_budget += @sizeOf(ThreadType);
+                _ = self.threads.swapRemove(thi);
+            }
             var ti: usize = 0;
             while (ti < self.tables.items.len) {
                 const table = self.tables.items[ti];

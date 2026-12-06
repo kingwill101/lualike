@@ -7,12 +7,14 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
         const Self = @This();
         const PrototypePtr = @FieldType(Function, "prototype");
         const Userdata = @typeInfo(@FieldType(Value, "userdata")).pointer.child;
+        const Thread = @typeInfo(@FieldType(Value, "thread")).pointer.child;
         const Task = union(enum) { value: Value, cell: *Cell, prototype: PrototypePtr };
         allocator: std.mem.Allocator,
         functions: std.AutoHashMap(*Function, void),
         cells: std.AutoHashMap(*Cell, void),
         tables: std.AutoHashMap(*Table, void),
         userdatas: std.AutoHashMap(*Userdata, void),
+        threads: std.AutoHashMap(*Thread, void),
         prototypes: std.AutoHashMap(PrototypePtr, void),
         pending: std.ArrayList(Task) = .empty,
         ephemerons: std.ArrayList(*Table) = .empty,
@@ -25,6 +27,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
                 .cells = std.AutoHashMap(*Cell, void).init(allocator),
                 .tables = std.AutoHashMap(*Table, void).init(allocator),
                 .userdatas = std.AutoHashMap(*Userdata, void).init(allocator),
+                .threads = std.AutoHashMap(*Thread, void).init(allocator),
                 .prototypes = std.AutoHashMap(PrototypePtr, void).init(allocator),
             };
         }
@@ -35,6 +38,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
             self.cells.deinit();
             self.tables.deinit();
             self.userdatas.deinit();
+            self.threads.deinit();
             self.prototypes.deinit();
         }
         pub fn value(self: *Self, item: Value) !void {
@@ -42,6 +46,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
                 .table => |ptr| (try self.tables.getOrPut(ptr)).found_existing,
                 .function => |ptr| (try self.functions.getOrPut(ptr)).found_existing,
                 .userdata => |ptr| (try self.userdatas.getOrPut(ptr)).found_existing,
+                .thread => |ptr| (try self.threads.getOrPut(ptr)).found_existing,
                 else => return,
             };
             if (!known) try self.pending.append(self.allocator, .{ .value = item });
@@ -59,6 +64,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
                 .table => |ptr| self.tables.contains(ptr),
                 .function => |ptr| self.functions.contains(ptr),
                 .userdata => |ptr| self.userdatas.contains(ptr),
+                .thread => |ptr| self.threads.contains(ptr),
                 else => true,
             };
         }
@@ -95,6 +101,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
                         .userdata => |userdata| {
                             if (userdata.metatable) |mt| try self.value(.{ .table = mt });
                         },
+                        .thread => |thread| try thread.trace(self),
                         else => unreachable,
                     },
                     .cell => |upvalue| {

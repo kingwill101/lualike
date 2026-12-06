@@ -6,6 +6,7 @@ pub fn Table(comptime Value: type) type {
         const Self = @This();
         allocator: std.mem.Allocator,
         budget: *usize,
+        string_store: ?*@import("strings.zig").StringStore = null,
         metatable: ?*Self = null,
         entries: std.HashMapUnmanaged(Value, Value, KeyContext, 80) = .empty,
         // A removed key remains a valid `next` cursor until a new-key insertion.
@@ -42,6 +43,10 @@ pub fn Table(comptime Value: type) type {
                         const address = @intFromPtr(ptr);
                         break :blk std.hash.Wyhash.hash(10, std.mem.asBytes(&address));
                     },
+                    .thread => |ptr| blk: {
+                        const address = @intFromPtr(ptr);
+                        break :blk std.hash.Wyhash.hash(11, std.mem.asBytes(&address));
+                    },
                 };
             }
 
@@ -58,6 +63,7 @@ pub fn Table(comptime Value: type) type {
                     .native => |v| v == b.native,
                     .light_userdata => |v| v == b.light_userdata,
                     .userdata => |v| v == b.userdata,
+                    .thread => |v| v == b.thread,
                 };
             }
         };
@@ -73,21 +79,24 @@ pub fn Table(comptime Value: type) type {
             return if (value == .string) value.string.len else 0;
         }
 
+        fn chargedStringSize(self: *Self, value: Value) usize {
+            return if (self.string_store == null) stringSize(value) else 0;
+        }
+
         fn copy(self: *Self, value: Value) !Value {
-            return if (value == .string)
-                .{ .string = try self.allocator.dupe(u8, value.string) }
-            else
-                value;
+            if (value != .string) return value;
+            if (self.string_store) |store| return .{ .string = try store.own(value.string) };
+            return .{ .string = try self.allocator.dupe(u8, value.string) };
         }
 
         fn free(self: *Self, value: Value) void {
-            if (value == .string) self.allocator.free(value.string);
+            if (value == .string and self.string_store == null) self.allocator.free(value.string);
         }
 
         pub fn deinit(self: *Self) void {
             var iterator = self.entries.iterator();
             while (iterator.next()) |entry| {
-                self.budget.* += entry_cost + stringSize(entry.key_ptr.*) + stringSize(entry.value_ptr.*);
+                self.budget.* += entry_cost + self.chargedStringSize(entry.key_ptr.*) + self.chargedStringSize(entry.value_ptr.*);
                 self.free(entry.key_ptr.*);
                 self.free(entry.value_ptr.*);
             }
@@ -115,7 +124,7 @@ pub fn Table(comptime Value: type) type {
         fn clearRemoved(self: *Self) void {
             var iterator = self.removed.keyIterator();
             while (iterator.next()) |key| {
-                self.budget.* += removed_cost + stringSize(key.*);
+                self.budget.* += removed_cost + self.chargedStringSize(key.*);
                 self.free(key.*);
             }
             self.removed.clearRetainingCapacity();
@@ -158,14 +167,14 @@ pub fn Table(comptime Value: type) type {
                 try self.prepareRemovals(1);
                 const old = self.entries.fetchRemove(key).?;
                 self.removed.putAssumeCapacity(old.key, cursor);
-                self.removed_bytes += removed_cost + stringSize(old.key);
-                self.budget.* += entry_cost - removed_cost + stringSize(old.value);
+                self.removed_bytes += removed_cost + self.chargedStringSize(old.key);
+                self.budget.* += entry_cost - removed_cost + self.chargedStringSize(old.value);
                 self.free(old.value);
                 return;
             }
             if (self.entries.getPtr(key)) |slot| {
-                const old_size = stringSize(slot.*);
-                const new_size = stringSize(value);
+                const old_size = self.chargedStringSize(slot.*);
+                const new_size = self.chargedStringSize(value);
                 if (new_size > self.budget.* + old_size) return error.TableMemoryLimit;
                 const owned = try self.copy(value);
                 self.free(slot.*);
@@ -173,7 +182,7 @@ pub fn Table(comptime Value: type) type {
                 self.budget.* = self.budget.* + old_size - new_size;
             } else {
                 const prepaid = self.reserved_slots != 0;
-                const cost = (if (prepaid) @as(usize, 0) else entry_cost) + stringSize(key) + stringSize(value);
+                const cost = (if (prepaid) @as(usize, 0) else entry_cost) + self.chargedStringSize(key) + self.chargedStringSize(value);
                 if (cost > self.budget.* + self.removed_bytes) return error.TableMemoryLimit;
                 const owned_key = try self.copy(key);
                 errdefer self.free(owned_key);

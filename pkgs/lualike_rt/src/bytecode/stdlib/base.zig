@@ -234,7 +234,16 @@ pub fn Library(comptime Core: type) type {
             } else @import("../compiler.zig").compileDiagnosed(allocator, source, &diagnostic) catch |err|
                 return loadFailure(ctx, diagnostic.message orelse @errorName(err));
             _ = Core.prepare(allocator, prototype.*) catch |err| return loadFailure(ctx, @errorName(err));
-            try ctx.environment.retainCode(&arena);
+            const strings = try ctx.environment.strings();
+            const checkpoint = strings.checkpoint();
+            Core.ownLiterals(ctx.environment, prototype.*) catch |err| {
+                strings.rollback(checkpoint);
+                return loadFailure(ctx, @errorName(err));
+            };
+            ctx.environment.retainCode(&arena) catch |err| {
+                strings.rollback(checkpoint);
+                return loadFailure(ctx, @errorName(err));
+            };
             const closure = try ctx.environment.newFunction(prototype);
             for (closure.upvalues, 0..) |*slot, index| {
                 const cell = try ctx.environment.newCell();

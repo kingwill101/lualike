@@ -92,6 +92,7 @@ pub fn Library(comptime Core: type) type {
                 .nil => ctx.environment.nil_metatable = metatable,
                 .function, .native => ctx.environment.function_metatable = metatable,
                 .light_userdata => ctx.environment.light_userdata_metatable = metatable,
+                .thread => ctx.environment.thread_metatable = metatable,
             }
             try ctx.output.append(ctx.environment.heap(), args[0]);
             return ctx.output.items;

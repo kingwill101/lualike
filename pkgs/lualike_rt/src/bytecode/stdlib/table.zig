@@ -72,8 +72,10 @@ pub fn Library(comptime Core: type) type {
                     try output.appendSlice(ctx.allocator, separator);
                 }
                 const value = try ctx.getIndex(args[0], .{ .integer = first + @as(i64, @intCast(i)) });
-                if (value != .string and value != .number and value != .integer)
-                    return fail(ctx, "invalid value in table for concat");
+                if (value != .string and value != .number and value != .integer) {
+                    var message: [128]u8 = undefined;
+                    return fail(ctx, try std.fmt.bufPrint(&message, "invalid value at index {d} in table for concat", .{first + @as(i64, @intCast(i))}));
+                }
                 var buffer: [64]u8 = undefined;
                 const text = try Core.valueText(&buffer, value);
                 if (text.len > Core.max_chunk_bytes - output.items.len) return error.ExecutionMemoryLimit;

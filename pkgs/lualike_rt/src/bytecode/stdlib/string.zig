@@ -2,6 +2,7 @@
 const std = @import("std");
 const pattern = @import("../../shared/pattern.zig");
 const shared = @import("../../shared/base_operations.zig");
+extern "c" fn snprintf([*]u8, usize, [*:0]const u8, ...) c_int;
 pub const max_string_bytes = 16 * 1024 * 1024;
 
 pub fn Library(comptime Core: type) type {
@@ -60,11 +61,15 @@ pub fn Library(comptime Core: type) type {
             if (args.len < 2) return fail(ctx, "number expected");
             const count = try integer(ctx, args[1]);
             const separator = if (args.len > 2) try text(ctx, args, 2) else "";
+            if (count <= 0 or (s.len == 0 and separator.len == 0))
+                return result(ctx, .{ .string = "" });
+            if (@as(u64, @intCast(count)) > std.math.maxInt(usize))
+                return fail(ctx, "resulting string too large");
             const n: usize = @intCast(@max(0, count));
-            const size = std.math.mul(usize, s.len, n) catch return error.ExecutionMemoryLimit;
-            const separators = std.math.mul(usize, separator.len, n -| 1) catch return error.ExecutionMemoryLimit;
-            const total = std.math.add(usize, size, separators) catch return error.ExecutionMemoryLimit;
-            if (total > max_string_bytes) return error.ExecutionMemoryLimit;
+            const size = std.math.mul(usize, s.len, n) catch return fail(ctx, "resulting string too large");
+            const separators = std.math.mul(usize, separator.len, n -| 1) catch return fail(ctx, "resulting string too large");
+            const total = std.math.add(usize, size, separators) catch return fail(ctx, "resulting string too large");
+            if (total > max_string_bytes) return fail(ctx, "resulting string too large");
             const output = try ctx.allocator.alloc(u8, total);
             var offset: usize = 0;
             if (total != 0) for (0..n) |i| {
@@ -134,6 +139,11 @@ pub fn Library(comptime Core: type) type {
             for (output) |*b| b.* = std.ascii.toUpper(b.*);
             return result(ctx, .{ .string = output });
         }
+        fn lower(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const output = try ctx.allocator.dupe(u8, try text(ctx, args, 0));
+            for (output) |*b| b.* = std.ascii.toLower(b.*);
+            return result(ctx, .{ .string = output });
+        }
 
         pub fn format(ctx: *Context, args: []const Value) anyerror![]const Value {
             const fmt = try text(ctx, args, 0);
@@ -155,39 +165,85 @@ pub fn Library(comptime Core: type) type {
                 }
                 var left = false;
                 var zero = false;
-                while (i < fmt.len and (fmt[i] == '-' or fmt[i] == '0')) : (i += 1) {
-                    if (fmt[i] == '-') left = true else zero = true;
+                var plus = false;
+                var space = false;
+                var alternate = false;
+                const modifiers_start = i;
+                while (i < fmt.len and std.mem.indexOfScalar(u8, "-+ #0", fmt[i]) != null) : (i += 1) {
+                    if (i - modifiers_start >= 20) return fail(ctx, "invalid format (too long)");
+                    switch (fmt[i]) {
+                        '-' => left = true,
+                        '+' => plus = true,
+                        ' ' => space = true,
+                        '#' => alternate = true,
+                        '0' => zero = true,
+                        else => unreachable,
+                    }
                 }
                 var width: usize = 0;
+                var width_digits: usize = 0;
                 while (i < fmt.len and std.ascii.isDigit(fmt[i])) : (i += 1) {
-                    width = width * 10 + fmt[i] - '0';
-                    if (width > 1024) return fail(ctx, "format width too large");
+                    if (i - modifiers_start >= 20) return fail(ctx, "invalid format (too long)");
+                    width = @min(1000, width * 10 + fmt[i] - '0');
+                    width_digits += 1;
                 }
                 var precision: ?usize = null;
+                var precision_digits: usize = 0;
                 if (i < fmt.len and fmt[i] == '.') {
                     i += 1;
                     precision = 0;
                     while (i < fmt.len and std.ascii.isDigit(fmt[i])) : (i += 1) {
-                        precision = precision.? * 10 + fmt[i] - '0';
-                        if (precision.? > 1024) return fail(ctx, "format precision too large");
+                        if (i - modifiers_start >= 20) return fail(ctx, "invalid format (too long)");
+                        precision = @min(1000, precision.? * 10 + fmt[i] - '0');
+                        precision_digits += 1;
                     }
                 }
-                if (i == fmt.len or argument >= args.len) return fail(ctx, "invalid format or missing value");
+                if (i - modifiers_start > 20) return fail(ctx, "invalid format (too long)");
+                if (i == fmt.len) return fail(ctx, "invalid conversion");
+                if (argument >= args.len) return fail(ctx, "no value");
                 const spec = fmt[i];
                 i += 1;
+                const float_spec = std.mem.indexOfScalar(u8, "feEgGaA", spec) != null;
+                if (std.mem.indexOfScalar(u8, "diuoxXfeEgGaAcsqp", spec) == null or
+                    (alternate and !(std.mem.indexOfScalar(u8, "oxX", spec) != null or float_spec)) or
+                    ((plus or space) and !(spec == 'd' or spec == 'i' or float_spec)) or
+                    (precision != null and (spec == 'c' or spec == 'p' or spec == 'q')) or
+                    (zero and (spec == 'c' or spec == 's' or spec == 'p' or spec == 'q')) or
+                    (left and zero and (spec == 'c' or spec == 's' or spec == 'p' or spec == 'q')))
+                    return fail(ctx, "invalid conversion to format");
+                if (width_digits > 2 or precision_digits > 2) return fail(ctx, "invalid conversion to format");
                 const value = args[argument];
                 argument += 1;
                 var buffer: [2048]u8 = undefined;
                 var rendered: []const u8 = switch (spec) {
-                    'd', 'i' => try std.fmt.bufPrint(&buffer, "{d}", .{try integer(ctx, value)}),
-                    'x' => try std.fmt.bufPrint(&buffer, "{x}", .{@as(u64, @bitCast(try integer(ctx, value)))}),
-                    'X' => try std.fmt.bufPrint(&buffer, "{X}", .{@as(u64, @bitCast(try integer(ctx, value)))}),
                     'q' => blk: {
-                        if (left or zero or width != 0 or precision != null)
+                        if (left or zero or plus or space or alternate or width != 0 or precision != null)
                             return fail(ctx, "specifier '%q' cannot have modifiers");
-                        if (value != .string) return fail(ctx, "unsupported literal for %q");
                         var quoted: std.ArrayList(u8) = .empty;
                         defer quoted.deinit(ctx.allocator);
+                        if (value != .string) {
+                            const literal = switch (value) {
+                                .nil => "nil",
+                                .boolean => |b| if (b) "true" else "false",
+                                .integer => |n| if (n == std.math.minInt(i64))
+                                    try std.fmt.bufPrint(&buffer, "0x{x}", .{@as(u64, 1) << 63})
+                                else
+                                    try std.fmt.bufPrint(&buffer, "{d}", .{n}),
+                                .number => |n| if (std.math.isNan(n))
+                                    "(0/0)"
+                                else if (std.math.isInf(n))
+                                    if (n < 0) "-1e9999" else "1e9999"
+                                else blk_float: {
+                                    const nfmt = try ctx.allocator.dupeZ(u8, "%a");
+                                    const count = snprintf(&buffer, buffer.len, nfmt, n);
+                                    if (count < 0 or count >= buffer.len) return error.ExecutionMemoryLimit;
+                                    break :blk_float buffer[0..@intCast(count)];
+                                },
+                                else => return fail(ctx, "no literal"),
+                            };
+                            try add(ctx, &quoted, literal);
+                            break :blk try quoted.toOwnedSlice(ctx.allocator);
+                        }
                         try add(ctx, &quoted, "\"");
                         for (value.string, 0..) |character, offset| {
                             if (character == '"' or character == '\\' or character == '\n') {
@@ -206,10 +262,14 @@ pub fn Library(comptime Core: type) type {
                         try add(ctx, &quoted, "\"");
                         break :blk try quoted.toOwnedSlice(ctx.allocator);
                     },
-                    's' => if (Core.metamethod(ctx.environment, value, "__tostring") != .nil)
-                        (try ctx.toString(value)).string
-                    else
-                        try Core.valueText(&buffer, value),
+                    's' => (try ctx.toString(value)).string,
+                    'c' => blk: {
+                        if (precision != null)
+                            return fail(ctx, "invalid conversion");
+                        const c = try integer(ctx, value);
+                        buffer[0] = @truncate(@as(u64, @bitCast(c)));
+                        break :blk buffer[0..1];
+                    },
                     'p' => blk: {
                         const address: ?usize = switch (value) {
                             .string => |s| @intFromPtr(s.ptr),
@@ -218,34 +278,84 @@ pub fn Library(comptime Core: type) type {
                             .native => |p| @intFromPtr(p),
                             .light_userdata => |p| if (p == 0) null else p,
                             .userdata => |p| @intFromPtr(p),
+                            .thread => |p| @intFromPtr(p),
                             else => null,
                         };
                         break :blk if (address) |p| try std.fmt.bufPrint(&buffer, "0x{x}", .{p}) else "(null)";
                     },
-                    'f' => blk: {
+                    'd', 'i', 'u', 'o', 'x', 'X', 'f', 'e', 'E', 'g', 'G', 'a', 'A' => blk: {
                         const number: f64 = switch (value) {
                             .integer => |n| @floatFromInt(n),
                             .number => |n| n,
+                            .string => |s| switch (try shared.parseNumber(s)) {
+                                .integer => |n| @floatFromInt(n),
+                                .number => |n| n,
+                            },
                             else => return fail(ctx, "number expected"),
                         };
-                        break :blk try std.fmt.float.render(&buffer, number, .{ .mode = .decimal, .precision = precision orelse 6 });
+                        var spec_buffer: [64]u8 = undefined;
+                        var spec_len: usize = 0;
+                        spec_buffer[spec_len] = '%';
+                        spec_len += 1;
+                        if (left) {
+                            spec_buffer[spec_len] = '-';
+                            spec_len += 1;
+                        }
+                        if (plus) {
+                            spec_buffer[spec_len] = '+';
+                            spec_len += 1;
+                        }
+                        if (space) {
+                            spec_buffer[spec_len] = ' ';
+                            spec_len += 1;
+                        }
+                        if (alternate) {
+                            spec_buffer[spec_len] = '#';
+                            spec_len += 1;
+                        }
+                        if (zero) {
+                            spec_buffer[spec_len] = '0';
+                            spec_len += 1;
+                        }
+                        if (width != 0) {
+                            const w = try std.fmt.bufPrint(spec_buffer[spec_len..], "{d}", .{width});
+                            spec_len += w.len;
+                        }
+                        if (precision) |p| {
+                            spec_buffer[spec_len] = '.';
+                            spec_len += 1;
+                            const pr = try std.fmt.bufPrint(spec_buffer[spec_len..], "{d}", .{p});
+                            spec_len += pr.len;
+                        }
+                        const is_integer = spec == 'd' or spec == 'i' or spec == 'u' or spec == 'o' or spec == 'x' or spec == 'X';
+                        if (is_integer) {
+                            spec_buffer[spec_len] = 'l';
+                            spec_buffer[spec_len + 1] = 'l';
+                            spec_len += 2;
+                        }
+                        spec_buffer[spec_len] = spec;
+                        spec_buffer[spec_len + 1] = 0;
+                        const nfmt: [*:0]const u8 = @ptrCast(&spec_buffer);
+                        const count = if (is_integer) switch (spec) {
+                            'd', 'i' => snprintf(&buffer, buffer.len, nfmt, @as(c_longlong, @intCast(try integer(ctx, value)))),
+                            'u', 'o', 'x', 'X' => snprintf(&buffer, buffer.len, nfmt, @as(c_ulonglong, @bitCast(try integer(ctx, value)))),
+                            else => unreachable,
+                        } else snprintf(&buffer, buffer.len, nfmt, number);
+                        if (count < 0 or count >= buffer.len) return error.ExecutionMemoryLimit;
+                        break :blk buffer[0..@intCast(count)];
                     },
                     else => return fail(ctx, "unsupported string format option"),
                 };
                 if (spec == 's') {
+                    if ((left or width != 0 or precision != null) and std.mem.indexOfScalar(u8, rendered, 0) != null)
+                        return fail(ctx, "string contains zeros");
                     if (precision) |p| rendered = rendered[0..@min(p, rendered.len)];
                 }
                 var field: std.ArrayList(u8) = .empty;
                 defer field.deinit(ctx.allocator);
-                if ((spec == 'd' or spec == 'i' or spec == 'x' or spec == 'X') and precision != null) {
-                    const negative = rendered.len != 0 and rendered[0] == '-';
-                    if (negative) try add(ctx, &field, "-");
-                    const digits = rendered[@intFromBool(negative)..];
-                    for (0..precision.? -| digits.len) |_| try add(ctx, &field, "0");
-                    try add(ctx, &field, digits);
-                } else try add(ctx, &field, rendered);
+                try add(ctx, &field, rendered);
                 const padding = width -| field.items.len;
-                if (!left) for (0..padding) |_| try add(ctx, &output, if (zero) "0" else " ");
+                if (!left) for (0..padding) |_| try add(ctx, &output, if (zero and precision == null) "0" else " ");
                 try add(ctx, &output, field.items);
                 if (left) for (0..padding) |_| try add(ctx, &output, " ");
             }
@@ -524,7 +634,7 @@ pub fn Library(comptime Core: type) type {
         pub fn install(env: *Core.Environment) !void {
             const table = try env.newTable();
             try table.set(.{ .string = "match" }, .{ .native = matchValues });
-            inline for (.{ "sub", "rep", "byte", "char", "find", "len", "upper", "format", "gsub", "gmatch", "pack", "unpack", "packsize", "reverse" }) |name|
+            inline for (.{ "sub", "rep", "byte", "char", "find", "len", "upper", "lower", "format", "gsub", "gmatch", "pack", "unpack", "packsize", "reverse" }) |name|
                 try table.set(.{ .string = name }, .{ .native = @field(@This(), name) });
             try env.registerModule("string", table);
             const metatable = try env.newTable();

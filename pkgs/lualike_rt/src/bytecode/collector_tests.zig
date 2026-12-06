@@ -222,6 +222,45 @@ test "new insertion reclaims removed-key budget only after it succeeds" {
     try std.testing.expectEqual(@as(usize, total), budget);
 }
 
+test "environment tables and captures retain shared string identity" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const table = try env.newTable();
+    const short_a = try env.createString("same");
+    const short_b = try env.createString("same");
+    try std.testing.expectEqual(@intFromPtr(short_a.string.ptr), @intFromPtr(short_b.string.ptr));
+    const first = try env.createString("01234567890123456789012345678901234567890");
+    const first_ptr = @intFromPtr(first.string.ptr);
+    const table_budget = env.table_budget;
+    try table.set(.{ .string = "key" }, first);
+    try std.testing.expectEqual(first_ptr, @intFromPtr(table.get(.{ .string = "key" }).string.ptr));
+    try std.testing.expectEqual(table_budget - 2 * @sizeOf(vm.Constant), env.table_budget);
+
+    const captured = try env.ownCapture(table.get(.{ .string = "key" }));
+    try std.testing.expectEqual(first_ptr, @intFromPtr(captured.string.ptr));
+    env.freeCapture(captured);
+    try env.set("global", first);
+    const global = try env.get(std.testing.allocator, "global", &env.table_budget);
+    try std.testing.expectEqual(first_ptr, @intFromPtr(global.string.ptr));
+
+    const second = try env.createString("fedcba98765432109876543210987654321098765");
+    try table.set(.{ .string = "key" }, second);
+    try std.testing.expectEqualStrings("01234567890123456789012345678901234567890", first.string);
+    try std.testing.expect(first_ptr != @intFromPtr(table.get(.{ .string = "key" }).string.ptr));
+}
+
+test "environment string budget charges shared owned strings once" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const value = try env.createString("short");
+    try env.set("one", value);
+    const charged = env.string_store.?.bytes_used;
+    const after_first = env.table_budget;
+    try env.set("one", value);
+    try std.testing.expectEqual(charged, env.string_store.?.bytes_used);
+    try std.testing.expectEqual(after_first, env.table_budget);
+}
+
 test "preallocated backing is real storage with refundable entry credits" {
     var env: vm.Environment = .{ .allocator = std.testing.allocator };
     defer env.deinit();

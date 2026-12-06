@@ -156,11 +156,47 @@ pub const Constant = union(enum) {
     table: *Table,
     function: *Closure,
     userdata: *Userdata,
+    thread: *Thread,
     native: NativeFunction,
     /// Opaque, non-owning identity for a VM object such as an upvalue cell.
     light_userdata: usize,
 };
 pub const Userdata = @import("userdata.zig").FileUserdata(Table);
+
+/// A Lua execution identity with its own frame/scratch owner. Suspension across
+/// yield is a separate step; the initial lifecycle executes entries to completion.
+pub const Thread = struct {
+    pub const Status = enum { suspended, running, normal, dead };
+    status: Status = .suspended,
+    is_main: bool = false,
+    entry: Constant = .nil,
+    state: ?*ExecutionState = null,
+    resumer: ?*Thread = null,
+
+    pub fn deinit(self: *Thread, environment: *Environment) void {
+        if (self.state) |state| {
+            state.deinit(environment.heap(), environment);
+            environment.heap().destroy(state);
+            self.state = null;
+        }
+    }
+
+    pub fn trace(self: *Thread, collector: anytype) anyerror!void {
+        try collector.value(self.entry);
+        if (self.resumer) |parent| try collector.value(.{ .thread = parent });
+        if (self.state) |state| {
+            for (state.stack.items) |frame| {
+                try collector.value(.{ .function = @constCast(frame.function) });
+                for (frame.registers.items) |slot| if (slot) |value| try collector.value(value);
+                for (frame.varargs.items) |value| try collector.value(value);
+                for (frame.captures) |slot| if (slot) |cell| try collector.cell(cell);
+            }
+            for (state.transfer.items) |value| try collector.value(value);
+            for (state.native_output.items) |value| try collector.value(value);
+            for (state.protected_output.items) |value| try collector.value(value);
+        }
+    }
+};
 
 /// Synchronous typed native calls. Results may borrow arguments, static storage,
 /// context.output, or context.allocator, never the native function's stack.
@@ -187,6 +223,88 @@ pub const NativeContext = struct {
     output: *std.ArrayList(Constant),
     execution: ?*Execution = null,
     call_site: ?struct { pc: usize, base: usize, protected: bool } = null,
+
+    pub fn resumeThread(self: *NativeContext, thread: *Thread, args: []const Constant) anyerror!void {
+        const caller = self.execution orelse return error.CallbackRequiresVm;
+        if (thread.status != .suspended or thread.is_main) {
+            try self.environment.setError(.{ .string = if (thread.status == .dead)
+                "cannot resume dead coroutine"
+            else
+                "cannot resume non-suspended coroutine" });
+            return error.LuaError;
+        }
+        if (caller.native_depth >= 16) return error.CallDepthExceeded;
+        const env = self.environment;
+        const previous = env.current_thread orelse try env.mainThread();
+        thread.status = .running;
+        thread.resumer = previous;
+        previous.status = .normal;
+        env.current_thread = thread;
+        defer {
+            env.current_thread = previous;
+            previous.status = .running;
+            thread.resumer = null;
+            thread.status = .dead;
+            thread.entry = .nil;
+            thread.deinit(env);
+        }
+        const state = try env.heap().create(ExecutionState);
+        state.* = .{ .scratch_heap = .{ .backing = env.allocator } };
+        state.scratch_arena = std.heap.ArenaAllocator.init(state.scratch_heap.allocator());
+        thread.state = state;
+        const Bootstrap = struct {
+            const code = [_]u32{
+                opcode_vararg_prep,
+                opcode_get_upvalue,
+                opcode_vararg | (1 << 7),
+                opcode_call,
+                opcode_return,
+            };
+            const descriptors = [_]UpvalueDescriptor{.{ .in_stack = false, .index = 0, .kind = 0 }};
+            const prototype: Prototype = .{
+                .code = @constCast(&code),
+                .constants = &.{},
+                .max_stack = 2,
+                .parameter_count = 0,
+                .flags = 1,
+                .upvalue_count = 1,
+                .child_count = 0,
+                .upvalues = @constCast(&descriptors),
+            };
+        };
+        const bootstrap = try env.newFunction(&Bootstrap.prototype);
+        const cell = try env.newCell();
+        cell.closed = thread.entry;
+        bootstrap.upvalues[0] = cell;
+        try pushFrame(env.heap(), &state.stack, &state.pool, bootstrap, args, 0, null);
+        var execution: Execution = .{
+            .allocator = state.scratch_arena.allocator(),
+            .environment = env,
+            .env = env,
+            .stack = &state.stack,
+            .pool = &state.pool,
+            .transfer = &state.transfer,
+            .native_output = &state.native_output,
+            .protected_output = &state.protected_output,
+            .shared_steps = caller.shared_steps orelse &caller.steps,
+            .native_depth = caller.native_depth + 1,
+            .parent = caller,
+            .scratch_heap = &state.scratch_heap,
+        };
+        defer execution.native_roots.deinit(env.heap());
+        defer execution.literal_strings.deinit(env.heap());
+        while (true) {
+            _ = execution.run() catch |err| {
+                switch (try execution.recover(err)) {
+                    .resumed => continue,
+                    .root => break,
+                }
+            };
+            break;
+        }
+        for (state.transfer.items) |value|
+            try self.output.append(env.heap(), try env.ownValue(value));
+    }
 
     /// Resolve Lua call sites. A Lua function called by C has no Lua name;
     /// traversing unrepresented native/protected frames is unsupported.
@@ -220,7 +338,7 @@ pub const NativeContext = struct {
     }
     pub fn getIndex(self: *NativeContext, receiver: Constant, key: Constant) anyerror!Constant {
         const execution = self.execution orelse return error.CallbackRequiresVm;
-        return copyRead(self.allocator, try execution.getIndex(receiver, key), &execution.string_budget);
+        return self.environment.ownValue(try execution.getIndex(receiver, key));
     }
     pub fn setIndex(self: *NativeContext, receiver: Constant, key: Constant, value: Constant) anyerror!void {
         const execution = self.execution orelse return error.CallbackRequiresVm;
@@ -264,6 +382,19 @@ pub const NativeContext = struct {
                 const result = try self.callOne(method, &.{value});
                 if (result != .string) return error.InvalidToStringResult;
                 return result;
+            }
+            const name = meta.get(.{ .string = "__name" });
+            if (name == .string) {
+                const address: ?usize = switch (value) {
+                    .table => |p| @intFromPtr(p),
+                    .function => |p| @intFromPtr(p),
+                    .native => |p| @intFromPtr(p),
+                    .userdata => |p| @intFromPtr(p),
+                    .thread => |p| @intFromPtr(p),
+                    .light_userdata => |p| p,
+                    else => null,
+                };
+                if (address) |p| return .{ .string = try std.fmt.allocPrint(self.allocator, "{s}: 0x{x}", .{ name.string, p }) };
             }
         }
         if (value == .string) return value;
@@ -367,6 +498,31 @@ pub const Prototype = struct {
     local_variables: []LocalVariable = &.{},
     upvalue_names: []?[]const u8 = &.{},
 };
+
+/// Promote literals in a freshly parsed/compiled, mutable prototype tree.
+/// Its code arena may later be released; runtime string storage is independent.
+pub fn ownLiterals(environment: *Environment, prototype: Prototype) anyerror!void {
+    const Key = struct { address: usize, length: usize };
+    var seen: std.AutoHashMapUnmanaged(Key, Constant) = .empty;
+    defer seen.deinit(environment.allocator);
+    const Walker = struct {
+        fn run(env: *Environment, proto: Prototype, cache: *@TypeOf(seen)) anyerror!void {
+            for (proto.constants) |*value| {
+                if (value.* != .string) continue;
+                const key: Key = .{ .address = @intFromPtr(value.string.ptr), .length = value.string.len };
+                if (cache.get(key)) |owned| {
+                    value.* = owned;
+                } else {
+                    const owned = try env.ownValue(value.*);
+                    try cache.put(env.allocator, key, owned);
+                    value.* = owned;
+                }
+            }
+            for (proto.children) |child| try run(env, child, cache);
+        }
+    };
+    try Walker.run(environment, prototype, &seen);
+}
 
 const Reader = struct {
     bytes: []const u8,
@@ -626,6 +782,9 @@ pub fn prepare(allocator: std.mem.Allocator, root: Prototype) !PreparedPrototype
 }
 
 pub fn openLibraries(environment: *Environment) !void {
+    // These errors must remain representable when the string budget is full.
+    _ = try environment.ownValue(.{ .string = "StringMemoryLimit" });
+    _ = try environment.ownValue(.{ .string = "OutOfMemory" });
     if (environment.builtins_installed) return;
     try @import("stdlib/base.zig").Library(@This()).install(environment);
     try @import("stdlib/math.zig").Library(@This()).install(environment);
@@ -635,6 +794,7 @@ pub fn openLibraries(environment: *Environment) !void {
     try @import("stdlib/debug.zig").Library(@This()).install(environment);
     try @import("stdlib/io.zig").Library(@This()).install(environment);
     try @import("stdlib/os.zig").Library(@This()).install(environment);
+    try @import("stdlib/coroutine.zig").Library(@This()).install(environment);
     environment.builtins_installed = true;
 }
 
@@ -656,6 +816,7 @@ pub fn rawMetatable(environment: *Environment, value: Constant) ?*Table {
         .boolean => environment.boolean_metatable,
         .nil => environment.nil_metatable,
         .function, .native => environment.function_metatable,
+        .thread => environment.thread_metatable,
         .light_userdata => environment.light_userdata_metatable,
     };
 }
@@ -676,9 +837,8 @@ fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototy
     const heap = env.heap();
     // Count physical scratch slabs, not every temporary byte-string copy.
     // Only the returned scalar string escapes into the caller's allocator.
-    var scratch_heap: @import("heap.zig").Heap = .{ .backing = env.allocator };
-    var scratch_arena = std.heap.ArenaAllocator.init(scratch_heap.allocator());
-    defer scratch_arena.deinit();
+    var state: ExecutionState = .{ .scratch_heap = .{ .backing = env.allocator } };
+    state.scratch_arena = std.heap.ArenaAllocator.init(state.scratch_heap.allocator());
     const root_cells = try heap.alloc(Upvalue, if (root_proto.child_count == 0) root_proto.upvalue_count else 0);
     defer heap.free(root_cells);
     @memset(root_cells, .{});
@@ -691,43 +851,25 @@ fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototy
         root_pointers[index] = cell;
     }
     const root = Closure{ .prototype = &root_proto, .upvalues = root_pointers[0..root_proto.upvalue_count] };
-    var stack: std.ArrayList(*Frame) = .empty;
-    var pool: std.ArrayList(*Frame) = .empty;
-    var transfer: std.ArrayList(Constant) = .empty;
-    var native_output: std.ArrayList(Constant) = .empty;
-    var protected_output: std.ArrayList(Constant) = .empty;
-    defer {
-        for (stack.items) |frame| {
-            frame.close(env, 0) catch {};
-            frame.deinit(heap);
-            heap.destroy(frame);
-        }
-        for (pool.items) |frame| {
-            frame.deinit(heap);
-            heap.destroy(frame);
-        }
-        stack.deinit(heap);
-        pool.deinit(heap);
-        transfer.deinit(heap);
-        native_output.deinit(heap);
-        protected_output.deinit(heap);
-    }
-    try pushFrame(heap, &stack, &pool, &root, &.{}, 0, null);
+    // State cleanup closes frames before root capture storage is released.
+    defer state.deinit(heap, env);
+    try pushFrame(heap, &state.stack, &state.pool, &root, &.{}, 0, 1);
     var execution: Execution = .{
-        .allocator = if (parent) |caller| caller.allocator else scratch_arena.allocator(),
+        .allocator = if (parent) |caller| caller.allocator else state.scratch_arena.allocator(),
         .environment = environment,
         .env = env,
-        .stack = &stack,
-        .pool = &pool,
-        .transfer = &transfer,
-        .native_output = &native_output,
-        .protected_output = &protected_output,
+        .stack = &state.stack,
+        .pool = &state.pool,
+        .transfer = &state.transfer,
+        .native_output = &state.native_output,
+        .protected_output = &state.protected_output,
         .shared_steps = steps,
         .native_depth = native_depth,
         .parent = parent,
-        .scratch_heap = if (parent) |caller| caller.scratch_heap else &scratch_heap,
+        .scratch_heap = if (parent) |caller| caller.scratch_heap else &state.scratch_heap,
     };
     defer execution.native_roots.deinit(heap);
+    defer execution.literal_strings.deinit(heap);
     while (true) {
         const result = execution.run() catch |err| {
             switch (try execution.recover(err)) {
@@ -741,6 +883,36 @@ fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototy
         return if (parent != null) result else escapeResult(allocator, result);
     }
 }
+
+/// Owns storage backing an Execution independently of its interpreter control
+/// object, so a future suspended execution can retain these allocations.
+const ExecutionState = struct {
+    scratch_heap: @import("heap.zig").Heap,
+    scratch_arena: std.heap.ArenaAllocator = undefined,
+    stack: std.ArrayList(*Frame) = .empty,
+    pool: std.ArrayList(*Frame) = .empty,
+    transfer: std.ArrayList(Constant) = .empty,
+    native_output: std.ArrayList(Constant) = .empty,
+    protected_output: std.ArrayList(Constant) = .empty,
+
+    fn deinit(self: *ExecutionState, allocator: std.mem.Allocator, env: *Environment) void {
+        for (self.stack.items) |frame| {
+            frame.close(env, 0) catch {};
+            frame.deinit(allocator);
+            allocator.destroy(frame);
+        }
+        for (self.pool.items) |frame| {
+            frame.deinit(allocator);
+            allocator.destroy(frame);
+        }
+        self.stack.deinit(allocator);
+        self.pool.deinit(allocator);
+        self.transfer.deinit(allocator);
+        self.native_output.deinit(allocator);
+        self.protected_output.deinit(allocator);
+        self.scratch_arena.deinit();
+    }
+};
 
 fn escapeResult(allocator: std.mem.Allocator, result: ?Constant) !?Constant {
     const value = result orelse return null;
@@ -757,12 +929,26 @@ const Execution = struct {
     native_output: *std.ArrayList(Constant),
     protected_output: *std.ArrayList(Constant),
     native_roots: std.ArrayList(Constant) = .empty,
+    // Low-level callers can supply borrowed prototype constants. Memoize their
+    // promotion for this execution without mutating possibly static arrays.
+    literal_strings: std.AutoHashMapUnmanaged(usize, Constant) = .empty,
     string_budget: usize = max_chunk_bytes,
     steps: usize = 0,
     shared_steps: ?*usize = null,
     native_depth: usize = 0,
     parent: ?*Execution = null,
     scratch_heap: *@import("heap.zig").Heap,
+
+    fn literal(self: *Execution, prototype: Prototype, index: usize) !Constant {
+        const value = prototype.constants[index];
+        if (value != .string) return value;
+        const key = @intFromPtr(&prototype.constants[index]);
+        if (self.literal_strings.get(key)) |owned| return owned;
+        try self.literal_strings.ensureUnusedCapacity(self.env.heap(), 1);
+        const owned = try self.env.ownValue(value);
+        self.literal_strings.putAssumeCapacity(key, owned);
+        return owned;
+    }
 
     fn collect(self: *Execution) !void {
         // Backing allocation here is deliberate: temporary tracing roots are
@@ -864,10 +1050,10 @@ const Execution = struct {
                     registers[a] = .{ .integer = value };
                 },
                 opcode_load_f => registers[a] = .{ .number = @floatFromInt(@as(i32, @intCast(word >> 15)) - 0xffff) },
-                opcode_load_k => registers[a] = proto.constants[word >> 15],
+                opcode_load_k => registers[a] = try self.literal(proto, word >> 15),
                 opcode_load_kx => {
                     pc += 1;
-                    registers[a] = proto.constants[proto.code[pc] >> 7];
+                    registers[a] = try self.literal(proto, proto.code[pc] >> 7);
                 },
                 opcode_load_false, opcode_false_skip => {
                     registers[a] = .{ .boolean = false };
@@ -878,7 +1064,7 @@ const Execution = struct {
                     for (registers[a .. a + b + 1]) |*slot| slot.* = .nil;
                 },
                 opcode_get_upvalue => {
-                    registers[a] = try copyRead(allocator, try frame.function.upvalues[b].get(), &self.string_budget);
+                    registers[a] = try env.ownValue(try frame.function.upvalues[b].get());
                 },
                 opcode_set_upvalue => try frame.function.upvalues[b].set(env, try readRegister(registers, a)),
                 opcode_closure => {
@@ -918,7 +1104,7 @@ const Execution = struct {
                         else
                             frame.varargs.items[index];
                         frame.registers.items[a + index] = if (table != null)
-                            try copyRead(allocator, value, &self.string_budget)
+                            try env.ownValue(value)
                         else
                             value;
                     }
@@ -994,7 +1180,7 @@ const Execution = struct {
                         opcode_get_i => .{ .integer = @intCast(c) },
                         else => proto.constants[c],
                     };
-                    const value = try copyRead(allocator, try self.getIndex(receiver, key), &self.string_budget);
+                    const value = try env.ownValue(try self.getIndex(receiver, key));
                     if (op == opcode_self) registers[a + 1] = receiver;
                     registers[a] = value;
                 },
@@ -1005,7 +1191,7 @@ const Execution = struct {
                         opcode_set_i => .{ .integer = @intCast(b) },
                         else => proto.constants[b],
                     };
-                    const value = if (k) proto.constants[c] else try readRegister(registers, c);
+                    const value = if (k) try self.literal(proto, c) else try readRegister(registers, c);
                     try self.setIndex(receiver, key, value);
                 },
                 opcode_set_list => {
@@ -1027,15 +1213,15 @@ const Execution = struct {
                 },
                 opcode_concat => {
                     const result = try self.concat(registers[a .. a + b]);
-                    registers[a] = result;
+                    registers[a] = try env.ownValue(result);
                 },
                 opcode_get_tab_up => {
                     const receiver = try frame.function.upvalues[b].get();
-                    registers[a] = try copyRead(allocator, try self.getIndex(receiver, proto.constants[c]), &self.string_budget);
+                    registers[a] = try env.ownValue(try self.getIndex(receiver, proto.constants[c]));
                 },
                 opcode_set_tab_up => {
                     const receiver = try frame.function.upvalues[a].get();
-                    const value = if (k) proto.constants[c] else try readRegister(registers, c);
+                    const value = if (k) try self.literal(proto, c) else try readRegister(registers, c);
                     try self.setIndex(receiver, proto.constants[b], value);
                 },
                 opcode_jmp => {
@@ -1450,9 +1636,16 @@ const Execution = struct {
         if (callee == .native) {
             if (tail) try frame.close(self.env, 0);
             self.native_output.clearRetainingCapacity();
+            // Native temporaries cannot accumulate after a caught failure.
+            // Results are promoted before this scope releases their buffers.
+            // Back this scope directly, not with the execution arena: arena
+            // alignment gaps can prevent a parent arena from reclaiming blocks.
+            var native_arena = std.heap.ArenaAllocator.init(self.env.allocator);
+            defer native_arena.deinit();
+            defer self.native_output.clearRetainingCapacity();
             var context: NativeContext = .{
                 .environment = self.env,
-                .allocator = self.allocator,
+                .allocator = native_arena.allocator(),
                 .output = self.native_output,
                 .execution = self,
                 .call_site = .{ .pc = pc, .base = a, .protected = prefixes != 0 },
@@ -1460,7 +1653,14 @@ const Execution = struct {
             const returned = callee.native(&context, self.transfer.items) catch |err|
                 return self.callFailure(site, prefixes, err);
             if (returned.len > max_values) return self.callFailure(site, prefixes, error.ResultLimitExceeded);
-            return self.deliver(site, prefixes, returned) catch |err|
+            // Native results may borrow temporary buffers. Publish immutable
+            // session values before they reach registers, captures, or tables.
+            const owned = self.allocator.alloc(Constant, returned.len) catch |err|
+                return self.callFailure(site, prefixes, err);
+            defer self.allocator.free(owned);
+            for (returned, 0..) |value, index| owned[index] = self.env.ownValue(value) catch |err|
+                return self.callFailure(site, prefixes, err);
+            return self.deliver(site, prefixes, owned) catch |err|
                 self.callFailure(site, prefixes, err);
         }
         if (tail) {
@@ -1504,9 +1704,9 @@ const Execution = struct {
 
     fn protectedFailure(self: *Execution, err: anyerror, prefixes: usize) ![]const Constant {
         const value = if (err == error.LuaError and self.env.last_error != null)
-            try copyRead(self.allocator, self.env.last_error.?, &self.string_budget)
+            try self.env.ownValue(self.env.last_error.?)
         else
-            Constant{ .string = runtimeErrorMessage(err) };
+            try self.env.ownValue(.{ .string = runtimeErrorMessage(err) });
         self.env.clearError();
         self.protected_output.clearRetainingCapacity();
         try self.protected_output.ensureTotalCapacity(self.env.heap(), prefixes + 1);
@@ -1563,13 +1763,14 @@ fn runtimeErrorMessage(err: anyerror) []const u8 {
         error.NaNTableKey => "table index is NaN",
         error.ForStepZero => "'for' step is zero",
         error.CallDepthExceeded => "stack overflow",
+        error.InvalidToStringResult => "'__tostring' must return a string",
         else => @errorName(err),
     };
 }
 
 fn rootResult(value: ?Constant, environment: ?*Environment) !?Constant {
     if (value) |result| {
-        if (environment == null and (result == .table or result == .function or result == .userdata))
+        if (environment == null and (result == .table or result == .function or result == .userdata or result == .thread))
             return error.MissingEnvironment;
     }
     return value;
@@ -1603,16 +1804,23 @@ fn prefixResults(heap: std.mem.Allocator, output: *std.ArrayList(Constant), scra
 
 fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), output: *std.ArrayList(Constant), scratch: *std.ArrayList(Constant), returned: []const Constant) !Completion {
     const frame = stack.items[stack.items.len - 1];
-    const expected: ?usize = if (stack.items.len == 1) 1 else frame.return_count;
+    const expected = frame.return_count;
     const values = try prefixResults(heap, output, scratch, frame.protected_prefixes, returned, expected);
     try frame.close(env, 0);
     // Keep the callee (and its protected boundary) alive until delivery succeeds.
     if (stack.items.len > 1)
         try storeResults(heap, stack.items[stack.items.len - 2], frame.return_base, expected, values);
+    if (stack.items.len == 1) {
+        if (values.ptr != scratch.items.ptr) {
+            try scratch.ensureTotalCapacity(heap, values.len);
+            scratch.clearRetainingCapacity();
+            scratch.appendSliceAssumeCapacity(values);
+        } else scratch.shrinkRetainingCapacity(values.len);
+    }
     _ = stack.pop();
     recycleFrame(heap, pool, frame);
     if (stack.items.len == 0)
-        return .{ .root = if (values.len == 0) null else values[0] };
+        return .{ .root = if (scratch.items.len == 0) null else scratch.items[0] };
     return .resumed;
 }
 
@@ -2030,13 +2238,6 @@ fn bitwise(op: u32, left: i64, right: i64) i64 {
     };
 }
 
-fn copyRead(allocator: std.mem.Allocator, value: Constant, budget: *usize) !Constant {
-    if (value != .string) return value;
-    if (value.string.len > budget.*) return error.ExecutionMemoryLimit;
-    budget.* -= value.string.len;
-    return .{ .string = try allocator.dupe(u8, value.string) };
-}
-
 /// Default spelling shared by printing and numeric concatenation. Metamethod
 /// dispatch belongs to the VM, not this representation-only conversion.
 pub fn valueText(buffer: []u8, value: Constant) ![]const u8 {
@@ -2049,6 +2250,7 @@ pub fn valueText(buffer: []u8, value: Constant) ![]const u8 {
         .table => |p| std.fmt.bufPrint(buffer, "table: 0x{x}", .{@intFromPtr(p)}),
         .function => |p| std.fmt.bufPrint(buffer, "function: 0x{x}", .{@intFromPtr(p)}),
         .native => |p| std.fmt.bufPrint(buffer, "function: 0x{x}", .{@intFromPtr(p)}),
+        .thread => |p| std.fmt.bufPrint(buffer, "thread: 0x{x}", .{@intFromPtr(p)}),
         .userdata => |p| std.fmt.bufPrint(buffer, "file: 0x{x}", .{@intFromPtr(p)}),
         .light_userdata => |p| std.fmt.bufPrint(buffer, "userdata: 0x{x}", .{p}),
     };
@@ -2136,6 +2338,7 @@ fn comparison(op: u32, left: Constant, right: Constant) !bool {
             .function => |f| f == right.function,
             .userdata => |p| p == right.userdata,
             .native => |f| f == right.native,
+            .thread => |thread| thread == right.thread,
             .light_userdata => |p| p == right.light_userdata,
             else => false,
         };
@@ -2580,9 +2783,9 @@ test "capture close failure detaches the frame during error unwinding" {
     try frame.reset(std.testing.allocator, &function, &.{}, 0, null);
     frame.registers.items[0] = .{ .string = "capture" };
     var cell: Upvalue = .{ .frame = &frame, .index = 0 };
-    var env: Environment = .{ .allocator = std.testing.allocator, .closure_budget = 0 };
+    var env: Environment = .{ .allocator = std.testing.allocator, .string_budget = 0 };
     defer env.deinit();
-    try std.testing.expectError(error.ClosureMemoryLimit, cell.close(&env));
+    try std.testing.expectError(error.StringMemoryLimit, cell.close(&env));
     try std.testing.expect(cell.frame == null);
     try std.testing.expectEqualDeep(@as(Constant, .nil), try cell.get());
 }
@@ -2786,6 +2989,67 @@ test "native root scopes preserve values held only by native operations" {
     var constants = [_]Constant{.{ .native = Callback.run }};
     var code = [_]u32{ opcode_load_k, testAbc(opcode_call, 0, 1, 1), testAbc(opcode_return0, 0, 1, 0) };
     try std.testing.expect((try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &constants, 1), &env)) == null);
+}
+
+test "caught native string admission failures release temporary buffers" {
+    const Helpers = struct {
+        fn produce(ctx: *NativeContext, _: []const Constant) anyerror![]const Constant {
+            const bytes = try ctx.allocator.alloc(u8, 262144);
+            @memset(bytes, 'x');
+            try ctx.output.append(ctx.environment.heap(), .{ .string = bytes });
+            return ctx.output.items;
+        }
+        fn probe(ctx: *NativeContext, _: []const Constant) anyerror![]const Constant {
+            const backing: *@import("heap.zig").Heap = @ptrCast(@alignCast(ctx.environment.allocator.ptr));
+            try ctx.output.append(ctx.environment.heap(), .{ .integer = @intCast(backing.bytes) });
+            return ctx.output.items;
+        }
+    };
+    var backing: @import("heap.zig").Heap = .{ .backing = std.testing.allocator };
+    var env: Environment = .{ .allocator = backing.allocator() };
+    defer env.deinit();
+    try openLibraries(&env);
+    try env.set("produce", .{ .native = Helpers.produce });
+    try env.set("probe", .{ .native = Helpers.probe });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), "pcall(produce); local before=probe(); for i=1,8 do pcall(produce) end; return probe()-before");
+    try ownLiterals(&env, proto.*);
+    const store = try env.strings();
+    store.byte_limit = store.bytes_used;
+    const result = (try executeWithEnvironment(std.testing.allocator, proto.*, &env)).?;
+    try std.testing.expect(result.integer <= 65536);
+}
+
+test "failed code admission rolls back unpublished literal strings" {
+    const Probe = struct {
+        fn count(ctx: *NativeContext, _: []const Constant) anyerror![]const Constant {
+            try ctx.output.append(ctx.environment.heap(), .{ .integer = @intCast((try ctx.environment.strings()).bytes_used) });
+            return ctx.output.items;
+        }
+    };
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try openLibraries(&env);
+    try env.set("probe", .{ .native = Probe.count });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = try std.fmt.allocPrint(arena.allocator(), "local source=[=[return \"{s}\"]=]; load(source); local before=probe(); for i=1,8 do load(source) end; return probe()-before", .{"x" ** 300});
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try ownLiterals(&env, proto.*);
+    env.code_budget = 0;
+    const result = (try executeWithEnvironment(std.testing.allocator, proto.*, &env)).?;
+    try std.testing.expectEqual(@as(i64, 0), result.integer);
+}
+
+test "suite strings.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/strings.lua",
+        "test/fixtures/checked_in_strings.luac",
+        "29ae5d36a220f6afcb865e094806fa70c9a05effc35bb83ace0e0bf647097fa6",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
 }
 
 test "suite sort.lua bytecode" {

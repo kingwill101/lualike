@@ -2264,8 +2264,19 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
         session.setError(@errorName(err));
         return 1;
     };
+    const strings = session.bytecode_globals.strings() catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    const checkpoint = strings.checkpoint();
+    bytecode.ownLiterals(&session.bytecode_globals, proto) catch |err| {
+        strings.rollback(checkpoint);
+        session.setError(@errorName(err));
+        return 1;
+    };
     if (proto.child_count != 0) {
         session.bytecode_globals.retainCode(&arena) catch |err| {
+            strings.rollback(checkpoint);
             session.setError(@errorName(err));
             return 1;
         };
@@ -2304,7 +2315,7 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
             };
             session.result = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = string } };
         },
-        .table, .function, .native, .light_userdata, .userdata => {
+        .table, .function, .native, .light_userdata, .userdata, .thread => {
             session.setError("unsupported bytecode result type");
             return 2;
         },
