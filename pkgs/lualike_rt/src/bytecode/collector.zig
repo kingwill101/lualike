@@ -1,0 +1,121 @@
+//! Non-mutating iterative tracing. Weak removal/sweeping starts only after
+//! tracing and its scratch allocations have completed successfully.
+const std = @import("std");
+
+pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: type, comptime Table: type) type {
+    return struct {
+        const Self = @This();
+        const PrototypePtr = @FieldType(Function, "prototype");
+        const Task = union(enum) { value: Value, cell: *Cell, prototype: PrototypePtr };
+        allocator: std.mem.Allocator,
+        functions: std.AutoHashMap(*Function, void),
+        cells: std.AutoHashMap(*Cell, void),
+        tables: std.AutoHashMap(*Table, void),
+        prototypes: std.AutoHashMap(PrototypePtr, void),
+        pending: std.ArrayList(Task) = .empty,
+        ephemerons: std.ArrayList(*Table) = .empty,
+        cursor: usize = 0,
+
+        pub fn init(allocator: std.mem.Allocator) Self {
+            return .{
+                .allocator = allocator,
+                .functions = std.AutoHashMap(*Function, void).init(allocator),
+                .cells = std.AutoHashMap(*Cell, void).init(allocator),
+                .tables = std.AutoHashMap(*Table, void).init(allocator),
+                .prototypes = std.AutoHashMap(PrototypePtr, void).init(allocator),
+            };
+        }
+        pub fn deinit(self: *Self) void {
+            self.pending.deinit(self.allocator);
+            self.ephemerons.deinit(self.allocator);
+            self.functions.deinit();
+            self.cells.deinit();
+            self.tables.deinit();
+            self.prototypes.deinit();
+        }
+        pub fn value(self: *Self, item: Value) !void {
+            const known = switch (item) {
+                .table => |ptr| (try self.tables.getOrPut(ptr)).found_existing,
+                .function => |ptr| (try self.functions.getOrPut(ptr)).found_existing,
+                else => return,
+            };
+            if (!known) try self.pending.append(self.allocator, .{ .value = item });
+        }
+        pub fn cell(self: *Self, item: *Cell) !void {
+            if (!(try self.cells.getOrPut(item)).found_existing)
+                try self.pending.append(self.allocator, .{ .cell = item });
+        }
+        fn prototype(self: *Self, item: PrototypePtr) !void {
+            if (!(try self.prototypes.getOrPut(item)).found_existing)
+                try self.pending.append(self.allocator, .{ .prototype = item });
+        }
+        pub fn isMarked(self: *Self, item: Value) bool {
+            return switch (item) {
+                .table => |ptr| self.tables.contains(ptr),
+                .function => |ptr| self.functions.contains(ptr),
+                else => true,
+            };
+        }
+        pub fn weakMode(table: *Table) struct { keys: bool = false, values: bool = false } {
+            const mt = table.metatable orelse return .{};
+            const mode = mt.get(.{ .string = "__mode" });
+            if (mode != .string) return .{};
+            return .{
+                .keys = std.mem.indexOfScalar(u8, mode.string, 'k') != null,
+                .values = std.mem.indexOfScalar(u8, mode.string, 'v') != null,
+            };
+        }
+        fn drain(self: *Self) !void {
+            while (self.cursor < self.pending.items.len) : (self.cursor += 1) {
+                // Queue growth can relocate storage; keep a value, not a pointer.
+                const task = self.pending.items[self.cursor];
+                switch (task) {
+                    .value => |item| switch (item) {
+                        .table => |table| {
+                            if (table.metatable) |mt| try self.value(.{ .table = mt });
+                            const mode = weakMode(table);
+                            if (mode.keys and !mode.values) try self.ephemerons.append(self.allocator, table);
+                            var it = table.entries.iterator();
+                            while (it.next()) |entry| {
+                                if (!mode.keys) try self.value(entry.key_ptr.*);
+                                if (!mode.values and (!mode.keys or self.isMarked(entry.key_ptr.*)))
+                                    try self.value(entry.value_ptr.*);
+                            }
+                        },
+                        .function => |function| {
+                            for (function.upvalues) |upvalue| try self.cell(upvalue);
+                            try self.prototype(function.prototype);
+                        },
+                        else => unreachable,
+                    },
+                    .cell => |upvalue| {
+                        const held = if (upvalue.frame) |frame|
+                            frame.registers.items[upvalue.index] orelse .nil
+                        else
+                            upvalue.closed;
+                        try self.value(held);
+                    },
+                    .prototype => |proto| {
+                        for (proto.constants) |constant| try self.value(constant);
+                        for (proto.children) |*child| try self.prototype(child);
+                    },
+                }
+            }
+        }
+        pub fn trace(self: *Self) !void {
+            while (true) {
+                try self.drain();
+                const before = self.pending.items.len;
+                // This list changes only while draining, so marking a new table
+                // here cannot invalidate an iterator over the pointer mark set.
+                for (self.ephemerons.items) |table| {
+                    var it = table.entries.iterator();
+                    while (it.next()) |entry| {
+                        if (self.isMarked(entry.key_ptr.*)) try self.value(entry.value_ptr.*);
+                    }
+                }
+                if (self.pending.items.len == before) break;
+            }
+        }
+    };
+}

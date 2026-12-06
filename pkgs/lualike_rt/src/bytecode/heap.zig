@@ -5,6 +5,9 @@ const std = @import("std");
 pub const Heap = struct {
     backing: std.mem.Allocator,
     bytes: usize = 0,
+    /// Allocation pressure since the last successful VM collection. Freeing
+    /// objects does not erase pressure; collection resets it at a safe point.
+    allocation_debt: usize = 0,
     const Self = @This();
     const vtable = std.mem.Allocator.VTable{
         .alloc = alloc,
@@ -20,18 +23,25 @@ pub const Heap = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const result = self.backing.rawAlloc(len, alignment, ra) orelse return null;
         self.bytes += len;
+        self.allocation_debt +|= len;
         return result;
     }
     fn resize(ptr: *anyopaque, mem: []u8, alignment: std.mem.Alignment, n: usize, ra: usize) bool {
         const self: *Self = @ptrCast(@alignCast(ptr));
         if (!self.backing.rawResize(mem, alignment, n, ra)) return false;
-        if (n >= mem.len) self.bytes += n - mem.len else self.bytes -= mem.len - n;
+        if (n >= mem.len) {
+            self.bytes += n - mem.len;
+            self.allocation_debt +|= n - mem.len;
+        } else self.bytes -= mem.len - n;
         return true;
     }
     fn remap(ptr: *anyopaque, mem: []u8, alignment: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const result = self.backing.rawRemap(mem, alignment, n, ra) orelse return null;
-        if (n >= mem.len) self.bytes += n - mem.len else self.bytes -= mem.len - n;
+        if (n >= mem.len) {
+            self.bytes += n - mem.len;
+            self.allocation_debt +|= n - mem.len;
+        } else self.bytes -= mem.len - n;
         return result;
     }
     fn free(ptr: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {

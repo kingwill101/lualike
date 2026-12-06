@@ -21,6 +21,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         builtins_installed: bool = false,
         random: @import("../shared/random.zig").Random = .init(0, 0),
         last_error: ?Value = null,
+        /// Borrowed host roots that must remain live across collections.
+        external_roots: []const Value = &.{},
         output: ?struct {
             context: *anyopaque,
             write: *const fn (*anyopaque, []const u8) anyerror!void,
@@ -186,6 +188,86 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
 
         pub fn set(self: *Self, name: []const u8, value: Value) !void {
             try (try self.globalTable()).set(.{ .string = name }, value);
+        }
+
+        /// Collect unreachable environment-owned tables, closures, and cells.
+        /// The caller must pass every value/cell live outside the environment
+        /// (VM registers, native arguments, and open captures).
+        pub fn collect(self: *Self, extra_values: []const Value, extra_cells: []const *Cell) !void {
+            _ = self.heap();
+            const Collector = @import("collector.zig").Collector(Value, Function, Cell, TableType);
+            const allocator = self.allocator;
+            var marks = Collector.init(allocator);
+            defer marks.deinit();
+            for (extra_values) |value| try marks.value(value);
+            for (self.external_roots) |value| try marks.value(value);
+            for (extra_cells) |cell| try marks.cell(cell);
+            if (self.globals) |table| try marks.value(.{ .table = table });
+            if (self.loaded_modules) |table| try marks.value(.{ .table = table });
+            if (self.preloaded_modules) |table| try marks.value(.{ .table = table });
+            if (self.string_metatable) |table| try marks.value(.{ .table = table });
+            if (self.last_error) |value| try marks.value(value);
+
+            try marks.trace();
+            // Preflight every removal before mutating anything. This also
+            // handles reachable host-owned tables referencing owned objects.
+            var removals: std.ArrayList(struct { table: *TableType, key: Value }) = .empty;
+            defer removals.deinit(allocator);
+            var tables = marks.tables.keyIterator();
+            while (tables.next()) |pointer| {
+                const table = pointer.*;
+                const mode = Collector.weakMode(table);
+                if (!mode.keys and !mode.values) continue;
+                const before = removals.items.len;
+                var it = table.entries.iterator();
+                while (it.next()) |entry| {
+                    if ((mode.keys and !marks.isMarked(entry.key_ptr.*)) or
+                        (mode.values and !marks.isMarked(entry.value_ptr.*)))
+                        try removals.append(allocator, .{ .table = table, .key = entry.key_ptr.* });
+                }
+                try table.prepareRemovals(@intCast(removals.items.len - before));
+            }
+            for (removals.items) |entry| try entry.table.set(entry.key, .nil);
+
+            // Sweep only after marking completed successfully.
+            var ti: usize = 0;
+            while (ti < self.tables.items.len) {
+                const table = self.tables.items[ti];
+                if (marks.tables.contains(table)) {
+                    ti += 1;
+                    continue;
+                }
+                table.deinit();
+                self.heap().destroy(table);
+                self.table_budget += @sizeOf(TableType);
+                _ = self.tables.swapRemove(ti);
+            }
+            var fi: usize = 0;
+            while (fi < self.functions.items.len) {
+                const function = self.functions.items[fi];
+                if (marks.functions.contains(function)) {
+                    fi += 1;
+                    continue;
+                }
+                const cost = @sizeOf(Function) + function.upvalues.len * @sizeOf(*Cell);
+                self.heap().free(function.upvalues);
+                self.heap().destroy(function);
+                self.closure_budget += cost;
+                _ = self.functions.swapRemove(fi);
+            }
+            var ci: usize = 0;
+            while (ci < self.cells.items.len) {
+                const cell = self.cells.items[ci];
+                if (marks.cells.contains(cell)) {
+                    ci += 1;
+                    continue;
+                }
+                self.freeCapture(cell.closed);
+                self.heap().destroy(cell);
+                self.closure_budget += @sizeOf(Cell);
+                _ = self.cells.swapRemove(ci);
+            }
+            self.tracked.allocation_debt = 0;
         }
     };
 }

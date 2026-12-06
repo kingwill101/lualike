@@ -189,6 +189,7 @@ pub fn Library(comptime Core: type) type {
                             .table => |p| @intFromPtr(p),
                             .function => |p| @intFromPtr(p),
                             .native => |p| @intFromPtr(p),
+                            .light_userdata => |p| if (p == 0) null else p,
                             else => null,
                         };
                         break :blk if (address) |p| try std.fmt.bufPrint(&buffer, "0x{x}", .{p}) else "(null)";

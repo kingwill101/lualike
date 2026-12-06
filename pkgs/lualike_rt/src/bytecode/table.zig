@@ -8,7 +8,13 @@ pub fn Table(comptime Value: type) type {
         budget: *usize,
         metatable: ?*Self = null,
         entries: std.HashMapUnmanaged(Value, Value, KeyContext, 80) = .empty,
+        // A removed key remains a valid `next` cursor until a new-key insertion.
+        // Addresses identify positions in the unchanged entries allocation;
+        // retained pointer keys are opaque here, not GC roots.
+        removed: std.HashMapUnmanaged(Value, usize, KeyContext, 80) = .empty,
+        removed_bytes: usize = 0,
         const entry_cost = 2 * @sizeOf(Value);
+        const removed_cost = @sizeOf(Value) + @sizeOf(usize);
 
         const KeyContext = struct {
             pub fn hash(_: @This(), key: Value) u64 {
@@ -30,6 +36,7 @@ pub fn Table(comptime Value: type) type {
                         const address = @intFromPtr(f);
                         break :blk std.hash.Wyhash.hash(8, std.mem.asBytes(&address));
                     },
+                    .light_userdata => |address| std.hash.Wyhash.hash(9, std.mem.asBytes(&address)),
                 };
             }
 
@@ -44,6 +51,7 @@ pub fn Table(comptime Value: type) type {
                     .table => |v| v == b.table,
                     .function => |v| v == b.function,
                     .native => |v| v == b.native,
+                    .light_userdata => |v| v == b.light_userdata,
                 };
             }
         };
@@ -78,6 +86,23 @@ pub fn Table(comptime Value: type) type {
                 self.free(entry.value_ptr.*);
             }
             self.entries.deinit(self.allocator);
+            self.clearRemoved();
+            self.removed.deinit(self.allocator);
+        }
+
+        fn clearRemoved(self: *Self) void {
+            var iterator = self.removed.keyIterator();
+            while (iterator.next()) |key| {
+                self.budget.* += removed_cost + stringSize(key.*);
+                self.free(key.*);
+            }
+            self.removed.clearRetainingCapacity();
+            self.removed_bytes = 0;
+        }
+
+        /// Collection preflights all deletion storage before removing any edge.
+        pub fn prepareRemovals(self: *Self, count: u32) !void {
+            try self.removed.ensureUnusedCapacity(self.allocator, count);
         }
 
         /// Returns a borrowed value. Execution must copy string results before
@@ -88,13 +113,16 @@ pub fn Table(comptime Value: type) type {
         }
 
         pub fn next(self: *Self, key: Value) !?struct { key: Value, value: Value } {
-            var found = key == .nil;
+            const cursor: ?usize = if (key == .nil) null else blk: {
+                const normalized = normalize(key);
+                if (self.entries.getEntry(normalized)) |entry| break :blk @intFromPtr(entry.key_ptr);
+                break :blk self.removed.get(normalized) orelse return error.InvalidNextKey;
+            };
             var iterator = self.entries.iterator();
             while (iterator.next()) |entry| {
-                if (found) return .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* };
-                if (KeyContext.eql(.{}, normalize(key), entry.key_ptr.*)) found = true;
+                if (cursor == null or @intFromPtr(entry.key_ptr) > cursor.?)
+                    return .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* };
             }
-            if (!found) return error.InvalidNextKey;
             return null;
         }
 
@@ -103,11 +131,14 @@ pub fn Table(comptime Value: type) type {
             if (raw_key == .number and std.math.isNan(raw_key.number)) return error.NaNTableKey;
             const key = normalize(raw_key);
             if (value == .nil) {
-                if (self.entries.fetchRemove(key)) |removed| {
-                    self.budget.* += entry_cost + stringSize(removed.key) + stringSize(removed.value);
-                    self.free(removed.key);
-                    self.free(removed.value);
-                }
+                const entry = self.entries.getEntry(key) orelse return;
+                const cursor = @intFromPtr(entry.key_ptr);
+                try self.prepareRemovals(1);
+                const old = self.entries.fetchRemove(key).?;
+                self.removed.putAssumeCapacity(old.key, cursor);
+                self.removed_bytes += removed_cost + stringSize(old.key);
+                self.budget.* += entry_cost - removed_cost + stringSize(old.value);
+                self.free(old.value);
                 return;
             }
             if (self.entries.getPtr(key)) |slot| {
@@ -120,12 +151,15 @@ pub fn Table(comptime Value: type) type {
                 self.budget.* = self.budget.* + old_size - new_size;
             } else {
                 const cost = entry_cost + stringSize(key) + stringSize(value);
-                if (cost > self.budget.*) return error.TableMemoryLimit;
+                if (cost > self.budget.* + self.removed_bytes) return error.TableMemoryLimit;
                 const owned_key = try self.copy(key);
                 errdefer self.free(owned_key);
                 const owned_value = try self.copy(value);
                 errdefer self.free(owned_value);
                 try self.entries.put(self.allocator, owned_key, owned_value);
+                // Lua does not promise traversal stability when new keys are
+                // added. Discard cursors before a future entries relocation.
+                self.clearRemoved();
                 self.budget.* -= cost;
             }
         }

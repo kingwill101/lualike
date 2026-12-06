@@ -54,8 +54,12 @@ pub fn Library(comptime Core: type) type {
             return &.{};
         }
         fn collectGarbage(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
-            if (args.len == 0 or args[0] != .string or !std.mem.eql(u8, args[0].string, "count"))
-                return error.UnsupportedGarbageCollectionMode;
+            const mode = if (args.len == 0 or args[0] == .nil) "collect" else Adapter.text(args[0]) orelse return error.ExpectedString;
+            if (std.mem.eql(u8, mode, "collect")) {
+                try ctx.collect();
+                return Adapter.one(ctx, .{ .integer = 0 });
+            }
+            if (!std.mem.eql(u8, mode, "count")) return error.UnsupportedGarbageCollectionMode;
             try ctx.output.append(ctx.environment.heap(), .nil);
             const bytes = ctx.environment.tracked.bytes;
             ctx.output.items[ctx.output.items.len - 1] = .{ .number = @as(f64, @floatFromInt(bytes)) / 1024.0 };
@@ -181,6 +185,8 @@ pub fn Library(comptime Core: type) type {
                 if (old.get(.{ .string = "__metatable" }) != .nil)
                     return Adapter.fail(ctx, null, "cannot change a protected metatable");
             }
+            if (args[1] == .table and args[1].table.get(.{ .string = "__gc" }) != .nil)
+                return error.UnsupportedFinalizers;
             table.metatable = if (args[1] == .table) args[1].table else null;
             return Adapter.one(ctx, args[0]);
         }

@@ -312,6 +312,22 @@ pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
   pkgs/lualike/luascripts/test/constructs.lua
 ```
 
+`closure.lua` runs through its final `OK`, including its weak-reference loop
+that waits for automatic garbage collection:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite closure.lua bytecode'
+```
+
+The source is unchanged and hash-checked, with no added skips or interpreter
+fallback. Regenerate the upstream Lua 5.5 fixture from the repository root:
+
+```sh
+pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+  -o pkgs/lualike_rt/test/fixtures/checked_in_closure.luac \
+  pkgs/lualike/luascripts/test/closure.lua
+```
+
 `load` accepts source or binary strings, enforces text/binary mode, and binds
 the supplied environment to the first upvalue. Text compilation currently
 supports empty chunks and return expressions (literals, locals, globals,
@@ -340,8 +356,12 @@ The bytecode `debug` module currently supports `getinfo(level_or_function, "n")`
 for call-site names and `namewhat`. Imported local/upvalue metadata and native
 compiler local lifetimes are retained; names are resolved on demand, not on every
 call. A Lua frame called by C has no Lua call-site name. Traversal across
-unrepresented protected/native-callback frames fails explicitly. Other debug
-options, hooks, and metadata facilities remain unsupported.
+unrepresented protected/native-callback frames fails explicitly.
+`debug.upvalueid` returns a non-owning light-userdata cell identity;
+`debug.upvaluejoin` redirects a Lua closure's selected upvalue to the other
+closure's actual cell. Identities are not numbers and do not keep cells alive.
+The Dart scalar-result API does not expose light userdata. Other debug options,
+hooks, and metadata facilities remain unsupported.
 
 The random generator is per-session xoshiro256**, with Lua-compatible explicit
 seeding and unbiased integer intervals. Without host entropy, the initial state
@@ -364,10 +384,31 @@ an entry; nil and NaN are rejected as write keys. `LEN` returns a Lua border,
 not a count of entries in a sparse table. `SELF` preserves the receiver for
 method calls.
 
-Tables, closures, captures, and retained prototype data live until session close,
-including unreachable objects and cycles. Storage has bounded allocation budgets,
-not a tracing collector; long-lived sessions can exhaust those budgets. VM frames
-are pooled during an execution. Tail calls reuse the VM stack; non-tail calls
+Tables, closures, and capture cells use non-incremental mark/sweep collection.
+Tracing is iterative, follows prototype constants and captures, and handles weak
+keys/values plus ephemeron chains. Roots include globals/module registries,
+active frames and transient buffers across nested native callbacks, and explicit
+host roots. Weak-edge removal is preflighted before graph mutation; allocation
+failure during tracing leaves objects and edges intact.
+
+Automatic collection runs between instructions in response to tracked allocation
+pressure. `collectgarbage()` and `collectgarbage("collect")` request a collection
+and return zero. Register snapshots are conservative: unused temporary values can
+remain reachable until overwritten or their frame exits. Removed keys retain
+iteration-cursor storage until a new key is inserted or the table is collected,
+so `next` can continue after a field is deleted, including weak-entry removal.
+Loaded code arenas remain retained until session close; execution scratch
+strings live in an arena until the top-level execution ends. Storage budgets
+still apply. Finalizers are not implemented: attaching a metatable with `__gc`
+fails explicitly instead of silently dropping the finalizer.
+
+Zig embedders must put host-held object values in the borrowed
+`Environment.external_roots` slice while those values must survive later
+collections. String results from `execute`, `executeWithEnvironment`, and
+`executePrepared` are owned copies in the supplied allocator; free them with
+that allocator or use an arena. The Dart wrapper handles result ownership.
+
+VM frames are pooled during an execution. Tail calls reuse the VM stack; non-tail calls
 have a 1,024-frame limit. Each frame or standalone argument/result buffer is
 limited to 16,384 slots; a frame's available output space depends on the result's
 destination register. Fixed-arity calls discard unrequested results before
@@ -384,11 +425,13 @@ multiple-result list. Execution-only callers can use `discardResult: true`.
 
 `collectgarbage("count")` reports live requested bytes on the bytecode environment's
 tracked heap in KiB, including frame/result storage and owned code-arena slabs.
-Caller-owned input and execution scratch, and the backing allocator's internal
+Input buffers, execution scratch, and the backing allocator's internal
 bookkeeping, are excluded. Allocation, resizing, remapping, and freeing update
 the count; transferring a tracked code arena does not count its slabs again.
-This is memory accounting, not garbage collection: other `collectgarbage` modes
-fail explicitly with `UnsupportedGarbageCollectionMode`.
+Incremental/generational collection and other control modes (`step`, `stop`,
+`restart`, etc.) are not implemented and fail explicitly with
+`UnsupportedGarbageCollectionMode`. This is not full Lua garbage-collector
+conformance; in particular, strings and code are not individually traced.
 
 Other standard-library functions (including `xpcall`), full `load` compilation,
 metamethods other than bitwise operators and `__index`, coroutines, and

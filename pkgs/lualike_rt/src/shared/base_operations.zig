@@ -11,6 +11,7 @@ pub fn typeName(tag: anytype) []const u8 {
         inline else => |value| comptime blk: {
             const name = @tagName(value);
             if (std.mem.eql(u8, name, "integer")) break :blk "number";
+            if (std.mem.eql(u8, name, "light_userdata")) break :blk "userdata";
             for (.{ "function_", "nativefn", "interpreted", "function", "native" }) |alias| {
                 if (std.mem.eql(u8, name, alias)) break :blk "function";
             }

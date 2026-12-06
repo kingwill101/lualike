@@ -108,7 +108,7 @@ void main() {
       ),
       isTrue,
     );
-    for (final mode in ['collect', 'step', 'stop', 'restart']) {
+    for (final mode in ['step', 'stop', 'restart']) {
       expect(
         session.executeBytecode(
           compile(

@@ -1,0 +1,223 @@
+//! Collection invariants, included by both native and standalone VM tests.
+const std = @import("std");
+const vm = @import("vm.zig");
+
+test "environment collection removes unreachable table cycles" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const table = try env.newTable();
+    try table.set(.{ .integer = 1 }, .{ .table = table });
+    try env.collect(&.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 0), env.tables.items.len);
+    try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), env.table_budget);
+}
+
+test "environment collection preserves roots and clears weak key-value entries" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const rooted = try env.newTable();
+    try rooted.set(.{ .integer = 1 }, .{ .table = rooted });
+    const weak = try env.newTable();
+    const mt = try env.newTable();
+    try mt.set(.{ .string = "__mode" }, .{ .string = "kv" });
+    weak.metatable = mt;
+    const target = try env.newTable();
+    try weak.set(.{ .table = target }, .{ .table = target });
+    const budget_before_collect = env.table_budget;
+    const roots = [_]vm.Constant{ .{ .table = weak }, .{ .table = rooted } };
+    try env.collect(&roots, &.{});
+    try std.testing.expectEqual(@as(usize, 3), env.tables.items.len);
+    try std.testing.expectEqual(vm.Constant.nil, weak.get(.{ .table = target }));
+    try std.testing.expect(env.table_budget > budget_before_collect);
+}
+
+test "strong reference retains a weak-table target" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const weak = try env.newTable();
+    const mt = try env.newTable();
+    try mt.set(.{ .string = "__mode" }, .{ .string = "kv" });
+    weak.metatable = mt;
+    const target = try env.newTable();
+    try weak.set(.{ .table = target }, .{ .table = target });
+    const strong = try env.newTable();
+    try strong.set(.{ .integer = 1 }, .{ .table = target });
+    const roots = [_]vm.Constant{ .{ .table = weak }, .{ .table = strong } };
+    try env.collect(&roots, &.{});
+    try std.testing.expectEqual(@as(usize, 4), env.tables.items.len);
+    try std.testing.expectEqual(vm.Constant{ .table = target }, weak.get(.{ .table = target }));
+}
+
+test "ephemeron values survive only while their keys are reachable" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const weak = try env.newTable();
+    const mt = try env.newTable();
+    try mt.set(.{ .string = "__mode" }, .{ .string = "k" });
+    weak.metatable = mt;
+    const key = try env.newTable();
+    const value = try env.newTable();
+    try weak.set(.{ .table = key }, .{ .table = value });
+    const roots = [_]vm.Constant{ .{ .table = weak }, .{ .table = key } };
+    try env.collect(&roots, &.{});
+    try std.testing.expectEqual(@as(usize, 4), env.tables.items.len);
+    try std.testing.expectEqual(vm.Constant{ .table = value }, weak.get(.{ .table = key }));
+}
+
+test "reachable closure retains its closed capture" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const target = try env.newTable();
+    var proto: vm.Prototype = .{
+        .code = &.{},
+        .constants = &.{},
+        .max_stack = 0,
+        .parameter_count = 0,
+        .flags = 0,
+        .upvalue_count = 1,
+        .child_count = 0,
+    };
+    const closure = try env.newFunction(&proto);
+    const cell = try env.newCell();
+    cell.closed = .{ .table = target };
+    closure.upvalues[0] = cell;
+    const roots = [_]vm.Constant{.{ .function = closure }};
+    try env.collect(&roots, &.{});
+    try std.testing.expectEqual(@as(usize, 1), env.tables.items.len);
+    try std.testing.expectEqual(@as(usize, 1), env.functions.items.len);
+    try std.testing.expectEqual(@as(usize, 1), env.cells.items.len);
+}
+
+test "weak values are not retained by primitive keys" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const weak = try env.newTable();
+    const mt = try env.newTable();
+    try mt.set(.{ .string = "__mode" }, .{ .string = "kv" });
+    weak.metatable = mt;
+    try weak.set(.{ .integer = 1 }, .{ .table = try env.newTable() });
+    try env.collect(&.{.{ .table = weak }}, &.{});
+    try std.testing.expect(weak.get(.{ .integer = 1 }) == .nil);
+    try std.testing.expectEqual(@as(usize, 2), env.tables.items.len);
+    try std.testing.expect((try weak.next(.{ .integer = 1 })) == null);
+}
+
+test "ephemeron chains converge and do not retain unreachable key cycles" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const mt = try env.newTable();
+    try mt.set(.{ .string = "__mode" }, .{ .string = "k" });
+    var weak: [3]*vm.Table = undefined;
+    var keys: [3]*vm.Table = undefined;
+    for (&weak, &keys) |*table, *key| {
+        table.* = try env.newTable();
+        table.*.metatable = mt;
+        key.* = try env.newTable();
+    }
+    const value = try env.newTable();
+    try weak[0].set(.{ .table = keys[0] }, .{ .table = keys[1] });
+    try weak[1].set(.{ .table = keys[1] }, .{ .table = keys[2] });
+    try weak[2].set(.{ .table = keys[2] }, .{ .table = value });
+    try value.set(.{ .integer = 1 }, .{ .table = keys[0] });
+    const roots = [_]vm.Constant{ .{ .table = weak[2] }, .{ .table = weak[1] }, .{ .table = weak[0] }, .{ .table = keys[0] } };
+    try env.collect(&roots, &.{});
+    try std.testing.expectEqual(@as(usize, 8), env.tables.items.len);
+    try std.testing.expect(weak[2].get(.{ .table = keys[2] }).table == value);
+    try env.collect(roots[0..3], &.{});
+    try std.testing.expectEqual(@as(usize, 4), env.tables.items.len);
+    for (weak) |table| try std.testing.expectEqual(@as(u32, 0), table.entries.count());
+}
+
+test "collection allocation failures leave ownership and weak entries intact" {
+    const Probe = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var env: vm.Environment = .{ .allocator = allocator };
+            defer env.deinit();
+            const weak = try env.newTable();
+            const mt = try env.newTable();
+            try mt.set(.{ .string = "__mode" }, .{ .string = "v" });
+            weak.metatable = mt;
+            const target = try env.newTable();
+            try weak.set(.{ .string = "target" }, .{ .table = target });
+            const count = env.tables.items.len;
+            const budget = env.table_budget;
+            env.collect(&.{.{ .table = weak }}, &.{}) catch |err| {
+                try std.testing.expectEqual(count, env.tables.items.len);
+                try std.testing.expectEqual(budget, env.table_budget);
+                try std.testing.expect(weak.get(.{ .string = "target" }).table == target);
+                return err;
+            };
+            try std.testing.expect(weak.get(.{ .string = "target" }) == .nil);
+            try std.testing.expectEqual(@as(usize, 2), env.tables.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
+}
+
+test "external roots preserve a deep graph without recursive tracing" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const root = try env.newTable();
+    var current = root;
+    for (0..4000) |_| {
+        const next = try env.newTable();
+        try current.set(.{ .integer = 1 }, .{ .table = next });
+        current = next;
+    }
+    try current.set(.{ .integer = 1 }, .{ .table = root });
+    env.external_roots = &.{.{ .table = root }};
+    try env.collect(&.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 4001), env.tables.items.len);
+    env.external_roots = &.{};
+    try env.collect(&.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 0), env.tables.items.len);
+    try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), env.table_budget);
+}
+
+test "open cells and prototype constants are traced independently of frames" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const target = try env.newTable();
+    var constants = [_]vm.Constant{.{ .table = target }};
+    var proto: vm.Prototype = .{
+        .code = &.{},
+        .constants = &constants,
+        .max_stack = 1,
+        .parameter_count = 0,
+        .flags = 0,
+        .upvalue_count = 0,
+        .child_count = 0,
+    };
+    const function = try env.newFunction(&proto);
+    try env.collect(&.{.{ .function = function }}, &.{});
+    try std.testing.expectEqual(@as(usize, 1), env.tables.items.len);
+    const Frame = @import("frame.zig").Frame(vm.Constant, vm.Closure, vm.Upvalue);
+    var frame: Frame = .{ .function = function };
+    defer frame.deinit(std.testing.allocator);
+    try frame.registers.append(std.testing.allocator, .{ .table = target });
+    const cell = try env.newCell();
+    cell.frame = &frame;
+    // Only the cell is a root in this collection.
+    try env.collect(&.{}, &.{cell});
+    try std.testing.expectEqual(@as(usize, 1), env.tables.items.len);
+    try std.testing.expectEqual(@as(usize, 1), env.cells.items.len);
+    try cell.close(&env);
+}
+
+test "new insertion reclaims removed-key budget only after it succeeds" {
+    const total = 2 * @sizeOf(vm.Constant) + "key".len + "value".len;
+    var budget: usize = total;
+    var table: vm.Table = .{ .allocator = std.testing.allocator, .budget = &budget };
+    {
+        defer table.deinit();
+        try table.set(.{ .string = "key" }, .{ .string = "value" });
+        try std.testing.expectEqual(@as(usize, 0), budget);
+        try table.set(.{ .string = "key" }, .nil);
+        try std.testing.expectError(error.TableMemoryLimit, table.set(.{ .string = "new" }, .{ .string = "too much data" }));
+        try std.testing.expect((try table.next(.{ .string = "key" })) == null);
+        try table.set(.{ .string = "new" }, .{ .string = "value" });
+        try std.testing.expectEqual(@as(usize, 0), budget);
+        try std.testing.expectError(error.InvalidNextKey, table.next(.{ .string = "key" }));
+    }
+    try std.testing.expectEqual(@as(usize, total), budget);
+}

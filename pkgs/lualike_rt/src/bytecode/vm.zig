@@ -156,6 +156,8 @@ pub const Constant = union(enum) {
     table: *Table,
     function: *Closure,
     native: NativeFunction,
+    /// Opaque, non-owning identity for a VM object such as an upvalue cell.
+    light_userdata: usize,
 };
 
 /// Synchronous typed native calls. Results may borrow arguments, static storage,
@@ -202,6 +204,11 @@ pub const NativeContext = struct {
     pub fn getIndex(self: *NativeContext, receiver: Constant, key: Constant) anyerror!Constant {
         const execution = self.execution orelse return error.CallbackRequiresVm;
         return execution.getIndex(receiver, key);
+    }
+
+    pub fn collect(self: *NativeContext) !void {
+        const execution = self.execution orelse return error.CollectionRequiresVm;
+        try execution.collect();
     }
 };
 
@@ -577,17 +584,25 @@ pub fn rawMetatable(environment: *Environment, value: Constant) ?*Table {
     };
 }
 
+/// String results are owned copies in `allocator`; free them there or use an
+/// arena. Object results require `environment` and must be rooted by a host
+/// that keeps them across later collections (see Environment.external_roots).
 pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype, environment: ?*Environment) !?Constant {
-    return executePreparedBudget(allocator, prepared, environment, null, 0);
+    return executePreparedBudget(allocator, prepared, environment, null, 0, null);
 }
 
-fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototype, environment: ?*Environment, steps: ?*usize, native_depth: usize) anyerror!?Constant {
+fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototype, environment: ?*Environment, steps: ?*usize, native_depth: usize, parent: ?*Execution) anyerror!?Constant {
     const root_proto = prepared.root;
     var temporary: Environment = .{ .allocator = allocator };
     defer temporary.deinit();
     const env = environment orelse &temporary;
     env.clearError();
     const heap = env.heap();
+    // Count physical scratch slabs, not every temporary byte-string copy.
+    // Only the returned scalar string escapes into the caller's allocator.
+    var scratch_heap: @import("heap.zig").Heap = .{ .backing = env.allocator };
+    var scratch_arena = std.heap.ArenaAllocator.init(scratch_heap.allocator());
+    defer scratch_arena.deinit();
     const root_cells = try heap.alloc(Upvalue, if (root_proto.child_count == 0) root_proto.upvalue_count else 0);
     defer heap.free(root_cells);
     @memset(root_cells, .{});
@@ -623,7 +638,7 @@ fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototy
     }
     try pushFrame(heap, &stack, &pool, &root, &.{}, 0, null);
     var execution: Execution = .{
-        .allocator = allocator,
+        .allocator = if (parent) |caller| caller.allocator else scratch_arena.allocator(),
         .environment = environment,
         .env = env,
         .stack = &stack,
@@ -633,16 +648,26 @@ fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototy
         .protected_output = &protected_output,
         .shared_steps = steps,
         .native_depth = native_depth,
+        .parent = parent,
+        .scratch_heap = if (parent) |caller| caller.scratch_heap else &scratch_heap,
     };
     while (true) {
         const result = execution.run() catch |err| {
             switch (try execution.recover(err)) {
                 .resumed => continue,
-                .root => |value| return rootResult(value, environment),
+                .root => |value| {
+                    const result = try rootResult(value, environment);
+                    return if (parent != null) result else escapeResult(allocator, result);
+                },
             }
         };
-        return result;
+        return if (parent != null) result else escapeResult(allocator, result);
     }
+}
+
+fn escapeResult(allocator: std.mem.Allocator, result: ?Constant) !?Constant {
+    const value = result orelse return null;
+    return if (value == .string) .{ .string = try allocator.dupe(u8, value.string) } else value;
 }
 
 const Execution = struct {
@@ -658,6 +683,40 @@ const Execution = struct {
     steps: usize = 0,
     shared_steps: ?*usize = null,
     native_depth: usize = 0,
+    parent: ?*Execution = null,
+    scratch_heap: *@import("heap.zig").Heap,
+
+    fn collect(self: *Execution) !void {
+        // Backing allocation here is deliberate: temporary tracing roots are
+        // not Lua-owned objects and must not create another collection request.
+        const allocator = self.env.allocator;
+        var values: std.ArrayList(Constant) = .empty;
+        defer values.deinit(allocator);
+        var cells: std.ArrayList(*Upvalue) = .empty;
+        defer cells.deinit(allocator);
+        var current: ?*Execution = self;
+        while (current) |execution| : (current = execution.parent) {
+            for (execution.stack.items) |frame| {
+                try values.append(allocator, .{ .function = @constCast(frame.function) });
+                for (frame.registers.items) |slot| {
+                    if (slot) |value| try values.append(allocator, value);
+                }
+                try values.appendSlice(allocator, frame.varargs.items);
+                for (frame.captures) |cell| {
+                    if (cell) |open| try cells.append(allocator, open);
+                }
+            }
+            try values.appendSlice(allocator, execution.transfer.items);
+            try values.appendSlice(allocator, execution.native_output.items);
+            try values.appendSlice(allocator, execution.protected_output.items);
+        }
+        try self.env.collect(values.items, cells.items);
+        self.env.tracked.allocation_debt = 0;
+        current = self;
+        while (current) |execution| : (current = execution.parent) {
+            execution.scratch_heap.allocation_debt = 0;
+        }
+    }
 
     fn invokeOne(self: *Execution, callee: Constant, args: []const Constant) anyerror!Constant {
         // Native callbacks re-enter synchronously; bound that host stack
@@ -685,7 +744,7 @@ const Execution = struct {
             .upvalue_count = 0,
             .child_count = 0,
         };
-        return (try executePreparedBudget(self.allocator, try prepare(self.allocator, prototype), self.env, self.shared_steps orelse &self.steps, self.native_depth + 1)) orelse .nil;
+        return (try executePreparedBudget(self.allocator, try prepare(self.allocator, prototype), self.env, self.shared_steps orelse &self.steps, self.native_depth + 1, self)) orelse .nil;
     }
 
     fn run(self: *Execution) anyerror!?Constant {
@@ -697,6 +756,11 @@ const Execution = struct {
         const pool = self.pool;
         const transfer = self.transfer;
         while (stack.items.len != 0) {
+            // No collection occurs inside allocators or midway through an
+            // instruction/native call: every newly created value is rooted now.
+            if (env.tracked.allocation_debt >= @min(@as(usize, 1024 * 1024), @max(@as(usize, 64 * 1024), env.tracked.bytes / 2)) or
+                self.scratch_heap.allocation_debt >= 64 * 1024)
+                try self.collect();
             const frame = stack.items[stack.items.len - 1];
             const proto = frame.function.prototype.*;
             const registers = frame.registers.items;
@@ -1783,6 +1847,7 @@ pub fn valueText(buffer: []u8, value: Constant) ![]const u8 {
         .table => |p| std.fmt.bufPrint(buffer, "table: 0x{x}", .{@intFromPtr(p)}),
         .function => |p| std.fmt.bufPrint(buffer, "function: 0x{x}", .{@intFromPtr(p)}),
         .native => |p| std.fmt.bufPrint(buffer, "function: 0x{x}", .{@intFromPtr(p)}),
+        .light_userdata => |p| std.fmt.bufPrint(buffer, "userdata: 0x{x}", .{p}),
     };
 }
 
@@ -1867,6 +1932,7 @@ fn comparison(op: u32, left: Constant, right: Constant) !bool {
             .table => |t| t == right.table,
             .function => |f| f == right.function,
             .native => |f| f == right.native,
+            .light_userdata => |p| p == right.light_userdata,
             else => false,
         };
     }
@@ -2110,7 +2176,9 @@ test "skipped register definitions cannot initialize later reads" {
 test "LOADKX pairs EXTRAARG and rejects jumps into data words" {
     const code = [_]u32{ opcode_load_kx, opcode_extra_arg, opcode_return1 | (@as(u32, 2) << 16) };
     const constants = [_]Constant{.{ .string = "bytes\x00\xff" }};
-    try std.testing.expectEqualDeep(@as(?Constant, constants[0]), try execute(std.testing.allocator, testPrototype(&code, &constants, 1)));
+    const result = try execute(std.testing.allocator, testPrototype(&code, &constants, 1));
+    defer std.testing.allocator.free(result.?.string);
+    try std.testing.expectEqualDeep(@as(?Constant, constants[0]), result);
     const jump = [_]u32{
         opcode_jmp | (@as(u32, 0x1000000) << 7), // target extra word at PC 2
         opcode_load_kx,
@@ -2120,6 +2188,19 @@ test "LOADKX pairs EXTRAARG and rejects jumps into data words" {
     try std.testing.expectError(error.InvalidJumpTarget, execute(std.testing.allocator, testPrototype(&jump, &constants, 1)));
     try std.testing.expectError(error.InvalidExtraArg, execute(std.testing.allocator, testPrototype(code[0..1], &constants, 1)));
     try std.testing.expectError(error.UnsupportedOpcode, execute(std.testing.allocator, testPrototype(code[1..], &constants, 1)));
+}
+
+test "computed string results outlive private execution scratch" {
+    const code = [_]u32{
+        opcode_load_k,
+        opcode_load_k | (1 << 7) | (1 << 15),
+        opcode_concat | (2 << 16),
+        opcode_return1 | (2 << 16),
+    };
+    const constants = [_]Constant{ .{ .string = "a\x00" }, .{ .string = "\xffb" } };
+    const result = (try execute(std.testing.allocator, testPrototype(&code, &constants, 2))).?;
+    defer std.testing.allocator.free(result.string);
+    try std.testing.expectEqualStrings("a\x00\xffb", result.string);
 }
 
 test "malformed for loop cannot use unprepared registers as a counter" {
@@ -2196,13 +2277,20 @@ test "environment heap count grows for real table allocations" {
 test "table memory limits account for deletion and failed writes" {
     var budget: usize = 256;
     var table: Table = .{ .allocator = std.testing.allocator, .budget = &budget };
-    defer table.deinit();
-    try table.set(.{ .string = "key" }, .{ .string = "value" });
-    const before = budget;
-    try std.testing.expectError(error.TableMemoryLimit, table.set(.{ .string = "key" }, .{ .string = "x" ** 512 }));
-    try std.testing.expectEqual(before, budget);
-    try std.testing.expectEqualStrings("value", table.get(.{ .string = "key" }).string);
-    try table.set(.{ .string = "key" }, .nil);
+    {
+        defer table.deinit();
+        try table.set(.{ .string = "key" }, .{ .string = "value" });
+        const before = budget;
+        try std.testing.expectError(error.TableMemoryLimit, table.set(.{ .string = "key" }, .{ .string = "x" ** 512 }));
+        try std.testing.expectEqual(before, budget);
+        try std.testing.expectEqualStrings("value", table.get(.{ .string = "key" }).string);
+        try table.set(.{ .string = "key" }, .nil);
+        const cursor_cost = @sizeOf(Constant) + @sizeOf(usize) + "key".len;
+        try std.testing.expectEqual(@as(usize, 256) - cursor_cost, budget);
+        try std.testing.expect((try table.next(.{ .string = "key" })) == null);
+        try table.set(.{ .string = "key" }, .{ .string = "value" });
+        try std.testing.expectEqual(before, budget);
+    }
     try std.testing.expectEqual(@as(usize, 256), budget);
 }
 
@@ -2423,6 +2511,16 @@ test "NOT preserves aliased nonboolean operands before writing its result" {
         const result = try execute(std.testing.allocator, testPrototype(&code, &constants, 1));
         try std.testing.expectEqualDeep(@as(?Constant, .{ .boolean = truthy(value) }), result);
     }
+}
+
+test "suite closure.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/closure.lua",
+        "test/fixtures/checked_in_closure.luac",
+        "d03b641a7a7c4cb395762321200532f786e1554395e8499838e702b56d21880a",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
 }
 
 test "suite constructs.lua bytecode" {
@@ -3007,6 +3105,7 @@ fn testAbc(op: u32, a: u8, b: u8, c: u8) u32 {
 
 test {
     _ = @import("heap.zig");
+    _ = @import("collector_tests.zig");
     _ = @import("../frontend/readonly.zig");
 }
 
