@@ -13,6 +13,7 @@ pub fn Table(comptime Value: type) type {
         // retained pointer keys are opaque here, not GC roots.
         removed: std.HashMapUnmanaged(Value, usize, KeyContext, 80) = .empty,
         removed_bytes: usize = 0,
+        reserved_slots: usize = 0,
         const entry_cost = 2 * @sizeOf(Value);
         const removed_cost = @sizeOf(Value) + @sizeOf(usize);
 
@@ -93,6 +94,22 @@ pub fn Table(comptime Value: type) type {
             self.entries.deinit(self.allocator);
             self.clearRemoved();
             self.removed.deinit(self.allocator);
+            self.budget.* += self.reserved_slots * entry_cost;
+        }
+
+        /// Reserve actual backing storage without adding logical entries.
+        /// Prepaid entry credits are consumed by subsequent inserts.
+        pub fn reserve(self: *Self, total: usize) !void {
+            const current = @as(usize, self.entries.count()) + self.reserved_slots;
+            if (total <= current) return;
+            const extra = total - current;
+            if (total > std.math.maxInt(u32) or
+                extra > (self.budget.* + self.removed_bytes) / entry_cost)
+                return error.TableMemoryLimit;
+            try self.entries.ensureTotalCapacity(self.allocator, @intCast(total));
+            self.clearRemoved();
+            self.budget.* -= extra * entry_cost;
+            self.reserved_slots += extra;
         }
 
         fn clearRemoved(self: *Self) void {
@@ -155,7 +172,8 @@ pub fn Table(comptime Value: type) type {
                 slot.* = owned;
                 self.budget.* = self.budget.* + old_size - new_size;
             } else {
-                const cost = entry_cost + stringSize(key) + stringSize(value);
+                const prepaid = self.reserved_slots != 0;
+                const cost = (if (prepaid) @as(usize, 0) else entry_cost) + stringSize(key) + stringSize(value);
                 if (cost > self.budget.* + self.removed_bytes) return error.TableMemoryLimit;
                 const owned_key = try self.copy(key);
                 errdefer self.free(owned_key);
@@ -166,6 +184,7 @@ pub fn Table(comptime Value: type) type {
                 // added. Discard cursors before a future entries relocation.
                 self.clearRemoved();
                 self.budget.* -= cost;
+                if (prepaid) self.reserved_slots -= 1;
             }
         }
 

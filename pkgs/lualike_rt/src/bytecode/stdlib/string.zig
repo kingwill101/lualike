@@ -182,6 +182,30 @@ pub fn Library(comptime Core: type) type {
                     'd', 'i' => try std.fmt.bufPrint(&buffer, "{d}", .{try integer(ctx, value)}),
                     'x' => try std.fmt.bufPrint(&buffer, "{x}", .{@as(u64, @bitCast(try integer(ctx, value)))}),
                     'X' => try std.fmt.bufPrint(&buffer, "{X}", .{@as(u64, @bitCast(try integer(ctx, value)))}),
+                    'q' => blk: {
+                        if (left or zero or width != 0 or precision != null)
+                            return fail(ctx, "specifier '%q' cannot have modifiers");
+                        if (value != .string) return fail(ctx, "unsupported literal for %q");
+                        var quoted: std.ArrayList(u8) = .empty;
+                        defer quoted.deinit(ctx.allocator);
+                        try add(ctx, &quoted, "\"");
+                        for (value.string, 0..) |character, offset| {
+                            if (character == '"' or character == '\\' or character == '\n') {
+                                try add(ctx, &quoted, &.{ '\\', character });
+                            } else if (character < 32 or character == 127) {
+                                var escape: [8]u8 = undefined;
+                                const followed_by_digit = offset + 1 < value.string.len and
+                                    std.ascii.isDigit(value.string[offset + 1]);
+                                const escaped = if (followed_by_digit)
+                                    try std.fmt.bufPrint(&escape, "\\{d:0>3}", .{character})
+                                else
+                                    try std.fmt.bufPrint(&escape, "\\{d}", .{character});
+                                try add(ctx, &quoted, escaped);
+                            } else try add(ctx, &quoted, &.{character});
+                        }
+                        try add(ctx, &quoted, "\"");
+                        break :blk try quoted.toOwnedSlice(ctx.allocator);
+                    },
                     's' => if (Core.metamethod(ctx.environment, value, "__tostring") != .nil)
                         (try ctx.toString(value)).string
                     else

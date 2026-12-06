@@ -177,22 +177,52 @@ const Emitter = struct {
                     try self.bind(node.names[0], target);
                 },
                 .assign => |assignment| {
-                    if (assignment.vars.len != 1 or assignment.vals.len != 1 or assignment.vars[0].* != .var_name)
+                    if (assignment.vars.len != 1 or assignment.vals.len != 1)
                         return error.UnsupportedSourceStatement;
-                    const name = assignment.vars[0].var_name;
-                    const value = try self.expression(assignment.vals[0], 0);
-                    if (self.local(name)) |slot| {
-                        try self.abc(.move, slot, value, 0);
-                    } else {
-                        try self.rejectCapture(name);
-                        if (std.mem.eql(u8, name, "_ENV")) {
-                            try self.abc(.set_upvalue, value, 0, 0);
-                        } else {
-                            const environment = try self.environmentRegister();
+                    const target = assignment.vars[0];
+                    switch (target.*) {
+                        .var_name => |name| {
+                            if (self.local(name)) |slot| {
+                                const value = try self.expression(assignment.vals[0], 0);
+                                try self.abc(.move, slot, value, 0);
+                            } else {
+                                try self.rejectCapture(name);
+                                if (std.mem.eql(u8, name, "_ENV")) {
+                                    const value = try self.expression(assignment.vals[0], 0);
+                                    try self.abc(.set_upvalue, value, 0, 0);
+                                } else {
+                                    const original = try self.environmentRegister();
+                                    const environment = if (self.local("_ENV") != null) blk: {
+                                        const snapshot = try self.reserve(1);
+                                        try self.abc(.move, snapshot, original, 0);
+                                        break :blk snapshot;
+                                    } else original;
+                                    const key = try self.reserve(1);
+                                    try self.load(key, .{ .string = name });
+                                    const value = try self.expression(assignment.vals[0], 0);
+                                    try self.abc(.set_table, environment, key, value);
+                                }
+                            }
+                        },
+                        .dot => |node| {
+                            // Lua evaluates the assignment target before the RHS.
+                            // Keep these registers live so RHS calls cannot redirect it.
+                            const receiver = try self.reserve(1);
+                            try self.abc(.move, receiver, try self.expression(node.obj, 0), 0);
                             const key = try self.reserve(1);
-                            try self.load(key, .{ .string = name });
-                            try self.abc(.set_table, environment, key, value);
-                        }
+                            try self.load(key, .{ .string = node.key });
+                            const value = try self.expression(assignment.vals[0], 0);
+                            try self.abc(.set_table, receiver, key, value);
+                        },
+                        .index => |node| {
+                            const receiver = try self.reserve(1);
+                            try self.abc(.move, receiver, try self.expression(node.obj, 0), 0);
+                            const key = try self.reserve(1);
+                            try self.abc(.move, key, try self.expression(node.key, 0), 0);
+                            const value = try self.expression(assignment.vals[0], 0);
+                            try self.abc(.set_table, receiver, key, value);
+                        },
+                        else => return error.UnsupportedSourceStatement,
                     }
                 },
                 .expr_call => |expr| {
@@ -359,11 +389,16 @@ const Emitter = struct {
         const end = @as(usize, a) + args.len + 1;
         if (end > 255) return error.SourceCompileLimit;
         if (end > self.next_register) _ = try self.reserve(end - self.next_register);
+        // Copied callee/argument temporaries are dead once placed in the call
+        // window. Keep only the caller's existing live registers above it.
+        const temporary_base = self.next_register;
         try self.abc(.move, a, try self.expression(callee, depth + 1), 0);
+        self.next_register = temporary_base;
         var open = false;
         for (args, 0..) |argument, index| {
             const target: u8 = @intCast(@as(usize, a) + index + 1);
             if (index + 1 == args.len and try self.expanded(argument, target, depth + 1)) open = true else try self.abc(.move, target, try self.expression(argument, depth + 1), 0);
+            self.next_register = temporary_base;
         }
         try self.abc(.call, a, if (open) 0 else @intCast(args.len + 1), results);
     }

@@ -166,6 +166,21 @@ pub const Userdata = @import("userdata.zig").FileUserdata(Table);
 /// context.output, or context.allocator, never the native function's stack.
 pub const NativeFunction = *const fn (*NativeContext, []const Constant) anyerror![]const Constant;
 pub const CallName = struct { name: ?[]const u8 = null, what: []const u8 = "" };
+/// LIFO roots for values held by a native operation across Lua callbacks.
+pub const NativeRoots = struct {
+    execution: *Execution,
+    start: usize,
+    count: usize,
+
+    pub fn set(self: NativeRoots, index: usize, value: Constant) void {
+        std.debug.assert(index < self.count);
+        self.execution.native_roots.items[self.start + index] = value;
+    }
+    pub fn deinit(self: NativeRoots) void {
+        std.debug.assert(self.execution.native_roots.items.len == self.start + self.count);
+        self.execution.native_roots.shrinkRetainingCapacity(self.start);
+    }
+};
 pub const NativeContext = struct {
     environment: *Environment,
     allocator: std.mem.Allocator,
@@ -205,7 +220,36 @@ pub const NativeContext = struct {
     }
     pub fn getIndex(self: *NativeContext, receiver: Constant, key: Constant) anyerror!Constant {
         const execution = self.execution orelse return error.CallbackRequiresVm;
-        return execution.getIndex(receiver, key);
+        return copyRead(self.allocator, try execution.getIndex(receiver, key), &execution.string_budget);
+    }
+    pub fn setIndex(self: *NativeContext, receiver: Constant, key: Constant, value: Constant) anyerror!void {
+        const execution = self.execution orelse return error.CallbackRequiresVm;
+        try execution.setIndex(receiver, key, value);
+    }
+    pub fn length(self: *NativeContext, value: Constant) anyerror!Constant {
+        const execution = self.execution orelse return error.CallbackRequiresVm;
+        return execution.length(value);
+    }
+    pub fn lessThan(self: *NativeContext, left: Constant, right: Constant) anyerror!bool {
+        const execution = self.execution orelse return error.CallbackRequiresVm;
+        return execution.compare(opcode_lt, left, right);
+    }
+    pub fn equal(self: *NativeContext, left: Constant, right: Constant) anyerror!bool {
+        const execution = self.execution orelse return error.CallbackRequiresVm;
+        return execution.compare(opcode_eq, left, right);
+    }
+    pub fn charge(self: *NativeContext, count: usize) !void {
+        const execution = self.execution orelse return error.CallbackRequiresVm;
+        const steps = execution.shared_steps orelse &execution.steps;
+        if (count > 10_000_000 -| steps.*) return error.InstructionLimitExceeded;
+        steps.* += count;
+    }
+    pub fn root(self: *NativeContext, values: []const Constant) !NativeRoots {
+        const execution = self.execution orelse return error.CallbackRequiresVm;
+        const start = execution.native_roots.items.len;
+        if (values.len > max_values -| start) return error.ResultLimitExceeded;
+        try execution.native_roots.appendSlice(self.environment.heap(), values);
+        return .{ .execution = execution, .start = start, .count = values.len };
     }
 
     pub fn collect(self: *NativeContext) !void {
@@ -590,6 +634,7 @@ pub fn openLibraries(environment: *Environment) !void {
     try @import("stdlib/table.zig").Library(@This()).install(environment);
     try @import("stdlib/debug.zig").Library(@This()).install(environment);
     try @import("stdlib/io.zig").Library(@This()).install(environment);
+    try @import("stdlib/os.zig").Library(@This()).install(environment);
     environment.builtins_installed = true;
 }
 
@@ -682,6 +727,7 @@ fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototy
         .parent = parent,
         .scratch_heap = if (parent) |caller| caller.scratch_heap else &scratch_heap,
     };
+    defer execution.native_roots.deinit(heap);
     while (true) {
         const result = execution.run() catch |err| {
             switch (try execution.recover(err)) {
@@ -710,6 +756,7 @@ const Execution = struct {
     transfer: *std.ArrayList(Constant),
     native_output: *std.ArrayList(Constant),
     protected_output: *std.ArrayList(Constant),
+    native_roots: std.ArrayList(Constant) = .empty,
     string_budget: usize = max_chunk_bytes,
     steps: usize = 0,
     shared_steps: ?*usize = null,
@@ -740,6 +787,7 @@ const Execution = struct {
             try values.appendSlice(allocator, execution.transfer.items);
             try values.appendSlice(allocator, execution.native_output.items);
             try values.appendSlice(allocator, execution.protected_output.items);
+            try values.appendSlice(allocator, execution.native_roots.items);
         }
         try self.env.collect(values.items, cells.items);
         self.env.tracked.allocation_debt = 0;
@@ -974,10 +1022,7 @@ const Execution = struct {
                 },
                 opcode_len => {
                     const value = try readRegister(registers, b);
-                    const result: Constant = if (value == .string) .{ .integer = @intCast(value.string.len) } else (try self.binaryMetamethod("__len", value, value)) orelse switch (value) {
-                        .table => |t| .{ .integer = t.length() },
-                        else => return error.LengthTypeError,
-                    };
+                    const result = try self.length(value);
                     registers[a] = result;
                 },
                 opcode_concat => {
@@ -1163,6 +1208,14 @@ const Execution = struct {
         expected: ?usize,
         tail: bool,
     };
+
+    fn length(self: *Execution, value: Constant) anyerror!Constant {
+        if (value == .string) return .{ .integer = @intCast(value.string.len) };
+        return (try self.binaryMetamethod("__len", value, value)) orelse switch (value) {
+            .table => |table| .{ .integer = table.length() },
+            else => error.LengthTypeError,
+        };
+    }
 
     fn getIndex(self: *Execution, receiver: Constant, key: Constant) anyerror!Constant {
         var object = receiver;
@@ -2711,6 +2764,40 @@ test "userdata equality dispatch keeps operands live during collection" {
     try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), env.closure_budget);
 }
 
+test "native root scopes preserve values held only by native operations" {
+    const Callback = struct {
+        fn run(ctx: *NativeContext, _: []const Constant) anyerror![]const Constant {
+            const table = try ctx.environment.newTable();
+            try table.set(.{ .string = "answer" }, .{ .integer = 42 });
+            {
+                const roots = try ctx.root(&.{.{ .table = table }});
+                defer roots.deinit();
+                try ctx.collect();
+                try std.testing.expectEqual(@as(i64, 42), table.get(.{ .string = "answer" }).integer);
+                try std.testing.expectEqual(@as(usize, 1), ctx.environment.tables.items.len);
+            }
+            try ctx.collect();
+            try std.testing.expectEqual(@as(usize, 0), ctx.environment.tables.items.len);
+            return &.{};
+        }
+    };
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var constants = [_]Constant{.{ .native = Callback.run }};
+    var code = [_]u32{ opcode_load_k, testAbc(opcode_call, 0, 1, 1), testAbc(opcode_return0, 0, 1, 0) };
+    try std.testing.expect((try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &constants, 1), &env)) == null);
+}
+
+test "suite sort.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/sort.lua",
+        "test/fixtures/checked_in_sort.luac",
+        "5cdda9fd24d3741084489e6be4525d05a26cf37377c85918a7436e18a4d1949c",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
 test "suite events.lua bytecode" {
     try runPinnedSuiteResult(
         "../lualike/luascripts/test/events.lua",
@@ -3328,6 +3415,7 @@ fn testAbc(op: u32, a: u8, b: u8, c: u8) u32 {
 test {
     _ = @import("heap.zig");
     _ = @import("stdlib/io.zig");
+    _ = @import("stdlib/os.zig");
     _ = @import("collector_tests.zig");
     _ = @import("../frontend/readonly.zig");
 }

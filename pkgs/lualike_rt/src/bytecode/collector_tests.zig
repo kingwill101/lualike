@@ -221,3 +221,41 @@ test "new insertion reclaims removed-key budget only after it succeeds" {
     }
     try std.testing.expectEqual(@as(usize, total), budget);
 }
+
+test "preallocated backing is real storage with refundable entry credits" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const original_budget = env.table_budget;
+    const table = try env.newTable();
+    const before = env.tracked.bytes;
+    try table.reserve(10000);
+    try std.testing.expect(env.tracked.bytes > before + 10000 * 4);
+    try std.testing.expectEqual(@as(u32, 0), table.entries.count());
+    try std.testing.expectEqual(@as(i64, 0), table.length());
+    const reserved_budget = env.table_budget;
+    for (1..41) |i| try table.set(.{ .integer = @intCast(i) }, .{ .integer = @intCast(i) });
+    try std.testing.expectEqual(reserved_budget, env.table_budget);
+    try std.testing.expectEqual(@as(usize, 9960), table.reserved_slots);
+    try std.testing.expectEqual(@as(i64, 40), table.length());
+    try env.collect(&.{}, &.{});
+    try std.testing.expectEqual(original_budget, env.table_budget);
+}
+
+test "preallocation failure leaves entries and budgets intact" {
+    const Probe = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var env: vm.Environment = .{ .allocator = allocator };
+            defer env.deinit();
+            const table = try env.newTable();
+            const budget = env.table_budget;
+            table.reserve(100) catch |err| {
+                try std.testing.expectEqual(budget, env.table_budget);
+                try std.testing.expectEqual(@as(usize, 0), table.reserved_slots);
+                try std.testing.expectEqual(@as(u32, 0), table.entries.count());
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 100), table.reserved_slots);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
+}

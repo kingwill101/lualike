@@ -252,8 +252,10 @@ offset calculation as validation.
 Encoding is shared with the frontend's short-string escape decoding, including
 `\u{...}`. Long strings remain literal. `string.gmatch` stores its iterator
 state in ordinary bytecode closures, including across session executions.
-The initial bytecode `table` module provides `concat`, `pack`, `unpack`, and `remove`;
-full table-library metamethod coverage remains incomplete.
+The bytecode `table` module provides `create`, `concat`, `pack`, `unpack`,
+`insert`, `remove`, `move`, and `sort`. Sequence operations use VM length/index/
+store dispatch where required. Receivers currently must be tables; general
+userdata-backed table proxies are not implemented.
 
 `pm.lua` reaches its final `OK` with the standard `_soft=true` setting:
 
@@ -355,12 +357,46 @@ metatables participate in normal userdata dispatch and collection. Collection
 and session teardown free only the wrapper; they never close borrowed stdin.
 File opening, reading, writing, and closing APIs are not implemented.
 
+`sort.lua` reaches its final `OK` with the existing `_soft=true` setting
+(5,000 elements in the large sort cases):
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite sort.lua bytecode'
+```
+
+The unchanged, hash-checked file covers real preallocation, sequence boundaries,
+overlapping moves, malformed ordering functions, and comparator callbacks that
+compile source and collect garbage. No added skips or fallback are used. The
+private `T.querytab` storage-layout probes are unavailable; the allocation-count
+and sequence checks still execute. Regenerate the upstream fixture:
+
+```sh
+pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+  -o pkgs/lualike_rt/test/fixtures/checked_in_sort.luac \
+  pkgs/lualike/luascripts/test/sort.lua
+```
+
+`table.create` reserves actual backing capacity without populating entries.
+Both hints reserve space in the current hash-based storage; this does not claim
+an upstream-compatible array/hash layout. Entry credits prevent subsequent
+inserts from charging the reservation twice. Sorting is in-place median-of-three
+quicksort, recursing only into the smaller partition. Comparisons, moves, and
+shifts charge the VM's work budget. Native operations root held values across
+callbacks, including pivots and removed results.
+
+`os.clock()` reports process CPU time on Linux, using
+`clock_gettime(CLOCK_PROCESS_CPUTIME_ID)`. Other targets currently report
+`UnsupportedProcessCpuClock`; no wall-time or simulated-clock fallback is used.
+The other `os` functions remain unsupported. String `%q` formatting currently
+supports byte-preserving Lua string literals; other literal types remain
+explicitly unsupported.
+
 `load` accepts source or binary strings, enforces text/binary mode, and binds
 the supplied environment to the first upvalue. Text compilation currently
 supports empty chunks and return expressions (literals, locals, globals,
 indexing, table constructors, unary operations, arithmetic, comparisons,
 concatenation, bitwise operators, short-circuit `and`/`or`, varargs, and calls),
-single local declarations and local/global assignments, `if`/`elseif`/`else`,
+single local declarations and local/global/field/index assignments, `if`/`elseif`/`else`,
 numeric `for`, `while`, `repeat`, scoped `do` blocks, `break`, and call statements.
 Function expressions support parameters, locals, anonymous varargs and inherited
 global `_ENV` access. General outer-local captures (including a local `_ENV`),
@@ -368,6 +404,8 @@ named-vararg function expressions, and named function declarations are not yet
 lowered; unsupported captures fail explicitly rather than becoming global reads.
 Trailing calls and varargs expand in returns, argument lists, and constructors;
 parentheses force one result, and eligible return calls use `TAILCALL`.
+Assignment receivers and index keys are evaluated and preserved before the
+right-hand side, including the environment receiver for global stores.
 Lexical checks diagnose const writes with source lines, including captured
 named-vararg and `<close>` bindings. Parser errors report expected tokens and
 unknown attributes. Method calls, other unsupported statements, and to-be-closed
