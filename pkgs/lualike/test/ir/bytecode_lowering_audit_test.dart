@@ -47,6 +47,39 @@ LuaBytecodePrototype _lower(LualikeIrPrototype prototype) {
 
 void main() {
   group('IR bytecode lowering contract', () {
+    test('fixed-arity short returns carry canonical result counts', () {
+      final artifact = CompilePipeline(
+        config: CompilePipelineConfig.luaBytecodeOptimized(),
+      ).compileSource('return function(a,b) return a+b end');
+      final child = const LuaBytecodeParser()
+          .parse(artifact.serializedBytes)
+          .mainPrototype
+          .prototypes
+          .single;
+      final returned = child.code.singleWhere(
+        (w) => w.opcode == Opcode.return1,
+      );
+      expect(returned.b, 2);
+      expect(returned.c, 0);
+    });
+
+    test('returns close stack captures in non-vararg parent functions', () {
+      final artifact = CompilePipeline(
+        config: CompilePipelineConfig.luaBytecodeOptimized(),
+      ).compileSource('return function(x) return function() return x end end');
+      final parent = const LuaBytecodeParser()
+          .parse(artifact.serializedBytes)
+          .mainPrototype
+          .prototypes
+          .single;
+      final returned = parent.code.singleWhere(
+        (w) => w.opcode == Opcode.return_,
+      );
+      expect(returned.kFlag, isTrue);
+      expect(returned.b, 2);
+      expect(returned.c, 0);
+    });
+
     test('NEWTABLE always emits the Lua 5.5 extra word, including zero', () {
       for (final source in ['local t = {}; return t', 'return {1, 2, 3}']) {
         final artifact = CompilePipeline(

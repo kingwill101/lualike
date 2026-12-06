@@ -77,13 +77,19 @@ LuaBytecodePrototype lowerIrPrototypeToLuaBytecodePrototype(
   );
   final hiddenVarargCount = isMainPrototype || prototype.isVararg
       ? prototype.paramCount + 1
-      : null;
-  final instructions = hiddenVarargCount != null
-      ? _lowerHiddenVarargReturns(
-          loweredInstructions.instructions,
-          varargCount: hiddenVarargCount,
-        )
-      : loweredInstructions.instructions;
+      : 0;
+  final closeUpvalues =
+      prototype.prototypes.any(
+        (child) => child.upvalueDescriptors.any((value) => value.inStack != 0),
+      ) ||
+      prototype.instructions.any(
+        (instruction) => instruction.opcode == LualikeIrOpcode.tbc,
+      );
+  final instructions = _lowerReturnFrames(
+    loweredInstructions.instructions,
+    varargCount: hiddenVarargCount,
+    closeUpvalues: closeUpvalues,
+  );
   final pcMap = loweredInstructions.pcMap;
   final constants = List<LuaBytecodeConstant>.unmodifiable(
     prototype.constants.map(_lowerConstant),
@@ -262,9 +268,10 @@ LuaBytecodeInstructionWord _lowerInstruction(LualikeIrInstruction instruction) {
   );
 }
 
-List<LuaBytecodeInstructionWord> _lowerHiddenVarargReturns(
+List<LuaBytecodeInstructionWord> _lowerReturnFrames(
   List<LuaBytecodeInstructionWord> words, {
   required int varargCount,
+  required bool closeUpvalues,
 }) {
   final returnOpcode = LuaBytecodeOpcodes.byName('RETURN').code;
   final tailCallOpcode = LuaBytecodeOpcodes.byName('TAILCALL').code;
@@ -272,28 +279,36 @@ List<LuaBytecodeInstructionWord> _lowerHiddenVarargReturns(
     for (final word in words)
       switch (word.opcode.luaName) {
         'RETURN0' => LuaBytecodeInstructionWord.abc(
-          opcode: returnOpcode,
+          opcode: varargCount != 0 || closeUpvalues || word.kFlag
+              ? returnOpcode
+              : word.opcode.code,
           a: 0,
           b: 1,
           c: varargCount,
+          k: closeUpvalues || word.kFlag,
         ),
         'RETURN1' => LuaBytecodeInstructionWord.abc(
-          opcode: returnOpcode,
+          opcode: varargCount != 0 || closeUpvalues || word.kFlag
+              ? returnOpcode
+              : word.opcode.code,
           a: word.a,
           b: 2,
           c: varargCount,
+          k: closeUpvalues || word.kFlag,
         ),
         'RETURN' => LuaBytecodeInstructionWord.abc(
           opcode: returnOpcode,
           a: word.a,
           b: word.b,
           c: varargCount,
+          k: closeUpvalues || word.kFlag,
         ),
         'TAILCALL' => LuaBytecodeInstructionWord.abc(
           opcode: tailCallOpcode,
           a: word.a,
           b: word.b,
           c: varargCount,
+          k: closeUpvalues || word.kFlag,
         ),
         _ => word,
       },
