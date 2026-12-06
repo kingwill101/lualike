@@ -21,6 +21,10 @@ pub fn Table(comptime Value: type) type {
                         const address = @intFromPtr(t);
                         break :blk std.hash.Wyhash.hash(6, std.mem.asBytes(&address));
                     },
+                    .function => |f| blk: {
+                        const address = @intFromPtr(f);
+                        break :blk std.hash.Wyhash.hash(7, std.mem.asBytes(&address));
+                    },
                 };
             }
 
@@ -33,6 +37,7 @@ pub fn Table(comptime Value: type) type {
                     .number => |v| v == b.number,
                     .string => |v| std.mem.eql(u8, v, b.string),
                     .table => |v| v == b.table,
+                    .function => |v| v == b.function,
                 };
             }
         };

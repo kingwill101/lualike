@@ -5,7 +5,7 @@ const std = @import("std");
 // This native runtime already links libc; a Wasm host needs the same contract.
 extern "c" fn pow(f64, f64) f64;
 
-const max_chunk_bytes: usize = 16 * 1024 * 1024;
+pub const max_chunk_bytes: usize = 16 * 1024 * 1024;
 const max_items: usize = 1_000_000;
 const max_saved_strings: usize = 262_144;
 const max_source_line: usize = std.math.maxInt(i32);
@@ -18,6 +18,8 @@ const opcode_load_false = 5;
 const opcode_false_skip = 6;
 const opcode_load_true = 7;
 const opcode_load_nil = 8;
+const opcode_get_upvalue = 9;
+const opcode_set_upvalue = 10;
 const opcode_get_tab_up = 11;
 const opcode_get_table = 12;
 const opcode_get_i = 13;
@@ -49,6 +51,7 @@ const opcode_mm_bin_k = 48;
 const opcode_unm = 49;
 const opcode_not = 51;
 const opcode_len = 52;
+const opcode_close = 54;
 const opcode_jmp = 56;
 const opcode_eq = 57;
 const opcode_lt = 58;
@@ -61,12 +64,16 @@ const opcode_gt_i = 64;
 const opcode_ge_i = 65;
 const opcode_test = 66;
 const opcode_test_set = 67;
+const opcode_call = 68;
+const opcode_tail_call = 69;
 const opcode_return = 70;
 const opcode_return0 = 71;
 const opcode_return1 = 72;
 const opcode_for_loop = 73;
 const opcode_for_prep = 74;
 const opcode_set_list = 78;
+const opcode_closure = 79;
+const opcode_vararg = 80;
 const opcode_vararg_prep = 83;
 const opcode_extra_arg = 84;
 
@@ -77,10 +84,47 @@ pub const Constant = union(enum) {
     number: f64,
     string: []const u8,
     table: *Table,
+    function: *Closure,
 };
 
 pub const Table = @import("bytecode_table.zig").Table(Constant);
-pub const Environment = @import("bytecode_environment.zig").Environment(Constant);
+pub const Environment = @import("bytecode_environment.zig").Environment(Constant, Closure, Upvalue);
+const Frame = @import("bytecode_frame.zig").Frame(Constant, Closure, Upvalue);
+
+pub const Closure = struct {
+    prototype: *const Prototype,
+    upvalues: []*Upvalue,
+};
+
+pub const Upvalue = struct {
+    frame: ?*Frame = null,
+    index: usize = 0,
+    closed: Constant = .nil,
+
+    fn get(self: *Upvalue) !Constant {
+        return if (self.frame) |frame| try readRegister(frame.registers.items, self.index) else self.closed;
+    }
+
+    fn set(self: *Upvalue, env: *Environment, value: Constant) !void {
+        if (self.frame) |frame| {
+            frame.registers.items[self.index] = value;
+        } else {
+            const owned = try env.ownCapture(value);
+            env.freeCapture(self.closed);
+            self.closed = owned;
+        }
+    }
+
+    pub fn close(self: *Upvalue, env: *Environment) !void {
+        const frame = self.frame orelse return;
+        // Always detach on allocation failure: error unwinding must not leave
+        // a closure pointing at a frame that is about to be reused or freed.
+        self.frame = null;
+        self.closed = try env.ownCapture(frame.registers.items[self.index] orelse .nil);
+    }
+};
+
+pub const UpvalueDescriptor = struct { in_stack: bool, index: u8, kind: u8 };
 
 pub const Prototype = struct {
     code: []u32,
@@ -90,6 +134,8 @@ pub const Prototype = struct {
     flags: u8,
     upvalue_count: usize,
     child_count: usize,
+    upvalues: []UpvalueDescriptor = &.{},
+    children: []Prototype = &.{},
 };
 
 const Reader = struct {
@@ -206,20 +252,20 @@ const Reader = struct {
 
         const upvalues = try self.varint(255);
         if (upvalues > max_items) return error.ChunkLimitExceeded;
-        for (0..upvalues) |_| {
+        try self.reserve(upvalues * @sizeOf(UpvalueDescriptor));
+        const descriptors = try allocator.alloc(UpvalueDescriptor, upvalues);
+        for (descriptors) |*descriptor| {
             const in_stack = try self.byte();
-            _ = try self.byte(); // register or enclosing upvalue index
+            const index = try self.byte();
             const kind = try self.byte();
             if (in_stack > 1 or kind > 6) return error.InvalidUpvalue;
+            descriptor.* = .{ .in_stack = in_stack == 1, .index = index, .kind = kind };
         }
         const children = try self.varint(max_items);
         if (children > max_items) return error.ChunkLimitExceeded;
-        // This VM doesn't execute closures; still validate and skip descendants.
-        for (0..children) |_| {
-            const child = try self.prototype(allocator, depth + 1);
-            allocator.free(child.code);
-            allocator.free(child.constants);
-        }
+        try self.reserve(children * @sizeOf(Prototype));
+        const prototypes = try allocator.alloc(Prototype, children);
+        for (prototypes) |*child| child.* = try self.prototype(allocator, depth + 1);
 
         _ = try self.string(); // source
         try self.discardCount(1, code_count); // line deltas
@@ -248,6 +294,8 @@ const Reader = struct {
             .flags = flags,
             .upvalue_count = upvalues,
             .child_count = children,
+            .upvalues = descriptors,
+            .children = prototypes,
         };
     }
 
@@ -308,6 +356,9 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Prototype {
 }
 
 pub fn deinit(allocator: std.mem.Allocator, proto: Prototype) void {
+    for (proto.children) |child| deinit(allocator, child);
+    allocator.free(proto.children);
+    allocator.free(proto.upvalues);
     allocator.free(proto.code);
     allocator.free(proto.constants);
 }
@@ -323,17 +374,62 @@ pub fn execute(allocator: std.mem.Allocator, proto: Prototype) !?Constant {
 
 /// Strings borrow the prototype or are copied into the caller's execution arena.
 /// Globals use a separate, explicitly owned environment, never process globals.
-pub fn executeWithEnvironment(allocator: std.mem.Allocator, proto: Prototype, environment: ?*Environment) !?Constant {
-    try validateInstructions(allocator, proto);
-    if (proto.child_count != 0) return error.UnsupportedNestedPrototype;
-    const registers = try allocator.alloc(?Constant, proto.max_stack);
-    defer allocator.free(registers);
-    @memset(registers, null);
-    var loop_ready = [_]bool{false} ** 255;
+pub fn executeWithEnvironment(allocator: std.mem.Allocator, root_proto: Prototype, environment: ?*Environment) !?Constant {
+    return executePrepared(allocator, try prepare(allocator, root_proto), environment);
+}
+
+/// Validation is separate from session ownership transfer. The prototype tree
+/// and its backing code must not be mutated while this prepared view is used.
+pub const PreparedPrototype = struct { root: Prototype };
+
+pub fn prepare(allocator: std.mem.Allocator, root: Prototype) !PreparedPrototype {
+    try validateTree(allocator, root, 0);
+    return .{ .root = root };
+}
+
+pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype, environment: ?*Environment) !?Constant {
+    const root_proto = prepared.root;
+    var temporary: Environment = .{ .allocator = allocator };
+    defer temporary.deinit();
+    const env = environment orelse &temporary;
+    const heap = env.allocator;
+    var root_cells = [_]Upvalue{.{}} ** 255;
+    defer for (root_cells) |cell| env.freeCapture(cell.closed);
+    var root_pointers: [255]*Upvalue = undefined;
+    for (0..root_proto.upvalue_count) |index| {
+        const cell = if (root_proto.child_count != 0) try env.newCell() else &root_cells[index];
+        cell.closed = if (index == 0) .{ .table = try env.globalTable() } else .nil;
+        root_pointers[index] = cell;
+    }
+    const root = Closure{ .prototype = &root_proto, .upvalues = root_pointers[0..root_proto.upvalue_count] };
+    var stack: std.ArrayList(*Frame) = .empty;
+    var pool: std.ArrayList(*Frame) = .empty;
+    var transfer: std.ArrayList(Constant) = .empty;
+    defer {
+        for (stack.items) |frame| {
+            frame.close(env, 0) catch {};
+            frame.deinit(heap);
+            heap.destroy(frame);
+        }
+        for (pool.items) |frame| {
+            frame.deinit(heap);
+            heap.destroy(frame);
+        }
+        stack.deinit(heap);
+        pool.deinit(heap);
+        transfer.deinit(heap);
+    }
+    try pushFrame(heap, &stack, &pool, &root, &.{}, 0, null);
     var string_budget: usize = max_chunk_bytes;
-    var pc: usize = 0;
     var steps: usize = 0;
-    while (pc < proto.code.len) {
+    while (stack.items.len != 0) {
+        const frame = stack.items[stack.items.len - 1];
+        const proto = frame.function.prototype.*;
+        const registers = frame.registers.items;
+        var pc = frame.pc;
+        if (pc >= proto.code.len) return error.MissingReturn;
+        const previous_top = frame.open_top;
+        frame.open_top = null;
         steps += 1;
         if (steps > 10_000_000) return error.InstructionLimitExceeded;
         const word = proto.code[pc];
@@ -363,6 +459,54 @@ pub fn executeWithEnvironment(allocator: std.mem.Allocator, proto: Prototype, en
             opcode_load_nil => {
                 for (registers[a .. a + b + 1]) |*slot| slot.* = .nil;
             },
+            opcode_get_upvalue => {
+                registers[a] = try copyRead(allocator, try frame.function.upvalues[b].get(), &string_budget);
+            },
+            opcode_set_upvalue => try frame.function.upvalues[b].set(env, try readRegister(registers, a)),
+            opcode_closure => {
+                const child = &proto.children[word >> 15];
+                const function = try env.newFunction(child);
+                for (child.upvalues, 0..) |descriptor, index| {
+                    if (descriptor.in_stack) {
+                        if (frame.captures[descriptor.index] == null) {
+                            const cell = try env.newCell();
+                            cell.frame = frame;
+                            cell.index = descriptor.index;
+                            frame.captures[descriptor.index] = cell;
+                        }
+                        function.upvalues[index] = frame.captures[descriptor.index].?;
+                    } else {
+                        function.upvalues[index] = frame.function.upvalues[descriptor.index];
+                    }
+                }
+                registers[a] = .{ .function = function };
+            },
+            opcode_close => try frame.close(env, a),
+            opcode_vararg => {
+                const count = if (c == 0) frame.varargs.items.len else c - 1;
+                try frame.ensureRegisters(heap, a + count);
+                for (0..count) |index|
+                    frame.registers.items[a + index] = if (index < frame.varargs.items.len) frame.varargs.items[index] else .nil;
+                if (c == 0) frame.open_top = a + count;
+            },
+            opcode_call, opcode_tail_call => {
+                const callee = try readRegister(registers, a);
+                if (callee != .function) return error.CallTypeError;
+                const count = if (b == 0) try openCount(previous_top, a + 1) else b - 1;
+                try transferRegisters(heap, &transfer, registers, a + 1, count);
+                if (op == opcode_tail_call) {
+                    const base = frame.return_base;
+                    const expected = frame.return_count;
+                    try frame.close(env, 0);
+                    _ = stack.pop();
+                    recycleFrame(heap, &pool, frame);
+                    try pushFrame(heap, &stack, &pool, callee.function, transfer.items, base, expected);
+                } else {
+                    frame.pc = pc + 1;
+                    try pushFrame(heap, &stack, &pool, callee.function, transfer.items, a, if (c == 0) null else c - 1);
+                }
+                continue;
+            },
             opcode_not => registers[a] = .{ .boolean = !truthy(try readRegister(registers, b)) },
             opcode_unm => {
                 const value = try readRegister(registers, b);
@@ -373,7 +517,6 @@ pub fn executeWithEnvironment(allocator: std.mem.Allocator, proto: Prototype, en
                 };
             },
             opcode_new_table => {
-                const env = environment orelse return error.MissingEnvironment;
                 registers[a] = .{ .table = try env.newTable() };
                 pc += 1; // NEWTABLE always owns its EXTRAARG, including zero.
             },
@@ -401,7 +544,8 @@ pub fn executeWithEnvironment(allocator: std.mem.Allocator, proto: Prototype, en
             },
             opcode_set_list => {
                 const table = try requireTable(try readRegister(registers, a));
-                const count: usize = field(word, 16, 6);
+                const encoded_count: usize = field(word, 16, 6);
+                const count = if (encoded_count == 0) try openCount(previous_top, a + 1) else encoded_count;
                 var offset: i64 = word >> 22;
                 if (k) {
                     pc += 1;
@@ -419,16 +563,16 @@ pub fn executeWithEnvironment(allocator: std.mem.Allocator, proto: Prototype, en
                 } };
             },
             opcode_get_tab_up => {
-                const env = environment orelse return error.MissingEnvironment;
-                registers[a] = try env.get(allocator, proto.constants[c].string, &string_budget);
+                const table = try requireTable(try frame.function.upvalues[b].get());
+                registers[a] = try copyRead(allocator, table.get(proto.constants[c]), &string_budget);
             },
             opcode_set_tab_up => {
-                const env = environment orelse return error.MissingEnvironment;
+                const table = try requireTable(try frame.function.upvalues[a].get());
                 const value = if (k) proto.constants[c] else try readRegister(registers, c);
-                try env.set(proto.constants[b].string, value);
+                try table.set(proto.constants[b], value);
             },
             opcode_jmp => {
-                pc = try jumpTarget(pc, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len);
+                frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len);
                 continue;
             },
             opcode_eq...opcode_ge_i, opcode_test, opcode_test_set => {
@@ -452,19 +596,19 @@ pub fn executeWithEnvironment(allocator: std.mem.Allocator, proto: Prototype, en
             },
             opcode_for_prep => {
                 const skip = try forPrep(registers, a);
-                loop_ready[a] = !skip;
+                frame.loop_ready[a] = !skip;
                 if (skip) {
-                    pc = try jumpTarget(pc, @as(i64, @intCast(word >> 15)) + 1, proto.code.len);
+                    frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 15)) + 1, proto.code.len);
                     continue;
                 }
             },
             opcode_for_loop => {
-                if (!loop_ready[a]) return error.InvalidForState;
+                if (!frame.loop_ready[a]) return error.InvalidForState;
                 if (try forLoop(registers, a)) {
-                    pc = try jumpTarget(pc, -@as(i64, @intCast(word >> 15)), proto.code.len);
+                    frame.pc = try jumpTarget(pc, -@as(i64, @intCast(word >> 15)), proto.code.len);
                     continue;
                 }
-                loop_ready[a] = false;
+                frame.loop_ready[a] = false;
             },
             opcode_vararg_prep => {}, // VARARGPREP has no runtime effect.
             opcode_add_i => {
@@ -498,23 +642,93 @@ pub fn executeWithEnvironment(allocator: std.mem.Allocator, proto: Prototype, en
                     .{ .number = floatArithmetic(op, try numericFloat(left), try numericFloat(rhs)) };
                 pc += 1; // validated numeric MMBIN or MMBINK companion
             },
-            opcode_return => { // RETURN A B; B=0 means open-ended.
-                if (b == 0 or b > 2) return error.UnsupportedReturnShape;
-                if (b == 1) return null;
-                return try readRegister(registers, a);
+            opcode_return, opcode_return0, opcode_return1 => {
+                const count = if (op == opcode_return0) 0 else if (op == opcode_return1) 1 else if (b == 0)
+                    try openCount(previous_top, a)
+                else
+                    b - 1;
+                try transferRegisters(heap, &transfer, registers, a, count);
+                try frame.close(env, 0);
+                _ = stack.pop();
+                const base = frame.return_base;
+                const expected = frame.return_count;
+                recycleFrame(heap, &pool, frame);
+                if (stack.items.len == 0) {
+                    if (transfer.items.len == 0) return null;
+                    const value = transfer.items[0];
+                    if (environment == null and (value == .table or value == .function))
+                        return error.MissingEnvironment;
+                    return value;
+                }
+                const caller = stack.items[stack.items.len - 1];
+                const wanted = expected orelse transfer.items.len;
+                try caller.ensureRegisters(heap, base + wanted);
+                for (0..wanted) |index|
+                    caller.registers.items[base + index] = if (index < transfer.items.len) transfer.items[index] else .nil;
+                caller.open_top = if (expected == null) base + wanted else null;
+                continue;
             },
-            opcode_return0 => return null,
-            opcode_return1 => return try readRegister(registers, a),
             opcode_mm_bin, opcode_mm_bin_i, opcode_mm_bin_k => return error.UnsupportedMetamethodOpcode,
             else => return error.UnsupportedOpcode,
         }
-        pc += 1;
+        frame.pc = pc + 1;
     }
     return error.MissingReturn;
 }
 
+fn pushFrame(heap: std.mem.Allocator, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), function: *const Closure, args: []const Constant, base: usize, count: ?usize) !void {
+    if (stack.items.len >= 128) return error.CallDepthExceeded;
+    if (args.len > 4096) return error.ArgumentLimitExceeded;
+    const frame = pool.pop() orelse blk: {
+        const created = try heap.create(Frame);
+        created.* = .{ .function = function };
+        break :blk created;
+    };
+    errdefer {
+        frame.deinit(heap);
+        heap.destroy(frame);
+    }
+    try frame.reset(heap, function, args, base, count);
+    try stack.append(heap, frame);
+}
+
+fn recycleFrame(heap: std.mem.Allocator, pool: *std.ArrayList(*Frame), frame: *Frame) void {
+    pool.append(heap, frame) catch {
+        frame.deinit(heap);
+        heap.destroy(frame);
+    };
+}
+
+fn openCount(top: ?usize, base: usize) !usize {
+    const end = top orelse return error.MissingOpenResults;
+    if (end < base or end > 4096) return error.InvalidOpenResults;
+    return end - base;
+}
+
+fn transferRegisters(heap: std.mem.Allocator, buffer: *std.ArrayList(Constant), registers: []const ?Constant, base: usize, count: usize) !void {
+    if (count > 4096 or (count != 0 and (base > registers.len or count > registers.len - base)))
+        return error.InvalidRegister;
+    buffer.clearRetainingCapacity();
+    try buffer.ensureTotalCapacity(heap, count);
+    for (0..count) |index| buffer.appendAssumeCapacity(try readRegister(registers, base + index));
+}
+
+fn validateTree(allocator: std.mem.Allocator, proto: Prototype, depth: usize) !void {
+    if (depth > 64 or proto.child_count != proto.children.len or proto.upvalue_count != proto.upvalues.len)
+        return error.InvalidPrototype;
+    try validateInstructions(allocator, proto);
+    for (proto.children) |child| {
+        for (child.upvalues) |descriptor| {
+            const limit = if (descriptor.in_stack) proto.max_stack else proto.upvalue_count;
+            if (descriptor.index >= limit) return error.InvalidUpvalue;
+        }
+        try validateTree(allocator, child, depth + 1);
+    }
+}
+
 fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
-    if (proto.max_stack == 0 or proto.max_stack > 255 or proto.code.len == 0 or proto.code.len > max_items)
+    if (proto.max_stack == 0 or proto.max_stack > 255 or proto.parameter_count > proto.max_stack or
+        proto.upvalue_count > 255 or proto.code.len == 0 or proto.code.len > max_items)
         return error.InvalidPrototype;
     const starts = try allocator.alloc(bool, proto.code.len);
     defer allocator.free(starts);
@@ -554,6 +768,30 @@ fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
             opcode_move, opcode_unm, opcode_not, opcode_len, opcode_test_set => {
                 if (a >= proto.max_stack or b >= proto.max_stack) return error.InvalidRegister;
             },
+            opcode_get_upvalue, opcode_set_upvalue => {
+                if (a >= proto.max_stack) return error.InvalidRegister;
+                if (b >= proto.upvalue_count) return error.InvalidUpvalue;
+            },
+            opcode_closure => {
+                if (a >= proto.max_stack) return error.InvalidRegister;
+                if (word >> 15 >= proto.children.len) return error.InvalidPrototype;
+            },
+            opcode_close => {
+                if (a > proto.max_stack) return error.InvalidRegister;
+            },
+            opcode_vararg => {
+                if (proto.flags & 1 == 0 or proto.flags & 2 != 0) return error.UnsupportedVarargTable;
+                if (a >= proto.max_stack or (c != 0 and a + c - 1 > proto.max_stack)) return error.InvalidRegister;
+            },
+            opcode_call, opcode_tail_call => {
+                if (a >= proto.max_stack or (b != 0 and a + b > proto.max_stack)) return error.InvalidRegister;
+                if (op == opcode_call) {
+                    if (c != 0 and a + c - 1 > proto.max_stack) return error.InvalidRegister;
+                } else {
+                    const expected_c: usize = if (has_hidden_varargs) proto.parameter_count + 1 else 0;
+                    if (c != expected_c) return error.InvalidReturnFlags;
+                }
+            },
             opcode_new_table => {
                 if (a >= proto.max_stack) return error.InvalidRegister;
                 if (pc + 1 >= proto.code.len or field(proto.code[pc + 1], 0, 7) != opcode_extra_arg)
@@ -582,7 +820,6 @@ fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
             },
             opcode_set_list => {
                 const count = field(word, 16, 6);
-                if (count == 0) return error.UnsupportedOpenResults;
                 if (a + count >= proto.max_stack) return error.InvalidRegister;
                 if (k) {
                     if (pc + 1 >= proto.code.len or field(proto.code[pc + 1], 0, 7) != opcode_extra_arg)
@@ -592,11 +829,11 @@ fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
             },
             opcode_get_tab_up => {
                 if (a >= proto.max_stack) return error.InvalidRegister;
-                if (b != 0 or proto.upvalue_count == 0) return error.UnsupportedUpvalue;
+                if (b >= proto.upvalue_count) return error.InvalidUpvalue;
                 if (c >= proto.constants.len or proto.constants[c] != .string) return error.InvalidGlobalName;
             },
             opcode_set_tab_up => {
-                if (a != 0 or proto.upvalue_count == 0) return error.UnsupportedUpvalue;
+                if (a >= proto.upvalue_count) return error.InvalidUpvalue;
                 if (b >= proto.constants.len or proto.constants[b] != .string) return error.InvalidGlobalName;
                 if (k) {
                     if (c >= proto.constants.len) return error.InvalidConstant;
@@ -649,16 +886,16 @@ fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
                 pc += 1;
             },
             opcode_return => {
-                if (k) return error.UnsupportedReturnClose;
                 const count = field(word, 16, 8);
-                if (count == 0 or count > 2) return error.UnsupportedReturnShape;
                 const expected_c: usize = if (proto.flags & 0x01 != 0)
                     proto.parameter_count + 1
                 else
                     0;
                 if (c != expected_c)
                     return error.InvalidReturnFlags;
-                if (count == 2) {
+                if (count > 1) {
+                    if (a + count - 1 > proto.max_stack) return error.InvalidRegister;
+                } else if (count == 0) {
                     if (a >= proto.max_stack) return error.InvalidRegister;
                 } else if (a > proto.max_stack) {
                     return error.InvalidRegister;
@@ -764,6 +1001,7 @@ fn comparison(op: u32, left: Constant, right: Constant) !bool {
             .boolean => |b| b == right.boolean,
             .string => |s| std.mem.eql(u8, s, right.string),
             .table => |t| t == right.table,
+            .function => |f| f == right.function,
             else => false,
         };
     }
@@ -1101,6 +1339,69 @@ test "SETLIST decodes Lua 5.5 vABC and extended offsets" {
     try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 42 }), try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &.{}, 3), &env));
 }
 
+test "calls share open captures and close them before recycling frames" {
+    const child_code = [_]u32{
+        opcode_get_upvalue,
+        opcode_add_i | (@as(u32, 128) << 24),
+        opcode_mm_bin_i | (@as(u32, 128) << 16) | (@as(u32, 6) << 24),
+        opcode_set_upvalue,
+        opcode_return1 | (@as(u32, 2) << 16),
+    };
+    const descriptors = [_]UpvalueDescriptor{.{ .in_stack = true, .index = 0, .kind = 0 }};
+    var child = testPrototype(&child_code, &.{}, 1);
+    child.upvalues = @constCast(&descriptors);
+    child.upvalue_count = 1;
+    var children = [_]Prototype{child};
+    const code = [_]u32{
+        opcode_load_i | (@as(u32, 0x10028) << 15), // 41
+        opcode_closure | (@as(u32, 1) << 7),
+        opcode_call | (@as(u32, 1) << 7) | (@as(u32, 1) << 16) | (@as(u32, 2) << 24),
+        opcode_return1 | (@as(u32, 2) << 16), // captured R0 was updated
+    };
+    var proto = testPrototype(&code, &.{}, 2);
+    proto.children = &children;
+    proto.child_count = 1;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 42 }), try executeWithEnvironment(std.testing.allocator, proto, &env));
+    try std.testing.expect(env.cells.items[0].frame == null);
+    try std.testing.expectEqual(@as(i64, 42), env.cells.items[0].closed.integer);
+}
+
+test "capture close failure detaches the frame during error unwinding" {
+    const code = [_]u32{opcode_return0 | (@as(u32, 1) << 16)};
+    const proto = testPrototype(&code, &.{}, 1);
+    const function = Closure{ .prototype = &proto, .upvalues = &.{} };
+    var frame: Frame = .{ .function = &function };
+    defer frame.deinit(std.testing.allocator);
+    try frame.reset(std.testing.allocator, &function, &.{}, 0, null);
+    frame.registers.items[0] = .{ .string = "capture" };
+    var cell: Upvalue = .{ .frame = &frame, .index = 0 };
+    var env: Environment = .{ .allocator = std.testing.allocator, .closure_budget = 0 };
+    defer env.deinit();
+    try std.testing.expectError(error.ClosureMemoryLimit, cell.close(&env));
+    try std.testing.expect(cell.frame == null);
+    try std.testing.expectEqualDeep(@as(Constant, .nil), try cell.get());
+}
+
+test "child capture descriptors cannot reference outside the enclosing frame" {
+    const code = [_]u32{opcode_return0 | (@as(u32, 1) << 16)};
+    const descriptors = [_]UpvalueDescriptor{.{ .in_stack = true, .index = 1, .kind = 0 }};
+    var child = testPrototype(&code, &.{}, 1);
+    child.upvalue_count = 1;
+    child.upvalues = @constCast(&descriptors);
+    var children = [_]Prototype{child};
+    var proto = testPrototype(&code, &.{}, 1);
+    proto.children = &children;
+    proto.child_count = 1;
+    try std.testing.expectError(error.InvalidUpvalue, execute(std.testing.allocator, proto));
+}
+
+test "open returns require a preceding open-result producer" {
+    const code = [_]u32{opcode_return};
+    try std.testing.expectError(error.MissingOpenResults, execute(std.testing.allocator, testPrototype(&code, &.{}, 1)));
+}
+
 test "register VM executes LOADI and RETURN1" {
     const code = [_]u32{
         opcode_load_i | (@as(u32, 0x10029) << 15), // LOADI 0 42
@@ -1222,7 +1523,7 @@ test "Lua integer varints preserve the entire signed 64-bit range" {
 test "whole-prototype validation rejects code after an early return" {
     const code = [_]u32{
         opcode_return0 | (@as(u32, 1) << 16),
-        68, // CALL is unsupported, even after the returning instruction.
+        55, // TBC is unsupported, even after the returning instruction.
     };
     const proto = Prototype{
         .code = @constCast(&code),
@@ -1236,7 +1537,7 @@ test "whole-prototype validation rejects code after an early return" {
     try std.testing.expectError(error.UnsupportedOpcode, execute(std.testing.allocator, proto));
 }
 
-test "register VM rejects nested prototypes explicitly" {
+test "register VM rejects inconsistent nested prototype metadata" {
     const code = [_]u32{opcode_return0 | (@as(u32, 1) << 16)};
     const proto = Prototype{
         .code = @constCast(&code),
@@ -1248,7 +1549,7 @@ test "register VM rejects nested prototypes explicitly" {
         .child_count = 1,
     };
     try std.testing.expectError(
-        error.UnsupportedNestedPrototype,
+        error.InvalidPrototype,
         execute(std.testing.allocator, proto),
     );
 }

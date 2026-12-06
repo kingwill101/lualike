@@ -92,8 +92,9 @@ rejected; this API does not expose tables, functions, callbacks, or coroutines.
 The bytecode entry point supports scalar moves/loads (including `LOADKX`),
 arithmetic (`ADD`, `SUB`, `MUL`, `MOD`, `POW`, `DIV`, `IDIV` and supported
 immediate/constant forms), boolean tests and scalar comparisons, branches,
-integer/float numeric `for` loops, raw table constructors/access, and
-single-value/empty returns. Global reads and writes through the main `_ENV`
+integer/float numeric `for` loops, raw table constructors/access, Lua closures,
+calls/tail calls, ordinary varargs, and fixed/open multiple returns.
+Global reads and writes through the main `_ENV`
 upvalue use a per-session environment that can also retain tables.
 Bytecode globals persist between bytecode calls but are separate from the source
 interpreter's globals. There are no bytecode standard-library functions yet.
@@ -109,18 +110,23 @@ while mixed arithmetic uses Lua's floating-point conversion rules. Source
 execution through `execute()` is unchanged and still uses `double` numbers.
 Boolean, nil, and copied byte-string results are also supported.
 Table keys preserve their types and identity: `1` and `1.0` address the same
-entry, but `"1"`, `true`, and table objects remain distinct keys. Nil removes
+entry, but `"1"`, `true`, table objects, and functions remain distinct keys. Nil removes
 an entry; nil and NaN are rejected as write keys. `LEN` returns a Lua border,
-not a count of entries in a sparse table. `SELF` performs method lookup but
-calling the resulting value is not supported yet.
+not a count of entries in a sparse table. `SELF` preserves the receiver for
+method calls.
 
-Table storage lives until session close, including unreachable tables and
-cycles. It has a bounded allocation budget, not a tracing collector; long-lived
-sessions that repeatedly allocate tables can exhaust that budget. Tables do not
-cross the Dart scalar API. Execution-only callers can use `discardResult: true`.
+Tables, closures, captures, and retained prototype data live until session close,
+including unreachable objects and cycles. Storage has bounded allocation budgets,
+not a tracing collector; long-lived sessions can exhaust those budgets. VM frames
+are pooled during an execution. Tail calls reuse the VM stack; non-tail calls
+have a 128-frame limit, and open argument/result windows are limited to 4096 slots.
+Captured locals share cells that close on block exit, return, tail call, or error.
+The Dart API exposes only the first scalar return, not tables/functions or a
+multiple-result list. Execution-only callers can use `discardResult: true`.
 
-Calls, closures, replacement of `_ENV`, generic `for`,
-metamethods, and multi-value returns remain unsupported. Numeric `for` accepts
+Standard-library/native function dispatch, generic `for`, named-vararg tables,
+metamethods, coroutines, and to-be-closed (`TBC`) variables remain unsupported.
+Numeric `for` accepts
 numeric operands, not numeric-string coercions yet. String comparisons use byte
 ordering (the default C locale), not locale-aware collation.
 
@@ -218,8 +224,8 @@ removed even when compilation, process startup, or execution fails.
 This mode is a bring-up path, not a conformance pass. The normal `_soft` and
 `_port` assignments now work; simple arithmetic, branches and numeric loops can
 run through `--native-bytecode --exec`. Standard-library calls and other missing
-VM features still fail explicitly. Fixed-count `SETLIST` constructors work;
-open-result constructor tails still require the call/multiple-return work.
+VM features still fail explicitly. Fixed-count and open-result `SETLIST`
+constructors are supported.
 Compiler failures are reported per test and
 do not abort the remaining selected files. The subprocess timeout covers native
 execution, not the in-process Dart compilation stage.

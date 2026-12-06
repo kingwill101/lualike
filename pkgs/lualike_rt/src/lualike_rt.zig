@@ -2239,11 +2239,29 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
 
     var arena = std.heap.ArenaAllocator.init(Alloc);
     defer arena.deinit();
-    const proto = bytecode.parse(arena.allocator(), bytes[0..len]) catch |err| {
+    if (len > bytecode.max_chunk_bytes) {
+        session.setError("ChunkLimitExceeded");
+        return 1;
+    }
+    const owned_bytes = arena.allocator().dupe(u8, bytes[0..len]) catch {
+        session.setError("out of memory");
+        return 1;
+    };
+    const proto = bytecode.parse(arena.allocator(), owned_bytes) catch |err| {
         session.setError(@errorName(err));
         return 1;
     };
-    const result = bytecode.executeWithEnvironment(arena.allocator(), proto, &session.bytecode_globals) catch |err| {
+    const prepared = bytecode.prepare(arena.allocator(), proto) catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    if (proto.child_count != 0) {
+        session.bytecode_globals.retainCode(&arena) catch |err| {
+            session.setError(@errorName(err));
+            return 1;
+        };
+    }
+    const result = bytecode.executePrepared(arena.allocator(), prepared, &session.bytecode_globals) catch |err| {
         session.setError(@errorName(err));
         return 1;
     };
@@ -2266,7 +2284,7 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
             };
             session.result = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = string } };
         },
-        .table => {
+        .table, .function => {
             session.setError("unsupported bytecode result type");
             return 2;
         },

@@ -85,20 +85,21 @@ final class NativeLuaSession {
 
   /// Executes an official Lua 5.5 binary chunk in the native register VM.
   ///
-  /// Supports scalar loads, arithmetic, comparisons, branches, numeric loops,
-  /// raw table operations, and globals through the main chunk's `_ENV` upvalue.
+  /// Supports scalar operations, branches, numeric loops, raw tables, closures,
+  /// calls/tail calls, ordinary varargs, and globals through `_ENV`.
   /// Integer results are exact signed 64-bit [int] values; floating-point
   /// results are [double]. Nil/empty returns produce `null`; booleans are [bool]
   /// and strings are copied [Uint8List] values.
   ///
   /// Bytecode globals persist across bytecode calls in this session. They are
   /// separate from the source interpreter's globals and have no stdlib yet.
-  /// Tables stay in the native session until [close]; allocation is bounded
-  /// but unreachable table objects are not yet collected during execution.
+  /// Tables, closures and retained code stay in the session until [close];
+  /// allocation is bounded but unreachable objects are not yet collected.
+  /// Multiple results are supported inside the VM; this API exposes the first.
   /// Unsupported chunks and opcodes raise [NativeLuaException]; no source
   /// interpreter fallback is attempted.
   /// Set [discardResult] for execution-only callers such as the suite runner;
-  /// successful table results are then discarded instead of crossing the ABI.
+  /// successful table/function results are discarded instead of crossing the ABI.
   Object? executeBytecode(Uint8List bytes, {bool discardResult = false}) {
     if (isClosed) throw StateError('Native LuaLike session is closed');
     if (bytes.length > _maxBytecodeChunkBytes) {
