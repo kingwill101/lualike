@@ -56,9 +56,11 @@ class LualikeIrCompiler {
       preserveDebug: preserveDebug,
     );
 
-    context._emitBlock(program.statements, useNewScope: false);
-
-    context.finalize();
+    final bodyTerminates = context._emitBlock(
+      program.statements,
+      useNewScope: false,
+    );
+    context.finalize(bodyTerminates: bodyTerminates);
     return chunkBuilder.build();
   }
 }
@@ -187,8 +189,6 @@ class _PrototypeContext {
 
   /// Whether source-level debug frame semantics must remain observable.
   final bool preserveDebug;
-
-  bool hasExplicitReturn = false;
 
   int _nextRegister;
   int _maxRegister;
@@ -589,7 +589,6 @@ class _PrototypeContext {
 
   void _emitReturn(ReturnStatement node) {
     _trackSource(node);
-    hasExplicitReturn = true;
     final hasActiveToBeClosed = _lowestActiveToBeClosedRegister() != null;
 
     if (node.expr.isEmpty) {
@@ -1899,7 +1898,9 @@ class _PrototypeContext {
     final exitJumps = <int>[];
     final falseJump = _emitConditionJump(node.cond, jumpWhenTrue: false);
     final thenReturns = _emitBlock(node.thenBlock);
-    exitJumps.add(_emitJumpPlaceholder());
+    if (!thenReturns) {
+      exitJumps.add(_emitJumpPlaceholder());
+    }
     _patchJump(falseJump, _currentInstructionIndex);
 
     var allBranchesReturn = thenReturns;
@@ -1911,7 +1912,9 @@ class _PrototypeContext {
       );
       final clauseReturns = _emitBlock(clause.thenBlock);
       allBranchesReturn = allBranchesReturn && clauseReturns;
-      exitJumps.add(_emitJumpPlaceholder());
+      if (!clauseReturns) {
+        exitJumps.add(_emitJumpPlaceholder());
+      }
       _patchJump(clauseFalseJump, _currentInstructionIndex);
     }
 
@@ -2611,8 +2614,11 @@ class _PrototypeContext {
       childBuilder.builder.namedVarargRegister = register;
     }
 
-    childContext._emitBlock(body.body, useNewScope: false);
-    childContext.finalize();
+    final bodyTerminates = childContext._emitBlock(
+      body.body,
+      useNewScope: false,
+    );
+    childContext.finalize(bodyTerminates: bodyTerminates);
     return childBuilder.index;
   }
 
@@ -2789,9 +2795,9 @@ class _PrototypeContext {
     var hasVariadicArgs = false;
     for (var i = 0; i < node.args.length; i++) {
       final argument = node.args[i];
-      final reg = baseRegister != null
-          ? _ensureRegister(base + i + 1)
-          : _allocateRegister();
+      // CALL reads a contiguous window, even when evaluating the callee or
+      // an earlier argument leaves temporary registers above that window.
+      final reg = _ensureRegister(base + i + 1);
       argRegs.add(reg);
       final isLastArg = i == node.args.length - 1;
       if (argument is VarArg) {
@@ -3807,8 +3813,10 @@ class _PrototypeContext {
     return reg;
   }
 
-  void finalize() {
-    if (!hasExplicitReturn) {
+  void finalize({required bool bodyTerminates}) {
+    // An explicit return in one branch does not terminate the other paths.
+    // Use the whole body's control-flow result, not whether any return exists.
+    if (!bodyTerminates) {
       _emitCloseForActiveToBeClosed(clear: true);
       emitter.emitABC(opcode: LualikeIrOpcode.return0, a: 0, b: 0, c: 0);
     }

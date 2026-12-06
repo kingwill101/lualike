@@ -47,6 +47,33 @@ LuaBytecodePrototype _lower(LualikeIrPrototype prototype) {
 
 void main() {
   group('IR bytecode lowering contract', () {
+    test('conditional returns retain a valid fallthrough target', () {
+      for (final body in [
+        'if n > 0 then return n, f(n-1) end',
+        'if n > 0 then return n else return -n end',
+        'while n > 0 do return n end',
+      ]) {
+        final artifact = CompilePipeline(
+          config: CompilePipelineConfig.luaBytecodeOptimized(),
+        ).compileSource('local function f(n) $body end; return f(0)');
+        final child = const LuaBytecodeParser()
+            .parse(artifact.serializedBytes)
+            .mainPrototype
+            .prototypes
+            .single;
+        for (var pc = 0; pc < child.code.length; pc++) {
+          final word = child.code[pc];
+          if (word.opcode == Opcode.jmp) {
+            expect(
+              pc + 1 + word.sJ,
+              inInclusiveRange(0, child.code.length - 1),
+              reason: body,
+            );
+          }
+        }
+      }
+    });
+
     test('fixed-arity short returns carry canonical result counts', () {
       final artifact = CompilePipeline(
         config: CompilePipelineConfig.luaBytecodeOptimized(),
