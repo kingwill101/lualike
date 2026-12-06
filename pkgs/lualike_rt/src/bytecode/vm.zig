@@ -2103,6 +2103,16 @@ test "suite math.lua bytecode" {
     );
 }
 
+test "suite tpack.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/tpack.lua",
+        "test/fixtures/checked_in_tpack.luac",
+        "43984831af8269b9f9c1be90d39880863b395e835bf094e5dc5be2025674a246",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
 test "suite bitwise.lua bytecode" {
     try runPinnedSuite(
         "../lualike/luascripts/test/bitwise.lua",

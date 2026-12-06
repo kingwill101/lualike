@@ -174,10 +174,8 @@ The Zig test checks the unmodified source hash, uses the runner's existing
 includes native compilation through `load`, protected arithmetic errors,
 function replacements in `gsub`, random-number checks, and binary float
 round-trips. It is not a pass of the entire Lua suite or every math-test mode.
-The typed `math` and `string` modules remain partial implementations:
-binary string packing currently supports fixed-width numeric fields and
-padding, not variable strings/alignment directives; position captures in
-`gsub` are explicitly unsupported.
+The typed `math` and `string` modules remain partial implementations;
+position captures in `gsub`, for example, are explicitly unsupported.
 `require` resolves `package.loaded` and executes `package.preload` loaders as
 bytecode callbacks. Filesystem and native module loaders remain unsupported.
 
@@ -200,6 +198,30 @@ for name in bitwise bwcoercion; do
     "pkgs/lualike/luascripts/test/$name.lua"
 done
 ```
+
+`tpack.lua` runs to its final `OK` as well:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite tpack.lua bytecode'
+```
+
+It uses the unchanged source and an upstream-generated fixture. Regenerate it
+from the repository root with:
+
+```sh
+pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+  -o pkgs/lualike_rt/test/fixtures/checked_in_tpack.luac \
+  pkgs/lualike/luascripts/test/tpack.lua
+```
+
+Packing and unpacking share the parser in `shared/binary_format.zig`. Supported
+fields include native scalar sizes, signed/unsigned integers of 1–16 bytes,
+floats, fixed/prefixed/zero-terminated strings, byte-order controls, padding,
+and alignment directives. Wide integers validate sign/zero extension instead
+of truncating values that do not fit a Lua integer.
+`packsize` computes sizes without allocating and is bounded by the target's
+`size_t`/Lua integer range. Actual packed strings remain limited to 16 MiB;
+large theoretical sizes do not bypass the allocation limit.
 
 `load` accepts source or binary strings, enforces text/binary mode, and binds
 the supplied environment to the first upvalue. Text compilation currently

@@ -13,6 +13,37 @@ void main() {
         .serializedBytes,
   );
 
+  test('packing handles wide integers strings alignment and bounds', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'local s=string.pack(">i16",-1); return #s==16 and s==string.rep(string.char(255),16) and string.unpack(">i16",s)==-1',
+      'local s=string.pack("<I16",-1); return s==string.rep(string.char(255),8)..string.rep(string.char(0),8) and string.unpack("<I16",s)==-1',
+      'local s=string.pack("!8 b Xj j c3 z s2",1,42,"a","bc","de"); local a,b,c,d,e,p=string.unpack("!8 b Xj j c3 z s2",s); return a==1 and b==42 and c=="a\\0\\0" and d=="bc" and e=="de" and p==#s+1',
+      'local s=string.pack("!4 i4 i4",1,2); local n,p=string.unpack("!4i4",s,-7); return n==2 and p==9',
+      'local s=string.pack("c0zc0","", "", ""); local a,b,c,p=string.unpack("c0zc0",s); return a=="" and b=="" and c=="" and p==2',
+      'return string.packsize("c16777217")==16777217 and not pcall(string.pack,"c16777217","")',
+      'return string.packsize("c"..math.maxinteger)==math.maxinteger and not pcall(string.packsize,"c"..math.maxinteger.."x")',
+      'return not pcall(string.unpack,"i16",string.rep(string.char(3),16))',
+      'return not pcall(string.pack,"z","a\\0b") and not pcall(string.unpack,"z","unterminated")',
+      'return not pcall(string.pack,"s1",string.rep("a",256)) and not pcall(string.unpack,"s2",string.char(255,255))',
+      'return not pcall(string.packsize,"X i") and not pcall(string.packsize,"!4i3")',
+      'return string.pack("xXxXs")=="\\0" and string.packsize("xXxXs")==1',
+      'return string.unpack(">f",string.pack(">f","1.5"))==1.5',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+    // Keep this a runtime operation: constant folding of byte-string method
+    // calls in the Dart frontend is a separate compatibility issue.
+    session.executeBytecode(compile('reverse_input="a\\0b"'));
+    expect(
+      session.executeBytecode(
+        compile('return reverse_input:reverse()=="b\\0a"'),
+      ),
+      isTrue,
+    );
+  });
+
   test('preload modules execute once and preserve Lua require results', () {
     final session = NativeLuaSession();
     addTearDown(session.close);

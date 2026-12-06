@@ -254,13 +254,37 @@ pub fn Library(comptime Core: type) type {
             return ctx.output.items;
         }
 
-        const BinaryFormat = @import("../../shared/binary_format.zig").Format;
+        const binary = @import("../../shared/binary_format.zig");
+        const BinaryFormat = binary.Format;
+        fn nextField(ctx: *Context, fmt: *BinaryFormat) !?binary.Field {
+            return fmt.next() catch |err| {
+                var buffer: [128]u8 = undefined;
+                return fail(ctx, try fmt.message(&buffer, err));
+            };
+        }
+        fn packRoom(ctx: *Context, current: usize, count: usize) !void {
+            if (count > max_string_bytes -| current) return fail(ctx, "resulting string too long");
+        }
+        fn zeroes(ctx: *Context, output: *std.ArrayList(u8), count: usize) !void {
+            try packRoom(ctx, output.items.len, count);
+            @memset(try output.addManyAsSlice(ctx.allocator, count), 0);
+        }
+        fn unpackInteger(ctx: *Context, bytes: []const u8, signed: bool, endian: std.builtin.Endian) !i64 {
+            return binary.decodeInteger(bytes, signed, endian) catch {
+                var buffer: [96]u8 = undefined;
+                return fail(ctx, try std.fmt.bufPrint(&buffer, "{d}-byte integer does not fit into Lua Integer", .{bytes.len}));
+            };
+        }
         fn packsize(ctx: *Context, args: []const Value) anyerror![]const Value {
             var fmt: BinaryFormat = .{ .bytes = try text(ctx, args, 0) };
             var size: usize = 0;
-            while (try fmt.next()) |field| {
-                size += field.size;
-                if (size > max_string_bytes) return error.ExecutionMemoryLimit;
+            while (try nextField(ctx, &fmt)) |field| {
+                if (field.kind == .sized_string or field.kind == .zero_string)
+                    return fail(ctx, "variable-length format");
+                size = binary.advance(size, field.padding(size)) catch
+                    return fail(ctx, "format result too large");
+                size = binary.advance(size, field.size) catch
+                    return fail(ctx, "format result too large");
             }
             return result(ctx, .{ .integer = @intCast(size) });
         }
@@ -269,39 +293,62 @@ pub fn Library(comptime Core: type) type {
             var output: std.ArrayList(u8) = .empty;
             defer output.deinit(ctx.allocator);
             var argument: usize = 1;
-            while (try fmt.next()) |field| {
-                var bits: u64 = 0;
-                if (field.kind != .padding) {
-                    if (argument >= args.len) return fail(ctx, "value expected");
-                    const value = args[argument];
-                    argument += 1;
-                    if (field.kind == .float) {
+            while (try nextField(ctx, &fmt)) |field| {
+                try zeroes(ctx, &output, field.padding(output.items.len));
+                // Enforce the allocation cap before reading a missing argument
+                // or attempting to materialize a gigantic fixed string.
+                try packRoom(ctx, output.items.len, field.size);
+                if (field.kind == .alignment) continue;
+                if (field.kind == .padding) {
+                    try zeroes(ctx, &output, field.size);
+                    continue;
+                }
+                if (argument >= args.len) return fail(ctx, "value expected");
+                const value = args[argument];
+                argument += 1;
+                var buffer: [16]u8 = undefined;
+                switch (field.kind) {
+                    .fixed_string, .sized_string, .zero_string => {
+                        const s = try text(ctx, args, argument - 1);
+                        if (field.kind == .fixed_string) {
+                            if (s.len > field.size) return fail(ctx, "string longer than given size");
+                            try add(ctx, &output, s);
+                            try zeroes(ctx, &output, field.size - s.len);
+                        } else if (field.kind == .zero_string) {
+                            if (std.mem.indexOfScalar(u8, s, 0) != null)
+                                return fail(ctx, "string contains zeros");
+                            try packRoom(ctx, output.items.len, s.len + 1);
+                            try add(ctx, &output, s);
+                            try zeroes(ctx, &output, 1);
+                        } else {
+                            try packRoom(ctx, output.items.len + field.size, s.len);
+                            binary.encodeInteger(buffer[0..field.size], @intCast(s.len), false, fmt.endian) catch
+                                return fail(ctx, "string length does not fit in given size");
+                            try add(ctx, &output, buffer[0..field.size]);
+                            try add(ctx, &output, s);
+                        }
+                    },
+                    .float => {
                         const n: f64 = switch (value) {
                             .integer => |v| @floatFromInt(v),
                             .number => |v| v,
+                            .string => |s| switch (shared.parseNumber(s) catch return fail(ctx, "number expected")) {
+                                .integer => |v| @floatFromInt(v),
+                                .number => |v| v,
+                            },
                             else => return fail(ctx, "number expected"),
                         };
-                        bits = if (field.size == 4) @as(u32, @bitCast(@as(f32, @floatCast(n)))) else @bitCast(n);
-                    } else {
-                        const n = try integer(ctx, value);
-                        bits = @bitCast(n);
-                        if (field.size < 8) {
-                            const bit_count: u6 = @intCast(field.size * 8);
-                            if (field.kind == .unsigned) {
-                                if (bits >= @as(u64, 1) << bit_count) return fail(ctx, "integer overflow");
-                            } else {
-                                const bound = @as(i64, 1) << (bit_count - 1);
-                                if (n < -bound or n >= bound) return fail(ctx, "integer overflow");
-                            }
-                        }
-                    }
+                        const bits: u64 = if (field.size == 4) @as(u32, @bitCast(@as(f32, @floatCast(n)))) else @bitCast(n);
+                        try binary.encodeInteger(buffer[0..field.size], @bitCast(bits), false, fmt.endian);
+                        try add(ctx, &output, buffer[0..field.size]);
+                    },
+                    .signed, .unsigned => {
+                        binary.encodeInteger(buffer[0..field.size], try integer(ctx, value), field.kind == .signed, fmt.endian) catch
+                            return fail(ctx, "integer overflow");
+                        try add(ctx, &output, buffer[0..field.size]);
+                    },
+                    else => unreachable,
                 }
-                var bytes: [8]u8 = undefined;
-                for (0..field.size) |i| {
-                    const shift: u6 = @intCast(8 * (if (fmt.endian == .little) i else field.size - 1 - i));
-                    bytes[i] = @truncate(bits >> shift);
-                }
-                try add(ctx, &output, bytes[0..field.size]);
             }
             return result(ctx, .{ .string = try output.toOwnedSlice(ctx.allocator) });
         }
@@ -311,33 +358,57 @@ pub fn Library(comptime Core: type) type {
             const start = relative(if (args.len > 2) try integer(ctx, args[2]) else 1, bytes.len);
             if (start < 1 or start > bytes.len + 1) return fail(ctx, "initial position out of string");
             var offset: usize = @intCast(start - 1);
-            while (try fmt.next()) |field| {
+            while (try nextField(ctx, &fmt)) |field| {
+                const pad = field.padding(offset);
+                if (pad > bytes.len - offset) return fail(ctx, "data string too short");
+                offset += pad;
                 if (field.size > bytes.len - offset) return fail(ctx, "data string too short");
-                var bits: u64 = 0;
-                for (bytes[offset..][0..field.size], 0..) |b, i| {
-                    const shift: u6 = @intCast(8 * (if (fmt.endian == .little) i else field.size - 1 - i));
-                    bits |= @as(u64, b) << shift;
-                }
+                const data = bytes[offset..][0..field.size];
                 offset += field.size;
-                if (field.kind == .padding) continue;
-                const value: Value = if (field.kind == .float)
-                    .{ .number = if (field.size == 4) @as(f32, @bitCast(@as(u32, @truncate(bits)))) else @as(f64, @bitCast(bits)) }
-                else blk: {
-                    if (field.kind == .signed and field.size < 8) {
-                        const bit_count: u6 = @intCast(field.size * 8);
-                        if (bits & (@as(u64, 1) << (bit_count - 1)) != 0)
-                            bits |= @as(u64, std.math.maxInt(u64)) << bit_count;
-                    }
-                    break :blk .{ .integer = @bitCast(bits) };
+                if (field.kind == .padding or field.kind == .alignment) continue;
+                const value: Value = switch (field.kind) {
+                    .fixed_string => .{ .string = try ctx.allocator.dupe(u8, data) },
+                    .zero_string => blk: {
+                        const length = std.mem.indexOfScalar(u8, bytes[offset..], 0) orelse
+                            return fail(ctx, "unfinished string for format 'z'");
+                        const s = try ctx.allocator.dupe(u8, bytes[offset..][0..length]);
+                        offset += length + 1;
+                        break :blk .{ .string = s };
+                    },
+                    .sized_string => blk: {
+                        const length: u64 = @bitCast(try unpackInteger(ctx, data, false, fmt.endian));
+                        if (length > bytes.len - offset) return fail(ctx, "data string too short");
+                        const s = try ctx.allocator.dupe(u8, bytes[offset..][0..@intCast(length)]);
+                        offset += @intCast(length);
+                        break :blk .{ .string = s };
+                    },
+                    .float => blk: {
+                        const bits: u64 = @bitCast(try unpackInteger(ctx, data, false, fmt.endian));
+                        break :blk .{ .number = if (field.size == 4)
+                            @as(f32, @bitCast(@as(u32, @truncate(bits))))
+                        else
+                            @as(f64, @bitCast(bits)) };
+                    },
+                    .signed, .unsigned => .{ .integer = try unpackInteger(ctx, data, field.kind == .signed, fmt.endian) },
+                    else => unreachable,
                 };
+                if (ctx.output.items.len >= 4095) return error.ResultLimitExceeded;
                 try ctx.output.append(ctx.environment.allocator, value);
             }
             return result(ctx, .{ .integer = @intCast(offset + 1) });
         }
 
+        fn reverse(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const s = try text(ctx, args, 0);
+            if (s.len > max_string_bytes) return error.ExecutionMemoryLimit;
+            const output = try ctx.allocator.alloc(u8, s.len);
+            for (s, 0..) |b, i| output[s.len - 1 - i] = b;
+            return result(ctx, .{ .string = output });
+        }
+
         pub fn install(env: *Core.Environment) !void {
             const table = try env.newTable();
-            inline for (.{ "sub", "rep", "byte", "char", "find", "format", "gsub", "pack", "unpack", "packsize" }) |name|
+            inline for (.{ "sub", "rep", "byte", "char", "find", "format", "gsub", "pack", "unpack", "packsize", "reverse" }) |name|
                 try table.set(.{ .string = name }, .{ .native = @field(@This(), name) });
             try env.registerModule("string", table);
             const metatable = try env.newTable();
