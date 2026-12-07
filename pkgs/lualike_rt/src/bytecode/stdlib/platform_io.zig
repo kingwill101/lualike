@@ -13,6 +13,10 @@ fn streamPointer(stream: anytype) ?*anyopaque {
 }
 
 pub fn standardStream(fd: c_int) ?*anyopaque {
+    if (builtin.os.tag == .windows) {
+        if (fd < 0 or fd > 2) return null;
+        return @ptrCast(c.__acrt_iob_func(@intCast(fd)));
+    }
     return switch (fd) {
         0 => streamPointer(c.stdin),
         1 => streamPointer(c.stdout),

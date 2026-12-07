@@ -31,3 +31,23 @@ test "a Zig embedder provides a clock and retains native globals across chunks" 
     const result = try lua.vm.executeWithEnvironment(allocator, second.*, &env);
     try std.testing.expectEqualDeep(lua.vm.Constant{ .integer = 1 }, result.?);
 }
+
+test "standalone streams seek and UTC dates use the target runtime types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: lua.vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try lua.vm.openLibraries(&env);
+    const allocator = arena.allocator();
+    const chunk = try lua.compiler.compile(allocator,
+        \\local f = assert(io.tmpfile())
+        \\assert(f:write("hello"))
+        \\assert(f:seek("set", 1) == 1)
+        \\local text = f:read(4)
+        \\assert(f:close())
+        \\local date = os.date("!*t", 0)
+        \\return text == "ello" and date.year == 1970 and date.month == 1 and date.day == 1
+    );
+    const result = try lua.vm.executeWithEnvironment(allocator, chunk.*, &env);
+    try std.testing.expectEqualDeep(lua.vm.Constant{ .boolean = true }, result.?);
+}

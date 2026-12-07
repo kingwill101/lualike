@@ -23,7 +23,6 @@ const c = struct {
     extern fn clearerr(stream: *anyopaque) void;
     extern fn ferror(stream: *anyopaque) c_int;
     extern fn strerror(code: c_int) [*:0]const u8;
-    extern fn fileno(stream: *anyopaque) c_int;
 };
 
 pub fn Library(comptime Core: type) type {
@@ -72,7 +71,8 @@ pub fn Library(comptime Core: type) type {
             if (userdata.closed) return fail(ctx, "attempt to use a closed file");
             if (userdata.stream) |stream| return stream;
             if (userdata.host_id != null) return fail(ctx, "operation requires a native stream");
-            const fd: c_int = @intCast(userdata.file.?.handle);
+            const handle = userdata.file.?.handle;
+            const fd: c_int = if (handle == std.Io.File.stdin().handle) 0 else if (handle == std.Io.File.stdout().handle) 1 else if (handle == std.Io.File.stderr().handle) 2 else return fail(ctx, "unknown process stream");
             const stream = platform.standardStream(fd) orelse return fail(ctx, "unknown process stream");
             userdata.stream = stream;
             return stream;
@@ -85,9 +85,7 @@ pub fn Library(comptime Core: type) type {
         fn ownedStream(ctx: *Context, stream: *anyopaque, pipe: bool) !*Userdata {
             const closer = if (pipe) &c.pclose else &c.fclose;
             errdefer _ = closer(stream);
-            const fd = c.fileno(stream);
-            if (fd < 0) return fail(ctx, "cannot determine file descriptor");
-            const userdata = try ctx.environment.newFileUserdata(.{ .handle = fd, .flags = .{ .nonblocking = false } });
+            const userdata = try ctx.environment.newFileUserdata(null);
             userdata.stream = stream;
             userdata.closer = closer;
             userdata.pipe = pipe;

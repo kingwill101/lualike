@@ -6,8 +6,6 @@ const std = @import("std");
 const files = @import("files.zig");
 
 const c = struct {
-    extern fn localtime(timer: *const std.c.time_t) ?*Tm;
-    extern fn gmtime(timer: *const std.c.time_t) ?*Tm;
     extern fn strftime(out: [*]u8, size: usize, spec: [*:0]const u8, tm: *const Tm) usize;
     extern fn system(command: [*:0]const u8) c_int;
     extern fn setlocale(category: c_int, locale: ?[*:0]const u8) ?[*:0]const u8;
@@ -62,14 +60,14 @@ pub fn Library(comptime Core: type) type {
             return one(ctx, .{ .number = @as(f64, @floatFromInt(ns)) / std.time.ns_per_s });
         }
 
-        fn wallClock(ctx: *Context) !std.c.time_t {
+        fn wallClock(ctx: *Context) !calendar.time_t {
             if (!ctx.environment.provides(.wall_clock)) {
                 const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io());
-                return std.math.cast(std.c.time_t, @divFloor(now.nanoseconds, std.time.ns_per_s)) orelse error.InvalidHostClock;
+                return std.math.cast(calendar.time_t, @divFloor(now.nanoseconds, std.time.ns_per_s)) orelse error.InvalidHostClock;
             }
             const stamp = try ctx.environment.service(.wall_clock, &.{});
             if (stamp != .integer) return error.InvalidHostClock;
-            return std.math.cast(std.c.time_t, stamp.integer) orelse error.InvalidHostClock;
+            return std.math.cast(calendar.time_t, stamp.integer) orelse error.InvalidHostClock;
         }
 
         fn time(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -157,15 +155,15 @@ pub fn Library(comptime Core: type) type {
             var format_string: []const u8 = "%c";
             if (args.len > 0 and args[0] != .nil)
                 format_string = try text(ctx, args, 0, "date");
-            const stamp: std.c.time_t = if (args.len > 1)
+            const stamp: calendar.time_t = if (args.len > 1)
                 @intCast(try integer(ctx, args, 1, "date"))
             else
                 try wallClock(ctx);
             const utc = format_string.len > 0 and format_string[0] == '!';
             const spec = if (utc) format_string[1..] else format_string;
             var stamp_value = stamp;
-            const tm_pointer = if (utc) c.gmtime(&stamp_value) else c.localtime(&stamp_value);
-            const tm = tm_pointer orelse return fail(ctx, "date result cannot be represented");
+            const tm_pointer = if (utc) calendar.gmtime(&stamp_value) else calendar.localtime(&stamp_value);
+            const tm: *const Tm = tm_pointer orelse return fail(ctx, "date result cannot be represented");
             if (std.mem.eql(u8, spec, "*t")) {
                 const table = try ctx.environment.newTable();
                 try table.set(.{ .string = "year" }, .{ .integer = @as(i64, tm.tm_year) + 1900 });
