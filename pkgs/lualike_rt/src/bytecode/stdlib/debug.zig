@@ -4,16 +4,6 @@ const numbers = @import("../../shared/base_operations.zig");
 
 pub fn Library(comptime Core: type) type {
     return struct {
-        fn shortSource(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
-            if (std.mem.startsWith(u8, name, "=")) return name[1..][0..@min(59, name.len - 1)];
-            if (std.mem.startsWith(u8, name, "@")) {
-                if (name.len <= 60) return name[1..];
-                return std.fmt.allocPrint(allocator, "...{s}", .{name[name.len - 56 ..]});
-            }
-            const line_end = std.mem.indexOfScalar(u8, name, '\n') orelse name.len;
-            return std.fmt.allocPrint(allocator, "[string \"{s}{s}\"]", .{ name[0..@min(line_end, 45)], if (line_end != name.len or line_end >= 45) "..." else "" });
-        }
-
         fn getInfo(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0) return error.InvalidDebugLevel;
             const options: []const u8 = if (args.len > 1 and args[1] == .string) args[1].string else "nSltfu";
@@ -44,7 +34,7 @@ pub fn Library(comptime Core: type) type {
                 if (std.mem.indexOfScalar(u8, options, 'S') != null) {
                     const source = if (proto) |p| p.source_name orelse "=?" else "=[C]";
                     try table.set(.{ .string = "source" }, .{ .string = source });
-                    try table.set(.{ .string = "short_src" }, .{ .string = try shortSource(ctx.allocator, source) });
+                    try table.set(.{ .string = "short_src" }, .{ .string = try @import("../../frontend/parser.zig").shortSource(ctx.allocator, source) });
                     try table.set(.{ .string = "what" }, .{ .string = details.what });
                     try table.set(.{ .string = "linedefined" }, .{ .integer = details.linedefined });
                     try table.set(.{ .string = "lastlinedefined" }, .{ .integer = details.lastlinedefined });

@@ -17,6 +17,16 @@ const AllocError = std.mem.Allocator.Error;
 // Tokens
 // ===========================================================================
 
+pub fn shortSource(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, name, "=")) return name[1..][0..@min(59, name.len - 1)];
+    if (std.mem.startsWith(u8, name, "@")) {
+        if (name.len <= 60) return name[1..];
+        return std.fmt.allocPrint(allocator, "...{s}", .{name[name.len - 56 ..]});
+    }
+    const line_end = std.mem.indexOfScalar(u8, name, '\n') orelse name.len;
+    return std.fmt.allocPrint(allocator, "[string \"{s}{s}\"]", .{ name[0..@min(line_end, 45)], if (line_end != name.len or line_end >= 45) "..." else "" });
+}
+
 pub const TokenType = enum(u8) {
     eof,
     name,
@@ -603,6 +613,14 @@ pub const Parser = struct {
         var p = init(source);
         p.diagnostic = diagnostic;
         return p;
+    }
+
+    fn syntaxError(self: *Parser, token: Token, message: []const u8) PErr {
+        if (self.diagnostic) |diagnostic| {
+            const near = if (token.kind == .eof) "<eof>" else std.fmt.allocPrint(self.arena.allocator(), "'{s}'", .{self.lexer.slice(token)}) catch return error.OutOfMemory;
+            diagnostic.* = .{ .line = token.line, .message = std.fmt.allocPrint(self.arena.allocator(), "{s} near {s}", .{ message, near }) catch return error.OutOfMemory };
+        }
+        return error.ParseError;
     }
 
     fn reportExpected(self: *Parser, token: Token, expected: []const u8) void {
@@ -1360,7 +1378,7 @@ pub const Parser = struct {
             if (exp.* == .vararg) exp.* = .vararg_single;
             return self.parseSuffix(exp);
         }
-        if (t.kind == .lbrace) return self.parseTableConstructor();
+        if (t.kind == .lbrace) return self.parseTableConstructor(t.line);
         if (t.kind == .function_kw) return self.parseFuncExp(t.line);
         if (t.kind == .eof) {
             if (self.diagnostic) |diagnostic| diagnostic.* = .{ .line = t.line, .message = "unexpected symbol near <eof>" };
@@ -1419,7 +1437,7 @@ pub const Parser = struct {
         }
         if (t.kind == .lbrace) {
             _ = try self.nextT();
-            const table = try self.parseTableConstructor();
+            const table = try self.parseTableConstructor(t.line);
             return self.allocExps(&[_]*Exp{table});
         }
         if (t.kind == .string) {
@@ -1455,7 +1473,7 @@ pub const Parser = struct {
                 .call_statement = result.* == .call or result.* == .method_call,
             };
         }
-        return error.ParseError;
+        return self.syntaxError(t, "unexpected symbol");
     }
 
     fn parseExpList(self: *Parser) PErr![]*Exp {
@@ -1471,7 +1489,7 @@ pub const Parser = struct {
         return self.allocExps(buf[0..len]);
     }
 
-    fn parseTableConstructor(self: *Parser) PErr!*Exp {
+    fn parseTableConstructor(self: *Parser, first_line: u32) PErr!*Exp {
         // NOTE: caller must have already consumed '{'
         if (self.table_depth >= max_parse_depth) return error.ParseError;
         self.table_depth += 1;
@@ -1504,7 +1522,11 @@ pub const Parser = struct {
                 try appendBounded(*Exp, &fields, self.arena.allocator(), try self.parseExp());
             }
             if (self.tryConsume(.comma) or self.tryConsume(.semicolon)) continue;
-            if ((try self.peekT()).kind != .rbrace) return error.ParseError;
+            const closing = try self.peekT();
+            if (closing.kind != .rbrace) {
+                const msg = if (closing.line == first_line) "'}' expected" else try std.fmt.allocPrint(self.arena.allocator(), "'}}' expected (to close '{{' at line {d})", .{first_line});
+                return self.syntaxError(closing, msg);
+            }
         }
         try self.expect(.rbrace);
         return self.allocExp(Exp{ .table = .{ .fields = try self.allocExps(fields.items) } });
@@ -2388,6 +2410,21 @@ test "parser — generic for" {
             }
         }
     }.run);
+}
+
+test "syntax errors identify statement tokens and unmatched table delimiters" {
+    const Case = struct { source: []const u8, line: u32, message: []const u8 };
+    for ([_]Case{
+        .{ .source = "*a = 1", .line = 1, .message = "unexpected symbol near '*'" },
+        .{ .source = "local a = {4\n\n", .line = 3, .message = "'}' expected (to close '{' at line 1) near <eof>" },
+    }) |case| {
+        var diagnostic: Diagnostic = .{};
+        var parser = Parser.initDiagnosed(case.source, &diagnostic);
+        defer parser.deinit();
+        try testing.expectError(error.ParseError, parser.parseCompleteChunk());
+        try testing.expectEqual(case.line, diagnostic.line);
+        try testing.expectEqualStrings(case.message, diagnostic.message.?);
+    }
 }
 
 test "parser diagnostics report unknown attributes and expected syntax" {

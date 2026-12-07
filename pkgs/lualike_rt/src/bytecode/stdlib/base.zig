@@ -198,8 +198,14 @@ pub fn Library(comptime Core: type) type {
                 p.* = Core.parse(allocator, bytes) catch |err|
                     return .{ .failure = try ctx.allocator.dupe(u8, @errorName(err)) };
                 break :blk p;
-            } else @import("../compiler.zig").compileDiagnosed(allocator, source, &diagnostic) catch |err|
-                return .{ .failure = try ctx.allocator.dupe(u8, diagnostic.message orelse @errorName(err)) };
+            } else @import("../compiler.zig").compileDiagnosed(allocator, source, &diagnostic) catch |err| {
+                const message = diagnostic.message orelse @errorName(err);
+                if (std.mem.startsWith(u8, message, ":")) {
+                    const label = try @import("../../frontend/parser.zig").shortSource(ctx.allocator, name);
+                    return .{ .failure = try std.mem.concat(ctx.allocator, u8, &.{ label, message }) };
+                }
+                return .{ .failure = try ctx.allocator.dupe(u8, message) };
+            };
             if (!binary) {
                 const Names = struct {
                     fn apply(proto: *Core.Prototype, owned: []const u8) void {
