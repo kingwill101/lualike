@@ -1,0 +1,532 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import 'package:lualike/lualike.dart';
+import 'package:lualike_rt/lualike_rt.dart';
+import 'package:test/test.dart';
+
+class DelayedFiles extends FileManager {
+  int reads = 0;
+  @override
+  Future<String?> loadSource(
+    String path, {
+    bool preserveRawBytes = false,
+  }) async {
+    await Future<void>.delayed(Duration.zero);
+    reads++;
+    return path == 'remote.lua' ? 'return {answer = 42}' : null;
+  }
+}
+
+class RecordingDevice implements IODevice {
+  final bytes = <int>[];
+  int flushes = 0;
+  int closes = 0;
+  BufferMode? buffering;
+  @override
+  Future<void> close() async {
+    closes++;
+  }
+
+  @override
+  Future<void> setBuffering(BufferMode mode, [int? size]) async {
+    buffering = mode;
+  }
+
+  final seeks = <(SeekWhence, int)>[];
+  @override
+  Future<int> seek(SeekWhence whence, int offset) async {
+    seeks.add((whence, offset));
+    if (whence == SeekWhence.set && offset < 0)
+      throw StateError('negative position');
+    return 21 + offset;
+  }
+
+  @override
+  Future<ReadResult> read([String format = 'l']) async =>
+      ReadResult(LuaString.fromBytes([255, 0]));
+  @override
+  Future<WriteResult> writeBytes(List<int> value) async {
+    await Future<void>.delayed(Duration.zero);
+    bytes.addAll(value);
+    return WriteResult(true);
+  }
+
+  @override
+  Future<void> flush() async {
+    flushes++;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class LineDevice extends RecordingDevice {
+  final lines = ['one', 'two'];
+  @override
+  Future<ReadResult> read([String format = 'l']) async =>
+      ReadResult(lines.isEmpty ? null : lines.removeAt(0));
+}
+
+void main() {
+  test('core facade is independent of the native adapter', () async {
+    final uri = await Isolate.resolvePackageUri(
+      Uri.parse('package:lualike/src/interop.dart'),
+    );
+    final source = await File.fromUri(uri!).readAsString();
+    for (final dependency in [
+      'package:lualike_rt/',
+      'ZigLuaRuntime',
+      'NativeLuaSession',
+      'EngineMode.nativeRt',
+    ]) {
+      expect(source, isNot(contains(dependency)));
+    }
+  });
+
+  test('a missing provider file cannot fall through to native disk', () async {
+    final directory = await Directory.systemTemp.createTemp();
+    addTearDown(() => directory.delete(recursive: true));
+    final file = File('${directory.path}/private.lua');
+    await file.writeAsString('return 123');
+    final runtime = ZigLuaRuntime(fileManager: DelayedFiles());
+    addTearDown(runtime.close);
+    final lua = LuaLike(runtime: runtime);
+    final name = jsonEncode(file.path);
+    expect(await lua.execute('return loadfile($name) == nil'), true);
+    expect(await lua.execute('return (pcall(dofile, $name))'), false);
+    expect(
+      await lua.execute(
+        'package.path = $name; return (pcall(require, "private"))',
+      ),
+      false,
+    );
+  });
+
+  test('extension lookup preserves virtual UTF-8 source bytes', () async {
+    final files = FileManager()
+      ..registerVirtualFile('greeting.lua', 'return "雪é"');
+    final runtime = ZigLuaRuntime(fileManager: files);
+    addTearDown(runtime.close);
+    expect(
+      await LuaLike(runtime: runtime).execute('return #dofile("greeting")'),
+      5,
+    );
+  });
+
+  test('opened devices support file methods, GC and session cleanup', () async {
+    final opened = <String, RecordingDevice>{};
+    final fs = FileSystemProvider(
+      ioDeviceFactory: (name, mode) async {
+        if (name == 'missing') throw StateError('fixture missing');
+        return opened[name] = RecordingDevice();
+      },
+    );
+    final lua = LuaLike(runtime: ZigLuaRuntime(filesystem: fs));
+    addTearDown(lua.close);
+    expect(
+      await lua.execute('''
+      local bad, msg, code = io.open("missing")
+      assert(bad == nil and msg:find("fixture missing") and code == 0)
+      local f = assert(io.open("first", "w+"))
+      assert(f:setvbuf("line", 128)); assert(f:write(f:read(2)) == f)
+      assert(f:flush()); assert(f:seek("end", -1) == 20)
+      assert(f:close() and io.type(f) == "closed file")
+      held = io.output("second")
+      io.open("orphan")
+      collectgarbage("collect")
+      return true
+    '''),
+      true,
+    );
+    expect(opened['first']!.bytes, [255, 0]);
+    expect(opened['first']!.buffering, BufferMode.line);
+    expect(opened['first']!.closes, 1);
+    expect(opened['orphan']!.closes, 1);
+    expect(opened['second']!.closes, 0);
+    await lua.close();
+    expect(opened['second']!.closes, 1);
+  });
+
+  test('an open completing after cancellation releases the device', () async {
+    final opened = Completer<IODevice>();
+    final entered = Completer<void>();
+    final device = RecordingDevice();
+    final fs = FileSystemProvider(
+      ioDeviceFactory: (_, _) {
+        entered.complete();
+        return opened.future;
+      },
+    );
+    final lua = LuaLike(runtime: ZigLuaRuntime(filesystem: fs));
+    final result = expectLater(
+      lua.execute('return io.open("later")'),
+      throwsStateError,
+    );
+    await entered.future;
+    await lua.close();
+    opened.complete(device);
+    await result;
+    await Future<void>.delayed(Duration.zero);
+    expect(device.closes, 1);
+  });
+
+  test(
+    'file iterators close at EOF and temporary files close at scope exit',
+    () async {
+      final lines = LineDevice();
+      final temp = RecordingDevice();
+      final fs = FileSystemProvider(
+        ioDeviceFactory: (name, mode) async => name == 'lines' ? lines : temp,
+      );
+      final lua = LuaLike(runtime: ZigLuaRuntime(filesystem: fs));
+      addTearDown(lua.close);
+      expect(
+        await lua.execute('''
+      local out = ""
+      for line in io.lines("lines") do out = out .. line end
+      do local f <close> = assert(io.tmpfile()); f:write("ok") end
+      return out
+    '''),
+        utf8.encode('onetwo'),
+      );
+      expect(lines.closes, 1);
+      expect(temp.closes, 1);
+      expect(temp.bytes, utf8.encode('ok'));
+    },
+  );
+
+  test('facade host errors cross sync and async protected calls', () async {
+    final lua = LuaLike(runtime: ZigLuaRuntime());
+    addTearDown(lua.close);
+    expect(
+      () => lua.throwError(),
+      throwsA(isA<LuaError>().having((e) => e.message, 'message', 'thrown')),
+    );
+    lua.expose('syncError', (List<Value> _) => lua.throwError('sync'));
+    lua.expose('asyncError', (List<Value> _) async => lua.throwError('async'));
+    expect(
+      await lua.execute('''
+      local ok, msg = pcall(syncError)
+      local ok2, msg2 = xpcall(asyncError, tostring)
+      return not ok and not ok2 and msg == "sync" and msg2 == "async"
+    '''),
+      true,
+    );
+  });
+
+  test(
+    'value conversions preserve Lua bytes, scalars and retained handles',
+    () async {
+      final lua = LuaLike(runtime: ZigLuaRuntime());
+      addTearDown(lua.close);
+      final handle = await lua.execute('return {}') as NativeLuaHandle;
+      addTearDown(handle.release);
+      final bytes = Uint8List.fromList([0, 255, 128]);
+      expect(bytes.toDartValue().toNativeValue(), bytes);
+      expect(handle.toDartValue().toNativeValue(), same(handle));
+      for (final scalar in <Object?>[null, false, 0, 1.25]) {
+        expect(scalar.toDartValue().toNativeValue(), scalar);
+      }
+    },
+  );
+
+  test('clock rounds a pre-epoch fractional second down', () async {
+    final lua = LuaLike(
+      runtime: ZigLuaRuntime(
+        clock: () => DateTime.fromMicrosecondsSinceEpoch(-1, isUtc: true),
+      ),
+    );
+    addTearDown(lua.close);
+    expect(await lua.execute('return os.time()'), -1);
+  });
+
+  final restriction = throwsA(
+    isA<ArgumentError>().having(
+      (e) => e.message,
+      'message',
+      contains('only supports EngineMode.luaBytecode'),
+    ),
+  );
+  for (final mode in [EngineMode.ast, EngineMode.ir]) {
+    test('rejects $mode at construction and execution', () async {
+      expect(() => ZigLuaRuntime(mode: mode), restriction);
+      final runtime = ZigLuaRuntime();
+      addTearDown(runtime.close);
+      expect(() => LuaLike(runtime: runtime, engineMode: mode), restriction);
+      await expectLater(runtime.executeSource('?', mode: mode), restriction);
+    });
+  }
+
+  test(
+    'require resolves virtual paths and preserves session module identity',
+    () async {
+      final files = FileManager()
+        ..registerVirtualFile('nested/config.lua', 'return {answer = 42}');
+      final runtime = ZigLuaRuntime(fileManager: files);
+      addTearDown(runtime.close);
+      final lua = LuaLike(runtime: runtime);
+      expect(lua.fileManager, same(files));
+      expect(
+        await lua.execute('return dofile("nested/config.lua").answer'),
+        42,
+      );
+      expect(
+        await lua.execute(
+          'return assert(loadfile("nested/config.lua"))().answer',
+        ),
+        42,
+      );
+      expect(await lua.execute('return require("nested.config").answer'), 42);
+      files.registerVirtualFile('nested/config.lua', 'return {answer = 7}');
+      expect(await lua.execute('return require("nested.config").answer'), 42);
+      expect(
+        await lua.execute(
+          'package.loaded["nested.config"] = nil; return require("nested.config").answer',
+        ),
+        7,
+      );
+    },
+  );
+
+  test(
+    'opaque objects survive collection and round trip by identity',
+    () async {
+      final lua = LuaLike(runtime: ZigLuaRuntime());
+      addTearDown(lua.close);
+      for (final (expression, kind) in [
+        ('{}', NativeLuaKind.table),
+        ('function() return 2 end', NativeLuaKind.function),
+        ('io.tmpfile()', NativeLuaKind.userdata),
+        ('coroutine.create(function() end)', NativeLuaKind.thread),
+      ]) {
+        final handle =
+            await lua.execute('return $expression') as NativeLuaHandle;
+        expect(handle.kind, kind);
+        await lua.execute('collectgarbage("collect")');
+        lua.setGlobal('a', handle);
+        lua.setGlobal('b', handle);
+        handle.release();
+        expect(await lua.execute('return rawequal(a, b)'), isTrue);
+      }
+    },
+  );
+
+  test(
+    'synchronous callbacks preserve bytes, nesting and protected errors',
+    () async {
+      final lua = LuaLike(runtime: ZigLuaRuntime());
+      addTearDown(lua.close);
+      var calls = 0;
+      lua.expose('replace', (List<Value> args) {
+        calls++;
+        return args.single;
+      });
+      expect(
+        await lua.execute(r'return (string.gsub("a\255", ".", replace))'),
+        [97, 255],
+      );
+      expect(calls, 2);
+      lua.expose('broken', (List<Value> _) {
+        calls++;
+        throw StateError('specific message');
+      });
+      expect(
+        await lua.execute(
+          'local ok, e = xpcall(broken, tostring); return not ok and e:find("specific message") ~= nil',
+        ),
+        isTrue,
+      );
+      expect(calls, 3);
+      expect(
+        await lua.execute('return dart.string.toUpperCase("Straße")'),
+        utf8.encode('Straße'.toUpperCase()),
+      );
+    },
+  );
+
+  test(
+    'Future replies resume nested native and Lua operations exactly once',
+    () async {
+      final lua = LuaLike(runtime: ZigLuaRuntime());
+      addTearDown(lua.close);
+      var calls = 0;
+      lua.expose('later', (List<Value> args) async {
+        calls++;
+        await Future<void>.delayed(Duration.zero);
+        return args.first;
+      });
+      lua.expose(
+        'broken',
+        (List<Value> _) async => throw StateError('late error'),
+      );
+      expect(
+        await lua.execute('''
+      local ok, e = xpcall(broken, tostring)
+      assert(not ok and e:find("late error"))
+      local t = {3, 1, 2}
+      table.sort(t, function(a,b) return later(a < b) end)
+      local s = string.gsub("ab", ".", function(x) return later(x) end)
+      local m = setmetatable({}, {__index = function() return later(7) end})
+      local thread = coroutine.create(function() coroutine.yield(later(8)); return later(9) end)
+      local success, a = coroutine.resume(thread)
+      assert(success and a == 8)
+      success, a = coroutine.resume(thread)
+      assert(success and a == 9)
+      local function values(_, i) if i < 2 then return later(i+1) end end
+      local n = 0
+      for x in values,nil,0 do n = n+x end
+      return s == "ab" and t[1] == 1 and t[3] == 3 and m.x == 7 and n == 3
+    '''),
+        true,
+      );
+      expect(calls, greaterThanOrEqualTo(9));
+    },
+  );
+
+  test(
+    'closing a suspended session cancels execution and ignores a late reply',
+    () async {
+      final lua = LuaLike(runtime: ZigLuaRuntime());
+      final started = Completer<void>();
+      final reply = Completer<int>();
+      var calls = 0;
+      lua.expose('waitForReply', (List<Value> _) {
+        calls++;
+        started.complete();
+        return reply.future;
+      });
+      final execution = lua.execute('pcall(waitForReply); waitForReply()');
+      await started.future;
+      final cancelled = expectLater(execution, throwsStateError);
+      lua.close();
+      await cancelled;
+      reply.complete(42);
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, 1);
+    },
+  );
+
+  test(
+    'stdin and stdout seek use their own devices and return Lua errors',
+    () async {
+      final input = RecordingDevice();
+      final output = RecordingDevice();
+      final lua = LuaLike(
+        runtime: ZigLuaRuntime(input: input, output: output),
+      );
+      addTearDown(lua.close);
+      expect(await lua.execute('return io.stdin:seek()'), 21);
+      expect(await lua.execute('return io.stdout:seek("end", -2)'), 19);
+      expect(
+        await lua.execute(
+          '''local p, msg, code = io.stdin:seek("set", -1)
+      return p == nil and msg:find("negative position") ~= nil and code == 0''',
+        ),
+        true,
+      );
+      expect(input.seeks, [(SeekWhence.cur, 0), (SeekWhence.set, -1)]);
+      expect(output.seeks, [(SeekWhence.end, -2)]);
+    },
+  );
+
+  test('stderr writes and flushes go to the injected error device', () async {
+    final output = RecordingDevice();
+    final errors = RecordingDevice();
+    final lua = LuaLike(
+      runtime: ZigLuaRuntime(output: output, errorOutput: errors),
+    );
+    addTearDown(lua.close);
+    expect(
+      await lua.execute(
+        'io.stderr:write(string.char(255, 0)); io.stderr:flush(); return io.stderr:seek("set", 3)',
+      ),
+      24,
+    );
+    expect(errors.bytes, [255, 0]);
+    expect(errors.flushes, 1);
+    expect(output.bytes, isEmpty);
+    expect(output.flushes, 0);
+  });
+
+  test(
+    'async files and stream devices share the active VM continuation',
+    () async {
+      final files = DelayedFiles();
+      final device = RecordingDevice();
+      final lua = LuaLike(
+        runtime: ZigLuaRuntime(
+          fileManager: files,
+          input: device,
+          output: device,
+          clock: () => DateTime.fromMillisecondsSinceEpoch(42000),
+        ),
+      );
+      addTearDown(lua.close);
+      final result = await lua.execute('''
+      local value = require("remote").answer
+      local input = io.read(2)
+      io.write(input)
+      print(value)
+      io.flush()
+      return value + os.time()
+    ''');
+      expect(result, 84);
+      expect(device.bytes, [255, 0, 52, 50, 10]);
+      expect(device.flushes, 1);
+      expect(files.reads, 1);
+    },
+  );
+
+  test('facade and binary entry point share a bytecode session', () async {
+    final runtime = ZigLuaRuntime(mode: EngineMode.luaBytecode);
+    addTearDown(runtime.close);
+    final lua = LuaLike(runtime: runtime);
+    await lua.execute('counter = 40');
+    final chunk = CompilePipeline(
+      config: CompilePipelineConfig.luaBytecodeOptimized(),
+    ).compileSource('return counter + 2');
+    expect(
+      await lua.executeBytecode(Uint8List.fromList(chunk.serializedBytes)),
+      42,
+    );
+    expect(await lua.execute('return "\\255"'), [255]);
+    await expectLater(lua.evaluate('return 1'), restriction);
+    final table = await lua.execute('return {answer=42}') as NativeLuaHandle;
+    expect(table.kind, NativeLuaKind.table);
+    await lua.execute('collectgarbage("collect")');
+    lua.setGlobal('held', table);
+    expect(await lua.execute('return held.answer'), 42);
+    final second = lua.getGlobal('held') as NativeLuaHandle;
+    table.release();
+    expect(() => lua.setGlobal('stale', table), throwsStateError);
+    final other = ZigLuaRuntime();
+    addTearDown(other.close);
+    expect(() => other.setGlobal('foreign', second), throwsStateError);
+    lua.setGlobal('bytes', Value(LuaString.fromBytes([0, 255])));
+    expect(lua.getGlobal('bytes'), [0, 255]);
+    lua.expose('first', (List<Value> args) => args.first);
+    expect(await lua.execute('return first(42, 7)'), 42);
+    await lua.execute(
+      'function answer(t, offset) return t.answer + offset end',
+    );
+    expect(await lua.call('answer', [second, Value(8)]), 50);
+    expect(await lua.execute('return first(held) == held'), true);
+    lua.expose(
+      'fail',
+      (List<Value> args) => throw StateError('callback error'),
+    );
+    expect(
+      await lua.execute(
+        'local ok, e = pcall(fail); return not ok and string.find(e, "callback error") ~= nil',
+      ),
+      true,
+    );
+    lua.close();
+    expect(second.isReleased, isTrue);
+    await expectLater(lua.execute('return true'), throwsStateError);
+  });
+}

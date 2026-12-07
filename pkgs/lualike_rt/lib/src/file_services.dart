@@ -1,0 +1,92 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:lualike/lualike.dart';
+
+import '../lualike_rt.dart' show NativeHostService;
+
+/// Owns the devices opened by one native Lua session.
+final class FileServices {
+  FileServices(this.provider);
+
+  final FileSystemProvider provider;
+  final _devices = <int, IODevice>{};
+  int _nextId = 1;
+  bool _closed = false;
+
+  Map<NativeHostService, Object? Function(List<Object?>)> get services => {
+    NativeHostService.fileOpen: (args) =>
+        _open(provider.openFile(_text(args[0]), _text(args[1]))),
+    NativeHostService.fileTmp: (_) => _open(provider.createTempFile('lua')),
+    NativeHostService.fileRead: (args) async {
+      final format = args[1] is int ? args[1].toString() : _text(args[1]);
+      final result = await _device(args)
+          .read(format.startsWith('*') ? format.substring(1) : format);
+      if (!result.isSuccess) throw StateError(result.error!);
+      final value = result.value;
+      return value is LuaString ? value.bytes : value;
+    },
+    NativeHostService.fileWrite: (args) => _operation(() async {
+      final result = await _device(args).writeBytes(args[1] as Uint8List);
+      if (!result.success) throw StateError(result.error ?? 'write failed');
+      return true;
+    }),
+    NativeHostService.fileSeek: (args) => _operation(
+      () =>
+          _device(args).seek(SeekWhence.values[args[1] as int], args[2] as int),
+    ),
+    NativeHostService.fileFlush: (args) => _operation(() async {
+      await _device(args).flush();
+      return true;
+    }),
+    NativeHostService.fileBuffer: (args) => _operation(() async {
+      final mode = switch (_text(args[1])) {
+        'no' => BufferMode.none,
+        'line' => BufferMode.line,
+        'full' => BufferMode.full,
+        final other => throw ArgumentError.value(other),
+      };
+      await _device(args).setBuffering(mode, args[2] as int?);
+      return true;
+    }),
+    NativeHostService.fileClose: (args) => _operation(() async {
+      await release(args.first as int);
+      return true;
+    }),
+  };
+
+  static String _text(Object? bytes) => utf8.decode(bytes as Uint8List);
+  IODevice _device(List<Object?> args) =>
+      _devices[args.first] ?? (throw StateError('closed file'));
+
+  static Future<Object> _operation(Future<Object> Function() body) async {
+    try {
+      return await body();
+    } catch (error) {
+      return error.toString();
+    }
+  }
+
+  Future<Object> _open(Future<IODevice> pending) => _operation(() async {
+    final device = await pending;
+    if (_closed) {
+      await device.close();
+      throw StateError('session closed while opening file');
+    }
+    final id = _nextId++;
+    _devices[id] = device;
+    return id;
+  });
+
+  Future<void> release(int id) async {
+    final device = _devices.remove(id);
+    if (device != null && !_devices.values.any((d) => identical(d, device))) {
+      await device.close();
+    }
+  }
+
+  Future<void> close() async {
+    _closed = true;
+    await Future.wait(_devices.keys.toList().map(release));
+  }
+}

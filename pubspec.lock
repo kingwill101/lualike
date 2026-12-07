@@ -345,6 +345,14 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "3.1.8"
+  dart_zig:
+    dependency: transitive
+    description:
+      name: dart_zig
+      sha256: "3aeca7abe73238fae6023d24ab1e007716cb6d286a53fcd55756dcdcb90e2af4"
+      url: "https://pub.dev"
+    source: hosted
+    version: "0.1.0-alpha.2"
   dartssh2:
     dependency: transitive
     description:

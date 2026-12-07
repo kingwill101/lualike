@@ -15,6 +15,42 @@ The package exposes these execution paths:
 
 The core `lualike` Dart package does not depend on this package.
 
+## Embed the bytecode runtime
+
+This package owns `ZigLuaRuntime`, an adapter for the core package’s
+`LuaExecutionRuntime` interface. It owns one low-level `NativeLuaSession`.
+Source passed to the facade is compiled to a Lua 5.5 binary chunk in Dart.
+Both that chunk and caller-supplied chunks execute through the resumable
+bytecode entry point in the same Zig VM.
+
+```dart
+final runtime = ZigLuaRuntime(mode: EngineMode.luaBytecode);
+try {
+  final lua = LuaLike(runtime: runtime);
+  final answer = await lua.execute('return 6 * 7'); // int, 42
+} finally {
+  await runtime.close();
+}
+```
+
+Import `package:lualike/lualike.dart` and `package:lualike_rt/lualike_rt.dart`
+for this example. For precompiled chunks call `runtime.executeBytecode(bytes)`.
+AST and IR mode requests throw an `ArgumentError`, including the facade’s
+AST-only `evaluate` method. The first Lua result crosses the scalar ABI as
+null, bool, int, double, or copied string bytes. The adapter returns a
+`NativeLuaHandle` for tables, functions, userdata and threads. A handle roots
+the Lua object until `release()` or session close. Pass a live handle back
+through `setGlobal` or a host callback to preserve object identity.
+Callback arguments are Dart `Value` objects. Complex arguments contain handles
+with the same release rules. The low-level session retains its scalar default.
+
+`lua.expose` accepts Dart functions returning immediate values or futures. Lua errors raised by Dart
+callbacks propagate through `pcall` and `xpcall`. Use `lua.call(name, args)` to
+call a named Lua function with scalars or handles. Register virtual module sources using
+`lua.fileManager.registerVirtualFile`; the native package searcher consults
+the same manager for each candidate on `package.path`.
+Facade operations requiring the Dart environment throw `UnsupportedError`.
+
 ## Runtime layout
 
 ```text
@@ -50,33 +86,36 @@ Lua 5.5 chunk format, with optional stripping of debug information.
 
 ## Host integration and browser direction
 
-The current scalar API is a bring-up surface, not a replacement for Dart's
-`LuaRuntime`. That interface also exposes Dart ASTs, environments, stacks, and
-`GenerationalGCManager`, which should not be fabricated by a native/Wasm adapter.
+Pass a `ZigLuaRuntime` to the Dart `LuaLike` facade to run bytecode in a
+persistent native session. The adapter also compiles supported Lua source to
+bytecode. It validates the requested engine mode and owns its globals,
+retained handles and host callbacks.
 
-The intended boundary is a portable Zig execution engine with injected host
-services. Reuse the existing Dart `FileSystemBackend`, `FileSystemProvider`,
-`IODevice`, and `ProcessBackend` implementations through an adapter rather than
-reimplementing their filesystem or remote-process abstractions in Zig. Keep
-arithmetic, tables, loops, and language evaluation inside the engine.
+The adapter uses `FileManager` for module and chunk reads. Its constructor
+accepts a `FileSystemProvider` for Lua file handles, Dart `IODevice` instances
+for stdin, stdout and stderr, and a clock for `os.time()`. A registered Dart function can return a value immediately or
+return a `Future`. On supported native targets the VM suspends its execution
+stack while awaiting a provider or function, then resumes the original Lua
+call with the reply. A failed future raises a Lua error. Closing the session
+cancels a pending execution and discards late replies.
 
-This host adapter and the Wasm build are **not implemented yet**. In particular,
-the existing providers are asynchronous: a future implementation must suspend
-execution on a host request and resume it with the result. A synchronous Wasm
-import cannot simply await a Dart `Future` on the browser event loop. An async
-transport such as `dart_zig` does not itself provide interpreter continuations.
+The same-thread continuation currently supports x86-64, AArch64 and RISC-V64
+on non-Windows native targets. The browser/Wasm backend and adaptation of
+process operations remain open. Standalone native execution uses the native filesystem and stream implementations.
 
-The extracted IO/OS modules currently preserve the old libc implementations for
-native regression testing; they are not the portable host contract. Browser
-capabilities must be explicit (for example, no local process spawning or dynamic
-C-library loading), with separate capability results from language conformance.
+Zig applications can import the `lualike_bytecode` module from the
+`lualike_rt` build dependency. It exposes the register VM, compiler and host
+service types. Run `zig build test-embedding -Dllvm=true` to exercise that
+public module from a standalone Zig test with an injected clock and persistent
+globals. This build uses the target libc and runs independently of Dart and FFI.
 
 ## Toolchain
 
-The native bytecode extensions use ICU (`icu-uc`) for Unicode case mapping
-and OpenSSL (`libcrypto`) for AES-CBC with PKCS7 padding. Install their
-development headers and pkg-config files before running the native build or
-Dart build hook. Byte-oriented extension results are 1-based Lua tables of
+The Dart adapter supplies Unicode casing through Dart strings. The standalone
+VM uses generated Unicode 17 case tables and Zig AES-CBC with PKCS7 padding.
+Regenerating the Unicode tables uses ICU 78.3 and
+`tool/generate_case_data.py`. Building the runtime requires neither ICU nor
+OpenSSL. Byte-oriented extension results are 1-based Lua tables of
 integers; byte-oriented inputs also accept Lua byte strings.
 
 Use Dart 3.13+ and Zig **0.16.0**. With zvm, select it for the current shell:
@@ -190,7 +229,8 @@ The typed standard libraries remain partial implementations. String iteration
 supports position captures in `find`, `gsub`, and `gmatch`, but this is not a
 full string-library conformance claim.
 `require` resolves `package.loaded` and executes `package.preload` loaders as
-bytecode callbacks. Filesystem and native module loaders remain unsupported.
+bytecode callbacks. Its Lua file searcher uses `package.path` and the session’s
+file manager. Loading native shared-library modules remains unsupported.
 
 `bitwise.lua` also reaches its final `OK`:
 
@@ -413,10 +453,10 @@ integer arms it. The checked-in Lua suite and installed Lua 5.5 oracle remain
 unchanged; upstream 5.5.1 `ltests` expectations must not be conflated with that
 oracle's exact revision.
 
-`os.clock()` reports process CPU time on Linux, using
-`clock_gettime(CLOCK_PROCESS_CPUTIME_ID)`. Other targets currently report
-`UnsupportedProcessCpuClock`; no wall-time or simulated-clock fallback is used.
-The other `os` functions remain unsupported.
+`os.clock()` reads Zig’s process CPU clock and reports
+`UnsupportedProcessCpuClock` when the target lacks that clock.
+`os.time()` and `os.date()` read the injected wall clock, or Zig’s realtime
+clock in a standalone session.
 
 `strings.lua` reaches its final `OK` with the existing `_soft=true` and
 `_port=true` settings. The unchanged source is hash-checked, and its upstream
@@ -664,8 +704,9 @@ boundary. Nested protected wrappers and tail calls do not recurse through the
 host stack. Contiguous protected wrappers have a limit of 128. Native-library
 callbacks such as `gsub`, preload loaders, and operator metamethods re-enter the VM synchronously with a separate limit
 of 16 native callback levels and share the outer instruction budget.
-The Dart API exposes only the first scalar return, not tables/functions or a
-multiple-result list. Execution-only callers can use `discardResult: true`.
+The Dart facade returns the first Lua result, including a retained handle for
+complex values. The low-level scalar entry points accept `discardResult: true`
+for execution-only callers.
 
 `collectgarbage("count")` reports live requested bytes on the bytecode environment's
 tracked heap in KiB, including frame/result storage and owned code-arena slabs.
