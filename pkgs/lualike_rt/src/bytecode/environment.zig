@@ -239,6 +239,21 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return userdata;
         }
 
+        pub fn finishFileOpen(self: *Self, file: *UserdataType) void {
+            std.debug.assert(file.opening);
+            file.opening = false;
+            if (file.stream != null or file.host_id != null) return;
+            // Provider callbacks can allocate other files and run a collection.
+            // Preserve generation order when returning this unused wrapper.
+            const index = std.mem.lastIndexOfScalar(*UserdataType, self.userdatas.items, file).?;
+            _ = self.userdatas.orderedRemove(index);
+            const cohort = self.generations.getPtr(.userdata);
+            if (index < cohort.old) cohort.old -= 1;
+            if (index < cohort.survival) cohort.survival -= 1;
+            self.heap().destroy(file);
+            self.closure_budget += @sizeOf(UserdataType);
+        }
+
         /// Transfers one retired device ID to the host without allocating during GC.
         pub fn takeRetiredFile(self: *Self) i64 {
             const file = self.retired_files orelse return 0;
@@ -486,6 +501,9 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                         try marks.value(@unionInit(Value, @tagName(tag), object));
                 }
                 for (self.cells.items[0..self.generations.get(.cell).old]) |cell| try marks.cell(cell);
+            }
+            for (self.userdatas.items) |file| {
+                if (file.opening) try marks.value(.{ .userdata = file });
             }
             for (extra_values) |value| try marks.value(value);
             var handles = self.host_handles.valueIterator();

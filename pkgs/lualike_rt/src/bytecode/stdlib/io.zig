@@ -84,12 +84,8 @@ pub fn Library(comptime Core: type) type {
             // handle first, and return its budget on any unsuccessful open.
             const env = ctx.environment;
             const file = try env.newFileUserdata(null);
-            defer if (file.stream == null) {
-                const last = env.userdatas.pop().?;
-                std.debug.assert(last == file);
-                env.heap().destroy(file);
-                env.closure_budget += @sizeOf(Userdata);
-            };
+            file.opening = true;
+            defer env.finishFileOpen(file);
             switch (try platform.openPath(ctx.allocator, path, mode)) {
                 .errno => |code| return .{ .errno = code },
                 .stream => |stream| {
@@ -120,6 +116,8 @@ pub fn Library(comptime Core: type) type {
         fn hostOpen(ctx: *Context, path: ?[]const u8, mode: []const u8) !Value {
             // Allocate the Lua wrapper before the provider acquires a device.
             const file = try ctx.environment.newFileUserdata(null);
+            file.opening = true;
+            defer ctx.environment.finishFileOpen(file);
             const result = if (path) |name|
                 try ctx.environment.service(.file_open, &.{ .{ .string = name }, .{ .string = mode } })
             else
@@ -986,6 +984,52 @@ test "stream setup failures close owned files and preserve borrowed files" {
     try std.testing.expectEqual(1, (try Io.methodLines(&ctx, &.{borrowed})).len);
     results.clearRetainingCapacity();
     try std.testing.expectEqual(4, (try Io.lines(&ctx, &.{filename})).len);
+}
+
+test "host open survives provider collection and returns failed wrapper budgets" {
+    const Vm = @import("../vm.zig");
+    const Io = Library(Vm);
+    const Provider = struct {
+        env: *Vm.Environment,
+        reply: Vm.Constant = .{ .string = "missing" },
+        nested: ?*Vm.Userdata = null,
+        const wire = @import("../../testing/tripwire.zig").module(enum { after_collection }, error{OutOfMemory});
+
+        fn call(raw: *anyopaque, _: Vm.Environment.Service, _: []const Vm.Constant) anyerror!Vm.Constant {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.nested == null) self.nested = try self.env.newFileUserdata(std.Io.File.stdin());
+            try self.env.collect(&.{.{ .userdata = self.nested.? }}, &.{});
+            try wire.check(.after_collection);
+            return self.reply;
+        }
+    };
+    var env: Vm.Environment = .{ .allocator = std.testing.allocator, .service_call = Provider.call, .service_mask = std.math.maxInt(u32) };
+    defer env.deinit();
+    var host: Provider = .{ .env = &env };
+    env.host.context = &host;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var results: std.ArrayList(Vm.Constant) = .empty;
+    defer results.deinit(env.heap());
+    var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &results };
+    const budget = env.closure_budget;
+    defer Provider.wire.reset();
+    Provider.wire.errorAlways(.after_collection, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, Io.hostOpen(&ctx, "missing", "r"));
+    try Provider.wire.end(.reset);
+    try std.testing.expectEqualStrings("missing", (try Io.hostOpen(&ctx, "missing", "r")).string);
+    host.reply = .{ .integer = 0 };
+    try std.testing.expectError(error.InvalidHostResult, Io.hostOpen(&ctx, null, ""));
+    try std.testing.expectEqual(1, env.userdatas.items.len);
+    try std.testing.expectEqual(host.nested.?, env.userdatas.items[0]);
+    try std.testing.expectEqual(budget - @sizeOf(Vm.Userdata), env.closure_budget);
+    try std.testing.expectEqual(1, env.generations.get(.userdata).old);
+    host.reply = .{ .integer = 7 };
+    const file = (try Io.hostOpen(&ctx, "valid", "r")).userdata;
+    try std.testing.expectEqual(@as(i64, 7), file.host_id.?);
+    try std.testing.expect(!file.opening);
+    try env.collect(&.{.{ .userdata = host.nested.? }}, &.{});
+    try std.testing.expectEqual(@as(i64, 7), env.takeRetiredFile());
 }
 
 test "host files close exactly once if result or iterator setup fails" {
