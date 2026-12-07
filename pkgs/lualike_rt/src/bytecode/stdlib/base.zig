@@ -408,28 +408,27 @@ pub fn Library(comptime Core: type) type {
             return ctx.output.items;
         }
         fn warn(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
-            if (args.len == 0) return &.{};
-            if (args[0] == .string) {
-                const first = args[0].string;
-                if (std.mem.eql(u8, first, "@off") or std.mem.eql(u8, first, "@on")) {
-                    ctx.environment.warnings_enabled = std.mem.eql(u8, first, "@on");
-                    return &.{};
-                }
+            if (args.len == 0) return ctx.argumentTypeError("warn", args, 0, "string");
+            for (args, 0..) |value, i| switch (value) {
+                .string, .integer, .number => {},
+                else => return ctx.argumentTypeError("warn", args, i, "string"),
+            };
+            if (args.len == 1 and args[0] == .string and std.mem.startsWith(u8, args[0].string, "@")) {
+                const control = args[0].string;
+                if (std.mem.eql(u8, control, "@on")) ctx.environment.warnings_enabled = true;
+                if (std.mem.eql(u8, control, "@off")) ctx.environment.warnings_enabled = false;
+                return &.{};
             }
             if (ctx.environment.warnings_enabled) {
                 var message = std.Io.Writer.Allocating.init(ctx.allocator);
                 defer message.deinit();
                 try message.writer.writeAll("Lua warning: ");
-                for (args, 0..) |value, i| {
-                    if (i != 0) try message.writer.writeByte('\t');
+                for (args) |value| {
                     var buf: [64]u8 = undefined;
                     try message.writer.writeAll(try Core.valueText(&buf, value));
                 }
                 try message.writer.writeByte('\n');
-                if (ctx.environment.provides(.stderr_write) or ctx.environment.stderr != null)
-                    try ctx.environment.writeErrorOutput(message.written())
-                else
-                    try @import("io.zig").Library(Core).writeAndFlush(ctx, message.written());
+                try ctx.environment.writeErrorOutput(message.written());
             }
             return &.{};
         }

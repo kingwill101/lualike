@@ -59,7 +59,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         string_store: ?*@import("strings.zig").StringStore = null,
         string_budget: usize = 64 * 1024 * 1024,
         installed_library_count: usize = 0,
-        warnings_enabled: bool = true,
+        warnings_enabled: bool = false,
         registry: ?*TableType = null,
         logging: @import("stdlib/logging.zig").State = .{},
         file_metatable: ?*TableType = null,
@@ -124,7 +124,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             } else if (self.output) |sink| {
                 try sink.write(sink.context, bytes);
             } else {
-                try @import("stdlib/platform_io.zig").writeStdout(bytes);
+                try @import("stdlib/platform_io.zig").writeStandardStream(1, bytes);
             }
         }
 
@@ -136,8 +136,9 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 try sink.write(sink.context, bytes);
             } else if (self.output != null or self.provides(.stdout_write)) {
                 try self.writeOutput(bytes);
+                if (self.provides(.stdout_flush)) try self.checkStreamReply(try self.service(.stdout_flush, &.{}));
             } else {
-                std.debug.print("{s}", .{bytes});
+                try @import("stdlib/platform_io.zig").writeStandardStream(2, bytes);
             }
         }
 

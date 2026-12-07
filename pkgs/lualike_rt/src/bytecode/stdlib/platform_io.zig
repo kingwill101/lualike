@@ -25,9 +25,9 @@ pub fn standardStream(fd: c_int) ?*anyopaque {
     };
 }
 
-/// Share the buffered stdout stream with io.write so mixed calls stay ordered.
-pub fn writeStdout(bytes: []const u8) !void {
-    const stream: *c.FILE = @ptrCast(@alignCast(standardStream(1) orelse return error.OutputFailed));
+/// Flush the same buffered process stream used by Lua file writes.
+pub fn writeStandardStream(fd: c_int, bytes: []const u8) !void {
+    const stream: *c.FILE = @ptrCast(@alignCast(standardStream(fd) orelse return error.OutputFailed));
     if (c.fwrite(bytes.ptr, 1, bytes.len, stream) != bytes.len or c.fflush(stream) != 0)
         return error.OutputFailed;
 }

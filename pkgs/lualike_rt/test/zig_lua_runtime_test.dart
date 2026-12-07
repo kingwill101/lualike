@@ -467,6 +467,32 @@ void main() {
     expect(await lua.execute('return os.time()'), -1);
   });
 
+  test(
+    'warnings concatenate fragments and recognize single control messages',
+    () async {
+      final errors = RecordingDevice();
+      final lua = LuaLike(runtime: ZigLuaRuntime(errorOutput: errors));
+      addTearDown(lua.close);
+      await lua.execute('''
+      warn("initially silent")
+      assert(not pcall(warn))
+      assert(not pcall(warn, "ignored", {}))
+      warn("@on")
+      warn("@unknown")
+      warn("@off", 42, "!")
+      warn("@off")
+      warn("@on", "still silent")
+      warn("@on")
+      warn("", "@on")
+    ''');
+      expect(
+        utf8.decode(errors.bytes),
+        'Lua warning: @off42!\nLua warning: @on\n',
+      );
+      expect(errors.flushes, 2);
+    },
+  );
+
   test('debug console and warnings use selected provider streams', () async {
     final input = LineDevice()..lines.replaceRange(0, 2, ['ignored', 'cont']);
     final output = RecordingDevice();
