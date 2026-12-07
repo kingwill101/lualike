@@ -55,9 +55,11 @@ pub fn Library(comptime Core: type) type {
 
         fn clock(ctx: *Context, _: []const Value) anyerror![]const Value {
             const io = std.Io.Threaded.global_single_threaded.io();
-            const resolution = std.Io.Clock.cpu_process.resolution(io) catch return error.UnsupportedProcessCpuClock;
-            if (resolution.nanoseconds == 0)
-                return error.UnsupportedProcessCpuClock;
+            // Windows supplies process CPU time but Zig cannot query its resolution.
+            if (@import("builtin").os.tag != .windows) {
+                const resolution = std.Io.Clock.cpu_process.resolution(io) catch return error.UnsupportedProcessCpuClock;
+                if (resolution.nanoseconds == 0) return error.UnsupportedProcessCpuClock;
+            }
             const ns = std.Io.Clock.cpu_process.now(io).nanoseconds;
             return one(ctx, .{ .number = @as(f64, @floatFromInt(ns)) / std.time.ns_per_s });
         }
@@ -366,7 +368,7 @@ pub fn Library(comptime Core: type) type {
         }
 
         test "os.clock returns finite nonnegative process CPU timestamps" {
-            if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+            if (@import("builtin").target.os.tag != .linux and @import("builtin").target.os.tag != .windows) return error.SkipZigTest;
             const Vm = @import("../vm.zig");
             var env: Vm.Environment = .{ .allocator = std.testing.allocator };
             defer env.deinit();
