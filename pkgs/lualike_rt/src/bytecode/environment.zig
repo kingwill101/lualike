@@ -239,6 +239,12 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return userdata;
         }
 
+        pub fn beginFileOpen(self: *Self) !*UserdataType {
+            const file = try self.newFileUserdata(null);
+            file.opening = true;
+            return file;
+        }
+
         pub fn finishFileOpen(self: *Self, file: *UserdataType) void {
             std.debug.assert(file.opening);
             file.opening = false;
