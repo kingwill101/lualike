@@ -1291,7 +1291,8 @@ pub const Parser = struct {
             const prec = binopPrecedence(binop);
             if (prec < min_prec) break;
             _ = try self.nextT();
-            const rhs = try self.parseSubExp(prec + 1);
+            const right_associative = binop == .pow or binop == .concat;
+            const rhs = try self.parseSubExp(if (right_associative) prec else prec + 1);
             lhs = try self.allocExp(Exp{ .binop = .{ .op = binop, .lhs = lhs, .rhs = rhs } });
         }
         return lhs;
@@ -1302,23 +1303,15 @@ pub const Parser = struct {
         self.unary_depth += 1;
         defer self.unary_depth -= 1;
         const t = try self.peekT();
-        if (t.kind == .minus) {
-            _ = try self.nextT();
-            return try self.allocExp(Exp{ .unop = .{ .op = .minus, .rhs = try self.parseUnary() } });
-        }
-        if (t.kind == .not_kw) {
-            _ = try self.nextT();
-            return try self.allocExp(Exp{ .unop = .{ .op = .not_op, .rhs = try self.parseUnary() } });
-        }
-        if (t.kind == .hash) {
-            _ = try self.nextT();
-            return try self.allocExp(Exp{ .unop = .{ .op = .len, .rhs = try self.parseUnary() } });
-        }
-        if (t.kind == .tilde) {
-            _ = try self.nextT();
-            return try self.allocExp(Exp{ .unop = .{ .op = .bnot, .rhs = try self.parseUnary() } });
-        }
-        return self.parsePrimary();
+        const op: UnOp = switch (t.kind) {
+            .minus => .minus,
+            .not_kw => .not_op,
+            .hash => .len,
+            .tilde => .bnot,
+            else => return self.parsePrimary(),
+        };
+        _ = try self.nextT();
+        return self.allocExp(.{ .unop = .{ .op = op, .rhs = try self.parseSubExp(binopPrecedence(.pow)) } });
     }
 
     fn parsePrimary(self: *Parser) PErr!*Exp {
@@ -1564,10 +1557,10 @@ fn binopPrecedence(op: BinOp) usize {
         .concat => 40,
         .add, .sub => 50,
         .mul, .div, .idiv, .mod => 60,
-        .band => 65,
-        .bxor => 66,
-        .bor => 67,
-        .shl, .shr => 68,
+        .band => 33,
+        .bxor => 32,
+        .bor => 31,
+        .shl, .shr => 34,
         .pow => 70,
     };
 }
@@ -1963,6 +1956,20 @@ test "lexer — hex number" {
     var l = Lexer.init("0xFF");
     const t = try l.next();
     try testing.expectEqual(t.kind, .integer);
+}
+
+test "Lua power and concatenation associate right and shifts follow arithmetic" {
+    var p = Parser.init("return -2^3^2, a..b..c, 1|2~3&4<<5+6");
+    defer p.deinit();
+    const exprs = (try p.parseCompleteChunk()).stats[0].ret_stmt.vals;
+    try testing.expectEqual(BinOp.pow, exprs[0].unop.rhs.binop.op);
+    try testing.expectEqual(BinOp.pow, exprs[0].unop.rhs.binop.rhs.binop.op);
+    try testing.expectEqual(BinOp.concat, exprs[1].binop.rhs.binop.op);
+    var expr = exprs[2];
+    for ([_]BinOp{ .bor, .bxor, .band, .shl, .add }) |op| {
+        try testing.expectEqual(op, expr.binop.op);
+        expr = expr.binop.rhs;
+    }
 }
 
 test "parser — Lua decimal and hexadecimal numerals" {
