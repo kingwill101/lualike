@@ -293,8 +293,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         }
 
         pub fn registerModule(self: *Self, name: []const u8, table: *TableType) !void {
-            try (try self.loadedModules()).set(.{ .string = name }, .{ .table = table });
-            try self.set(name, .{ .table = table });
+            const loaded = try self.loadedModules();
+            try TableType.registerModule(try self.globalTable(), loaded, name, table);
         }
 
         pub fn newCell(self: *Self) !*Cell {

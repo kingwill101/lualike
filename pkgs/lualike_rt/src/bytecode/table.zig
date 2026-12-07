@@ -216,6 +216,33 @@ pub fn Table(comptime Value: type) type {
             }
         }
 
+        /// Publish an environment-owned module to both package.loaded and _G.
+        /// Prepare the global slot first so its final assignment cannot fail.
+        pub fn registerModule(globals: *Self, loaded: *Self, name: []const u8, module: *Self) !void {
+            std.debug.assert(globals != loaded and globals.string_store == loaded.string_store);
+            const store = globals.string_store.?;
+            const checkpoint = store.checkpoint();
+            errdefer store.rollback(checkpoint);
+            const key: Value = .{ .string = name };
+            const value: Value = .{ .table = module };
+            if (globals.entries.getPtr(key)) |slot| {
+                try loaded.set(key, value);
+                slot.* = value;
+                return;
+            }
+            const owned_key = try globals.copy(key);
+            const previous_slots = globals.reserved_slots;
+            try globals.reserve(@as(usize, globals.entries.count()) + 1);
+            errdefer if (globals.reserved_slots > previous_slots) {
+                globals.reserved_slots -= 1;
+                globals.budget.* += entry_cost;
+            };
+            try loaded.set(owned_key, value);
+            globals.entries.putAssumeCapacity(owned_key, value);
+            globals.clearRemoved();
+            globals.reserved_slots -= 1;
+        }
+
         /// A valid Lua border, not a count of entries in a sparse table.
         pub fn length(self: *Self) i64 {
             if (self.get(.{ .integer = 1 }) == .nil) return 0;
@@ -274,4 +301,34 @@ test "failed insertion preserves table credits and removed-key cursors" {
     try std.testing.expectEqualDeep(value, table.get(key));
     try std.testing.expectEqual(slots - 1, table.reserved_slots);
     try std.testing.expectError(error.InvalidNextKey, table.next(old));
+}
+
+test "module registration publishes both bindings together and returns unused slot credits" {
+    const vm = @import("vm.zig");
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const loaded = try env.loadedModules();
+    const globals = try env.globalTable();
+    const module = try env.newTable();
+    const key: vm.Constant = .{ .string = "example" ** 8 };
+    const strings = (try env.strings()).checkpoint();
+    const budget = env.table_budget;
+    const credits = globals.reserved_slots;
+    defer insert_tripwire.reset();
+    insert_tripwire.errorAlways(.publish_entry, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, env.registerModule(key.string, module));
+    try insert_tripwire.end(.reset);
+    try std.testing.expect(loaded.get(key) == .nil and globals.get(key) == .nil);
+    try std.testing.expectEqual(budget, env.table_budget);
+    try std.testing.expectEqual(credits, globals.reserved_slots);
+    try std.testing.expectEqual(strings, (try env.strings()).checkpoint());
+    try globals.set(key, .{ .integer = 7 });
+    insert_tripwire.errorAlways(.publish_entry, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, env.registerModule(key.string, module));
+    try insert_tripwire.end(.reset);
+    try std.testing.expectEqual(7, globals.get(key).integer);
+    try std.testing.expect(loaded.get(key) == .nil);
+    try env.registerModule(key.string, module);
+    try std.testing.expectEqual(module, globals.get(key).table);
+    try std.testing.expectEqual(module, loaded.get(key).table);
 }
