@@ -2,11 +2,12 @@
 const std = @import("std");
 const windows = @import("builtin").os.tag == .windows;
 const Input = @This();
-const tripwire = @import("../../testing/tripwire.zig").module(enum { open_file, append_byte, finish_line }, error{ AccessDenied, OutOfMemory });
+const tripwire = @import("../../testing/tripwire.zig").module(enum { borrow_stream, open_file, append_byte, finish_line }, error{ AccessDenied, OutOfMemory });
 
 allocator: std.mem.Allocator,
 reader: std.Io.File.Reader,
 buffer: [4096]u8,
+owned: bool,
 text_eof: bool = false,
 pending: std.ArrayList(u8) = .empty,
 
@@ -16,14 +17,23 @@ pub fn open(allocator: std.mem.Allocator, path: []const u8) !*Input {
     const io = std.Io.Threaded.global_single_threaded.io();
     try tripwire.checkConstrained(.open_file, error{AccessDenied});
     const file = try std.Io.Dir.cwd().openFile(io, std.mem.sliceTo(path, 0), .{});
-    input.* = .{ .allocator = allocator, .reader = undefined, .buffer = undefined };
+    input.* = .{ .allocator = allocator, .reader = undefined, .buffer = undefined, .owned = true };
     input.reader = file.readerStreaming(io, &input.buffer);
+    return input;
+}
+
+pub fn borrow(allocator: std.mem.Allocator, file: std.Io.File) !*Input {
+    try tripwire.checkConstrained(.borrow_stream, error{OutOfMemory});
+    const input = try allocator.create(Input);
+    input.* = .{ .allocator = allocator, .reader = undefined, .buffer = undefined, .owned = false };
+    // Other Lua states can read from the same process handle between lines.
+    input.reader = file.readerStreaming(std.Io.Threaded.global_single_threaded.io(), input.buffer[0..1]);
     return input;
 }
 
 pub fn close(input: *Input) void {
     const allocator = input.allocator;
-    input.reader.file.close(input.reader.io);
+    if (input.owned) input.reader.file.close(input.reader.io);
     input.pending.deinit(allocator);
     allocator.destroy(input);
 }
@@ -104,4 +114,32 @@ test "file input tripwires preserve complete lines across allocation failures" {
         try std.testing.expectEqualStrings(expected, line);
     }
     try std.testing.expect(try input.readLine() == null);
+}
+
+test "borrowed input leaves subsequent lines available to another reader" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input", .data = "first\nsecond\nlast" });
+    const file = try tmp.dir.openFile(std.testing.io, "input", .{});
+    defer file.close(std.testing.io);
+    defer tripwire.reset();
+    tripwire.errorAlways(.borrow_stream, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, borrow(allocator, file));
+    try tripwire.end(.reset);
+    const first = try borrow(allocator, file);
+    defer first.close();
+    const line = (try first.readLine()).?;
+    defer allocator.free(line);
+    try std.testing.expectEqualStrings("first", line);
+    {
+        const second = try borrow(allocator, file);
+        defer second.close();
+        const next = (try second.readLine()).?;
+        defer allocator.free(next);
+        try std.testing.expectEqualStrings("second", next);
+    }
+    const last = (try first.readLine()).?;
+    defer allocator.free(last);
+    try std.testing.expectEqualStrings("last", last);
 }

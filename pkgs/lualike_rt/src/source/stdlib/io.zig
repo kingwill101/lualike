@@ -1,5 +1,4 @@
 const std = @import("std");
-const platform = @import("../../bytecode/stdlib/platform_io.zig");
 
 pub const tripwire = @import("../../testing/tripwire.zig").module(enum { create_registry, reserve_handle }, error{OutOfMemory});
 const Input = @import("file_input.zig");
@@ -7,17 +6,18 @@ const Output = @import("file_output.zig");
 const Stream = union(enum) {
     input: *Input,
     output: *Output,
-    stdin: *anyopaque,
+    stdin: std.Io.File,
     process_output: std.Io.File,
 };
 
 pub const Files = struct {
     streams: std.AutoHashMapUnmanaged(u32, Stream) = .empty,
     next: u32 = 3,
+    stdin: ?*Input = null,
 };
 
 fn streamForHandle(context: ?*Files, id: u32) ?Stream {
-    if (id == 0) return .{ .stdin = platform.standardStream(0) orelse return null };
+    if (id == 0) return .{ .stdin = .stdin() };
     if (id == 1) return .{ .process_output = .stdout() };
     if (id == 2) return .{ .process_output = .stderr() };
     const files = context orelse return null;
@@ -25,7 +25,7 @@ fn streamForHandle(context: ?*Files, id: u32) ?Stream {
 }
 
 test "source standard handles reuse the process stream" {
-    try std.testing.expectEqual(platform.standardStream(0).?, streamForHandle(null, 0).?.stdin);
+    try std.testing.expectEqual(std.Io.File.stdin().handle, streamForHandle(null, 0).?.stdin.handle);
     try std.testing.expectEqual(std.Io.File.stdout().handle, streamForHandle(null, 1).?.process_output.handle);
     try std.testing.expectEqual(std.Io.File.stderr().handle, streamForHandle(null, 2).?.process_output.handle);
 }
@@ -51,6 +51,7 @@ pub fn Library(comptime Core: type) type {
 
         pub fn deinit(state: *State) void {
             const files = state.io_context orelse return;
+            if (files.stdin) |input| input.close();
             var streams = files.streams.valueIterator();
             while (streams.next()) |stream| _ = closeStream(stream.*);
             files.streams.deinit(Core.Alloc);
@@ -63,14 +64,23 @@ pub fn Library(comptime Core: type) type {
             nr.* = 1;
         }
 
+        fn registry(state: *State) ?*Files {
+            if (state.io_context) |files| return files;
+            tripwire.check(.create_registry) catch return null;
+            const files = Core.Alloc.create(Files) catch return null;
+            files.* = .{};
+            state.io_context = files;
+            return files;
+        }
+
+        fn readStdin(state: *State, file: std.Io.File) !?[]u8 {
+            const files = registry(state) orelse return error.OutOfMemory;
+            if (files.stdin == null) files.stdin = try Input.borrow(Core.Alloc, file);
+            return files.stdin.?.readLine();
+        }
+
         fn openPath(state: *State, path: []const u8, mode: []const u8) ?u32 {
-            const files = state.io_context orelse blk: {
-                tripwire.check(.create_registry) catch return null;
-                const files = Core.Alloc.create(Files) catch return null;
-                files.* = .{};
-                state.io_context = files;
-                break :blk files;
-            };
+            const files = registry(state) orelse return null;
             if (files.next == std.math.maxInt(u32)) return null;
             tripwire.check(.reserve_handle) catch return null;
             files.streams.ensureUnusedCapacity(Core.Alloc, 1) catch return null;
@@ -124,7 +134,7 @@ pub fn Library(comptime Core: type) type {
             const line = switch (h) {
                 .input => |input| input.readLine(),
                 .output, .process_output => return nilResult(r, nr),
-                .stdin => |stream| platform.readLine(Core.Alloc, stream, false),
+                .stdin => |stream| readStdin(state, stream),
             } catch return nilResult(r, nr);
             if (line) |bytes| {
                 defer Core.Alloc.free(bytes);
