@@ -4,9 +4,15 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fiber = std.Io.fiber;
-const windows_worker = builtin.os.tag == .windows and !builtin.single_threaded;
-pub const supported = windows_worker or (fiber.supported and builtin.os.tag != .windows);
-pub const Continuation = if (windows_worker) @import("windows_continuation.zig") else if (supported) struct {
+const windows = builtin.os.tag == .windows;
+pub const Driver = if (windows) @import("windows_continuation.zig").Driver else struct {
+    pub fn enter() error{}!@This() {
+        return .{};
+    }
+    pub fn leave(_: @This()) void {}
+};
+pub const supported = windows or (fiber.supported and builtin.os.tag != .windows);
+pub const Continuation = if (windows) @import("windows_continuation.zig") else if (supported) struct {
     const Self = @This();
     const State = enum { fresh, running, waiting, finished };
     // Match the native interpreter's bounded recursion and nested C calls.

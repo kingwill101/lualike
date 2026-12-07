@@ -2,6 +2,7 @@
 //! No runtime imports: the bindings generator sees only this public surface.
 
 extern fn rt_session_create() ?*anyopaque;
+extern fn rt_session_try_destroy(session: ?*anyopaque) i32;
 extern fn rt_session_destroy(session: ?*anyopaque) void;
 extern fn rt_session_execute(session: *anyopaque, source: [*]const u8, length: usize) i32;
 extern fn rt_session_execute_bytecode(session: *anyopaque, bytes: [*]const u8, length: usize) i32;
@@ -21,6 +22,11 @@ export fn lualike_session_create() ?*anyopaque {
 /// Destroys a session. All pointers borrowed from it become invalid.
 export fn lualike_session_destroy(session: ?*anyopaque) void {
     rt_session_destroy(session);
+}
+
+/// On failure the session stays live and destruction can be retried.
+export fn lualike_session_try_destroy(session: ?*anyopaque) i32 {
+    return rt_session_try_destroy(session);
 }
 
 /// Executes source, retaining its first scalar return value.

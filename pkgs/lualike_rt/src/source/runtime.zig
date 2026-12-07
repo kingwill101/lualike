@@ -2140,8 +2140,10 @@ const RtSession = struct {
     error_message: [256]u8 = [_]u8{0} ** 256,
     source_arenas: std.ArrayList(std.heap.ArenaAllocator) = .empty,
 
-    fn destroy(self: *RtSession) void {
+    fn destroy(self: *RtSession) !void {
         if (self.run) |run| {
+            const driver = try HostRun.enterDriver();
+            defer driver.leave();
             self.bytecode_globals.host.cancelled = true;
             run.reply = 1;
             _ = run.drive();
@@ -2182,9 +2184,17 @@ export fn rt_session_create() ?*anyopaque {
     return @ptrCast(session);
 }
 
+export fn rt_session_try_destroy(handle: ?*anyopaque) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle orelse return 0));
+    session.destroy() catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    return 0;
+}
+
 export fn rt_session_destroy(handle: ?*anyopaque) void {
-    const session: *RtSession = @ptrCast(@alignCast(handle orelse return));
-    session.destroy();
+    if (rt_session_try_destroy(handle) != 0) @panic("unable to unwind a suspended Lua session");
 }
 
 /// Execute a chunk and retain one scalar result. Return codes: 0 success,
@@ -3206,8 +3216,11 @@ export fn rt_session_set_case_map(handle: *anyopaque, callback: ?*const anyopaqu
 }
 
 const HostRun = struct {
+    const Driver = @import("../bytecode/host_continuation.zig").Driver;
     const Stack = @import("../bytecode/host_continuation.zig").Continuation;
     const Host = @import("../bytecode/host_services.zig").HostServices;
+    const driver_failure = @import("../testing/tripwire.zig").module(enum { enter }, error{SystemResources});
+
     session: *RtSession,
     input: []u8,
     is_call: bool,
@@ -3220,11 +3233,13 @@ const HostRun = struct {
     service: ?struct { arg: *anyopaque, invoke: *const fn (*anyopaque) void } = null,
     threadlocal var active: ?*HostRun = null;
 
+    fn enterDriver() !Driver {
+        try driver_failure.check(.enter);
+        return Driver.enter();
+    }
+
     fn entry(raw: *anyopaque) void {
         const self: *HostRun = @ptrCast(@alignCast(raw));
-        const previous = active;
-        active = self;
-        defer active = previous;
         self.result = if (self.is_call) rt_session_call(self.session, self.input.ptr, self.input.len) else executeSessionBytecode(self.session, self.input.ptr, self.input.len, true);
     }
 
@@ -3308,6 +3323,11 @@ export fn rt_session_start(handle: *anyopaque, bytes: [*]const u8, size: usize, 
     if (!@import("../bytecode/host_continuation.zig").supported) {
         return if (is_call) rt_session_call(handle, bytes, size) else executeSessionBytecode(handle, bytes, size, true);
     }
+    const driver = HostRun.enterDriver() catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    defer driver.leave();
     const run = Alloc.create(HostRun) catch {
         session.setError("out of memory");
         return 1;
@@ -3337,6 +3357,11 @@ export fn rt_session_resume(handle: *anyopaque, id: i64, failed: bool) i32 {
     const session: *RtSession = @ptrCast(@alignCast(handle));
     const run = session.run orelse return 1;
     if (session.request_id != id or !run.awaiting_reply or session.callback_args == null) return 1;
+    const driver = HostRun.enterDriver() catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    defer driver.leave();
     run.awaiting_reply = false;
     run.reply = @intFromBool(failed);
     return run.drive();
@@ -3392,12 +3417,19 @@ test "a host reply belongs to one suspended request and resumes it once" {
     const session = rt_session_create() orelse return error.OutOfMemory;
     defer rt_session_destroy(session);
     try testing.expectEqual(0, rt_session_bind_function(session, "later", 5, 1, @ptrCast(&Host.dispatch)));
+    defer HostRun.driver_failure.reset();
+    HostRun.driver_failure.errorAlways(.enter, error.SystemResources);
+    try testing.expectEqual(1, rt_session_start(session, "later", 5, true));
+    try HostRun.driver_failure.end(.reset);
     try testing.expectEqual(3, rt_session_start(session, "later", 5, true));
     const first = rt_session_request_id(session);
     const integer = [_]u8{ 4, 42, 0, 0, 0, 0, 0, 0, 0 };
     try testing.expectEqual(1, rt_session_reply(session, first + 1, 0, &integer, integer.len));
     try testing.expectEqual(1, rt_session_reply(session, first, 0, &integer, 2));
     try testing.expectEqual(0, rt_session_reply(session, first, 0, &integer, integer.len));
+    HostRun.driver_failure.errorAlways(.enter, error.SystemResources);
+    try testing.expectEqual(1, rt_session_reply(session, first, 1, "", 0));
+    try HostRun.driver_failure.end(.reset);
     try testing.expectEqual(0, rt_session_reply(session, first, 1, "", 0));
     try testing.expectEqual(42, rt_session_integer(session));
     try testing.expectEqual(1, rt_session_reply(session, first, 1, "", 0));
@@ -3411,4 +3443,8 @@ test "a host reply belongs to one suspended request and resumes it once" {
 
     // Destroying the session must also unwind a pending host call.
     try testing.expectEqual(3, rt_session_start(session, "later", 5, true));
+    HostRun.driver_failure.errorAlways(.enter, error.SystemResources);
+    try testing.expectEqual(1, rt_session_try_destroy(session));
+    try testing.expectEqualStrings("SystemResources", std.mem.span(rt_session_error(session)));
+    try HostRun.driver_failure.end(.reset);
 }

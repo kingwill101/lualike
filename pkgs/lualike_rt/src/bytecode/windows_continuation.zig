@@ -1,92 +1,92 @@
-//! Park the Windows VM stack on a worker thread across host requests.
-//! Only one side runs at a time. The driver executes each embedder callback
-//! on the thread that entered the public ABI, including after isolate migration.
+//! A Windows fiber owns the VM stack between host requests. The driving
+//! thread switches back to the embedder before awaiting a reply.
 const std = @import("std");
 const win = std.os.windows;
 const Self = @This();
 
-extern "kernel32" fn CreateEventW(?*anyopaque, win.BOOL, win.BOOL, ?[*:0]const u16) callconv(.winapi) ?win.HANDLE;
-extern "kernel32" fn SetEvent(win.HANDLE) callconv(.winapi) win.BOOL;
-extern "kernel32" fn WaitForSingleObject(win.HANDLE, u32) callconv(.winapi) u32;
-extern "kernel32" fn CloseHandle(win.HANDLE) callconv(.winapi) win.BOOL;
+extern "kernel32" fn IsThreadAFiber() callconv(.winapi) win.BOOL;
+extern "kernel32" fn ConvertThreadToFiberEx(?*anyopaque, u32) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn ConvertFiberToThread() callconv(.winapi) win.BOOL;
+extern "kernel32" fn CreateFiberEx(usize, usize, u32, *const fn (?*anyopaque) callconv(.winapi) void, ?*anyopaque) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn SwitchToFiber(*anyopaque) callconv(.winapi) void;
+extern "kernel32" fn DeleteFiber(*anyopaque) callconv(.winapi) void;
 
-extern "kernel32" fn CreateThread(?*anyopaque, usize, *const fn (?*anyopaque) callconv(.winapi) u32, ?*anyopaque, u32, ?*u32) callconv(.winapi) ?win.HANDLE;
+const float_switch = 1;
 
-const State = enum(u8) { fresh, running, waiting, finished, discarded };
+pub const Driver = struct {
+    converted: bool,
+
+    pub fn enter() !Driver {
+        if (IsThreadAFiber() != .FALSE) return .{ .converted = false };
+        _ = ConvertThreadToFiberEx(null, float_switch) orelse return error.SystemResources;
+        return .{ .converted = true };
+    }
+
+    pub fn leave(self: Driver) void {
+        if (self.converted and ConvertFiberToThread() == .FALSE) unreachable;
+    }
+};
+
+const State = enum { fresh, running, waiting, finished };
 const Job = struct {
-    resume_event: win.HANDLE,
-    yield_event: win.HANDLE,
-    state: std.atomic.Value(State) = .init(.fresh),
+    caller: *anyopaque = undefined,
+    state: State = .fresh,
     function: *const fn (*anyopaque) void,
     arg: *anyopaque,
 
-    fn run(raw: ?*anyopaque) callconv(.winapi) u32 {
+    fn run(raw: ?*anyopaque) callconv(.winapi) void {
         const self: *Job = @ptrCast(@alignCast(raw.?));
-        wait(self.resume_event);
-        if (self.state.load(.acquire) == .discarded) return 0;
         self.function(self.arg);
-        self.state.store(.finished, .release);
-        signal(self.yield_event);
-        return 0;
+        self.state = .finished;
+        SwitchToFiber(self.caller);
+        unreachable;
     }
 };
 
 job: *Job,
-thread: win.HANDLE,
-
-fn signal(event: win.HANDLE) void {
-    if (SetEvent(event) == .FALSE) unreachable;
-}
-
-fn wait(event: win.HANDLE) void {
-    if (WaitForSingleObject(event, 0xffffffff) != 0) unreachable;
-}
+fiber: *anyopaque,
 
 pub fn init(arg: *anyopaque, function: *const fn (*anyopaque) void) !Self {
     const job = try std.heap.page_allocator.create(Job);
     errdefer std.heap.page_allocator.destroy(job);
-    const resume_event = CreateEventW(null, .FALSE, .FALSE, null) orelse return error.SystemResources;
-    errdefer _ = CloseHandle(resume_event);
-    const yield_event = CreateEventW(null, .FALSE, .FALSE, null) orelse return error.SystemResources;
-    errdefer _ = CloseHandle(yield_event);
-    job.* = .{ .resume_event = resume_event, .yield_event = yield_event, .function = function, .arg = arg };
-    const stack_size_param_is_a_reservation = 0x00010000;
-    const thread = CreateThread(null, 8 * 1024 * 1024, Job.run, job, stack_size_param_is_a_reservation, null) orelse return error.SystemResources;
-    return .{ .job = job, .thread = thread };
+    job.* = .{ .function = function, .arg = arg };
+    const fiber = CreateFiberEx(0, 8 * 1024 * 1024, float_switch, Job.run, job) orelse return error.SystemResources;
+    return .{ .job = job, .fiber = fiber };
 }
 
 pub fn resumeRun(self: *Self) bool {
-    const previous = self.job.state.swap(.running, .acq_rel);
-    std.debug.assert(previous == .fresh or previous == .waiting);
-    signal(self.job.resume_event);
-    wait(self.job.yield_event);
-    return self.job.state.load(.acquire) == .finished;
+    std.debug.assert(self.job.state == .fresh or self.job.state == .waiting);
+    // GetCurrentFiber is a Windows SDK macro that reads this TEB field.
+    self.job.caller = win.teb().NtTib.DUMMYUNIONNAME.FiberData;
+    self.job.state = .running;
+    SwitchToFiber(self.fiber);
+    return self.job.state == .finished;
 }
 
 pub fn suspendRun(self: *Self) void {
-    self.job.state.store(.waiting, .release);
-    signal(self.job.yield_event);
-    wait(self.job.resume_event);
-    std.debug.assert(self.job.state.load(.acquire) == .running);
+    std.debug.assert(self.job.state == .running);
+    self.job.state = .waiting;
+    SwitchToFiber(self.job.caller);
 }
 
 pub fn deinit(self: *Self) void {
-    switch (self.job.state.load(.acquire)) {
-        .fresh => {
-            self.job.state.store(.discarded, .release);
-            signal(self.job.resume_event);
-        },
-        .finished => {},
-        else => unreachable,
-    }
-    wait(self.thread);
-    _ = CloseHandle(self.thread);
-    _ = CloseHandle(self.job.resume_event);
-    _ = CloseHandle(self.job.yield_event);
+    std.debug.assert(self.job.state == .fresh or self.job.state == .finished);
+    DeleteFiber(self.fiber);
     std.heap.page_allocator.destroy(self.job);
 }
 
-test "unstarted Windows continuation joins without running the job" {
+test "Windows drivers preserve an embedder fiber and restore a converted thread" {
+    const already_fiber = IsThreadAFiber();
+    const outer = try Driver.enter();
+    const caller = win.teb().NtTib.DUMMYUNIONNAME.FiberData;
+    const nested = try Driver.enter();
+    nested.leave();
+    try std.testing.expectEqual(caller, win.teb().NtTib.DUMMYUNIONNAME.FiberData);
+    outer.leave();
+    try std.testing.expectEqual(already_fiber, IsThreadAFiber());
+}
+
+test "an unstarted Windows fiber can be disposed without executing" {
     var ran = false;
     var continuation = try init(&ran, struct {
         fn run(raw: *anyopaque) void {
@@ -96,4 +96,48 @@ test "unstarted Windows continuation joins without running the job" {
     }.run);
     continuation.deinit();
     try std.testing.expect(!ran);
+}
+
+test "a suspended Windows VM resumes on the next caller's thread" {
+    const Test = struct {
+        continuation: Self = undefined,
+        before: u32 = 0,
+        after: u32 = 0,
+        driver: u32 = 0,
+
+        extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
+        extern "kernel32" fn CreateThread(?*anyopaque, usize, *const fn (?*anyopaque) callconv(.winapi) u32, ?*anyopaque, u32, ?*u32) callconv(.winapi) ?win.HANDLE;
+        extern "kernel32" fn WaitForSingleObject(win.HANDLE, u32) callconv(.winapi) u32;
+        extern "kernel32" fn CloseHandle(win.HANDLE) callconv(.winapi) win.BOOL;
+
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.before = GetCurrentThreadId();
+            self.continuation.suspendRun();
+            self.after = GetCurrentThreadId();
+        }
+
+        fn drive(raw: ?*anyopaque) callconv(.winapi) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const driver = Driver.enter() catch return 1;
+            defer driver.leave();
+            self.driver = GetCurrentThreadId();
+            if (!self.continuation.resumeRun()) return 1;
+            return 0;
+        }
+    };
+    var job: Test = .{};
+    job.continuation = try init(&job, Test.run);
+    defer job.continuation.deinit();
+    {
+        const driver = try Driver.enter();
+        defer driver.leave();
+        try std.testing.expect(!job.continuation.resumeRun());
+        try std.testing.expectEqual(Test.GetCurrentThreadId(), job.before);
+    }
+    const thread = Test.CreateThread(null, 0, Test.drive, &job, 0, null) orelse return error.SystemResources;
+    defer _ = Test.CloseHandle(thread);
+    try std.testing.expectEqual(@as(u32, 0), Test.WaitForSingleObject(thread, 0xffffffff));
+    try std.testing.expect(job.before != job.after);
+    try std.testing.expectEqual(job.driver, job.after);
 }

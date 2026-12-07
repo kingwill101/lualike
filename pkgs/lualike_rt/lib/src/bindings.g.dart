@@ -17,6 +17,10 @@ external ffi.Pointer<ffi.Void> lualike_session_create();
 @ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Void>)>(symbol: 'lualike_session_destroy')
 external void lualike_session_destroy(ffi.Pointer<ffi.Void> session);
 
+/// On failure the session stays live and destruction can be retried.
+@ffi.Native<ffi.Int32 Function(ffi.Pointer<ffi.Void>)>(symbol: 'lualike_session_try_destroy')
+external int lualike_session_try_destroy(ffi.Pointer<ffi.Void> session);
+
 /// Executes source, retaining its first scalar return value.
 /// Status: 0=success, 1=execution/load failure, 2=unsupported result type.
 @ffi.Native<ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Uint8>, ffi.UintPtr)>(symbol: 'lualike_session_execute')

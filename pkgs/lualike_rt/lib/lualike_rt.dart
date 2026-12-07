@@ -545,7 +545,8 @@ final class NativeLuaSession {
     if (isClosed) return;
     if (_inCallback)
       throw StateError('Cannot close a session inside a host callback');
-    native.lualike_session_destroy(_handle);
+    final status = native.lualike_session_try_destroy(_handle);
+    if (status != 0) throw NativeLuaException(status, _errorMessage());
     _handle = nullptr;
     _closing?.complete();
     _dispatcher?.close();
