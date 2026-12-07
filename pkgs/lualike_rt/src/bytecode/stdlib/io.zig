@@ -438,8 +438,10 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn closeHostFile(ctx: *Context, file: *Userdata, id: i64) !Value {
+            const env = ctx.environment;
+            if (!env.provides(.file_close) or env.service_call == null or env.host.context == null) return error.MissingHost;
             file.closed = true;
-            return ctx.environment.service(.file_close, &.{.{ .integer = id }});
+            return env.service(.file_close, &.{.{ .integer = id }});
         }
 
         fn scopeClose(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -1108,4 +1110,48 @@ test "default file selection preserves the previous device when a replacement fa
         try std.testing.expectEqual(selected, (try select(&ctx, &.{}))[0].userdata);
         results.clearRetainingCapacity();
     }
+}
+
+test "host file operations respect individual service capabilities" {
+    const Vm = @import("../vm.zig");
+    const Io = Library(Vm);
+    const Provider = struct {
+        calls: usize = 0,
+        fn call(raw: *anyopaque, op: Vm.Environment.Service, _: []const Vm.Constant) anyerror!Vm.Constant {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return switch (op) {
+                .file_open => .{ .integer = 1 },
+                .file_close => .{ .boolean = true },
+                else => error.UnexpectedService,
+            };
+        }
+    };
+    var provider: Provider = .{};
+    var env: Vm.Environment = .{
+        .allocator = std.testing.allocator,
+        .host = .{ .context = &provider },
+        .service_call = Provider.call,
+        .service_mask = @as(u32, 1) << @intFromEnum(Vm.Environment.Service.file_open),
+    };
+    defer env.deinit();
+    var results: std.ArrayList(Vm.Constant) = .empty;
+    defer results.deinit(env.heap());
+    var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = std.testing.allocator, .output = &results };
+    const file = (try Io.open(&ctx, &.{.{ .string = "virtual" }}))[0];
+    results.clearRetainingCapacity();
+    try std.testing.expectError(error.MissingHost, Io.methodRead(&ctx, &.{file}));
+    try std.testing.expectError(error.MissingHost, Io.methodClose(&ctx, &.{file}));
+    try std.testing.expect(!file.userdata.closed);
+    try std.testing.expectEqual(1, provider.calls);
+    env.service_mask |= @as(u32, 1) << @intFromEnum(Vm.Environment.Service.file_close);
+    defer stream_tripwire.reset();
+    stream_tripwire.errorAlways(.operation_results, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, Io.methodClose(&ctx, &.{file}));
+    try stream_tripwire.end(.reset);
+    try std.testing.expect(!file.userdata.closed);
+    try std.testing.expectEqual(1, provider.calls);
+    try std.testing.expect((try Io.methodClose(&ctx, &.{file}))[0].boolean);
+    try std.testing.expect(file.userdata.closed);
+    try std.testing.expectEqual(2, provider.calls);
 }

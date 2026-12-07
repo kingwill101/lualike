@@ -99,6 +99,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return self.service_mask & (@as(u32, 1) << @intFromEnum(op)) != 0;
         }
         pub fn service(self: *Self, op: Service, args: []const Value) !Value {
+            if (!self.provides(op)) return error.MissingHost;
             return (self.service_call orelse return error.MissingHost)(self.host.context orelse return error.MissingHost, op, args);
         }
         pub fn readHostFile(self: *Self, allocator: std.mem.Allocator, path: []const u8, limit: usize) !?[]u8 {
