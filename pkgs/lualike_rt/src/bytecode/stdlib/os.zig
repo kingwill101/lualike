@@ -6,37 +6,13 @@ const std = @import("std");
 const files = @import("files.zig");
 
 const c = struct {
-    extern fn strftime(out: [*]u8, size: usize, spec: [*:0]const u8, tm: *const Tm) usize;
     extern fn system(command: [*:0]const u8) c_int;
     extern fn setlocale(category: c_int, locale: ?[*:0]const u8) ?[*:0]const u8;
 };
 
-const calendar = @cImport({
-    @cInclude("time.h");
-});
+const dates = @import("calendar.zig");
+const calendar = dates.platform;
 const Tm = calendar.struct_tm;
-
-// Gregorian dates repeat every 400 years. Project into a cycle starting at
-// 1970 so Zig's unsigned epoch helpers can also decode pre-epoch dates.
-fn utcFields(stamp: i64) ?Tm {
-    const days = @divFloor(stamp, std.time.s_per_day);
-    const cycle_days = 146097;
-    const day: std.time.epoch.EpochDay = .{ .day = @intCast(@mod(days, cycle_days)) };
-    const year_day = day.calculateYearDay();
-    const month_day = year_day.calculateMonthDay();
-    const clock: std.time.epoch.DaySeconds = .{ .secs = @intCast(@mod(stamp, std.time.s_per_day)) };
-    return .{
-        .tm_year = std.math.cast(c_int, @divFloor(days, cycle_days) * 400 + year_day.year - 1900) orelse return null,
-        .tm_mon = @intFromEnum(month_day.month) - 1,
-        .tm_mday = @as(c_int, month_day.day_index) + 1,
-        .tm_hour = clock.getHoursIntoDay(),
-        .tm_min = clock.getMinutesIntoHour(),
-        .tm_sec = clock.getSecondsIntoMinute(),
-        .tm_wday = @intCast(@mod(days + 4, 7)),
-        .tm_yday = year_day.day,
-        .tm_isdst = 0,
-    };
-}
 
 pub fn Library(comptime Core: type) type {
     return struct {
@@ -147,36 +123,6 @@ pub fn Library(comptime Core: type) type {
             return one(ctx, .{ .number = @floatFromInt(@as(i128, first) - second) });
         }
 
-        fn format(ctx: *Context, format_string: []const u8, tm: *const Tm) ![]const u8 {
-            var buffer: std.ArrayList(u8) = .empty;
-            errdefer buffer.deinit(ctx.allocator);
-            var i: usize = 0;
-            while (i < format_string.len) {
-                const start = i;
-                while (i < format_string.len and format_string[i] != '%') i += 1;
-                try buffer.appendSlice(ctx.allocator, format_string[start..i]);
-                if (i == format_string.len) break;
-                const percent = i;
-                i += 1;
-                const allowed: []const u8 = if (i < format_string.len and format_string[i] == 'E') blk: {
-                    i += 1;
-                    break :blk "CXYcxy";
-                } else if (i < format_string.len and format_string[i] == 'O') blk: {
-                    i += 1;
-                    break :blk "HIMSUVWdemuwy";
-                } else "%ABCDFGHIMRSTUVWXYZabcdeghjmnprtuwxyz";
-                if (i == format_string.len or std.mem.indexOfScalar(u8, allowed, format_string[i]) == null)
-                    return fail(ctx, "invalid conversion specifier in date format");
-                i += 1;
-                var spec: [4]u8 = @splat(0);
-                @memcpy(spec[0 .. i - percent], format_string[percent..i]);
-                var out: [250]u8 = undefined;
-                const len = c.strftime(&out, out.len, @ptrCast(&spec), tm);
-                try buffer.appendSlice(ctx.allocator, out[0..len]);
-            }
-            return buffer.toOwnedSlice(ctx.allocator);
-        }
-
         fn date(ctx: *Context, args: []const Value) anyerror![]const Value {
             var format_string: []const u8 = "%c";
             if (args.len > 0 and args[0] != .nil)
@@ -185,11 +131,11 @@ pub fn Library(comptime Core: type) type {
             const utc = format_string.len > 0 and format_string[0] == '!';
             const spec = if (utc) format_string[1..] else format_string;
             const as_table = std.mem.eql(u8, spec, "*t");
-            const tm: Tm = if (utc and as_table)
-                utcFields(stamp) orelse return fail(ctx, "date result cannot be represented")
+            const tm: Tm = if (utc)
+                dates.utcFields(stamp) orelse return fail(ctx, "date result cannot be represented")
             else blk: {
                 const native_stamp = std.math.cast(calendar.time_t, stamp) orelse return fail(ctx, "date result cannot be represented");
-                const fields = if (utc) calendar.gmtime(&native_stamp) else calendar.localtime(&native_stamp);
+                const fields = calendar.localtime(&native_stamp);
                 break :blk (fields orelse return fail(ctx, "date result cannot be represented")).*;
             };
             if (as_table) {
@@ -197,7 +143,11 @@ pub fn Library(comptime Core: type) type {
                 try setDateFields(table, &tm);
                 return one(ctx, .{ .table = table });
             }
-            return one(ctx, .{ .string = try format(ctx, spec, &tm) });
+            const result = dates.format(ctx.allocator, spec, &tm, utc) catch |err| switch (err) {
+                error.InvalidDateFormat => return fail(ctx, "invalid conversion specifier in date format"),
+                else => return err,
+            };
+            return one(ctx, .{ .string = result });
         }
 
         fn getenv(ctx: *Context, args: []const Value) anyerror![]const Value {

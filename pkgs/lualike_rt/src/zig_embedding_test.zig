@@ -50,6 +50,12 @@ test "standalone streams seek and UTC dates use the target runtime types" {
         \\local text = f:read(4)
         \\assert(f:close())
         \\local date = os.date("!*t", 0)
+        \\assert(os.date("!%F %T %z %Z", -1) == "1969-12-31 23:59:59 +0000 GMT")
+        \\assert(os.date("!%Y %y %m %d %e %H %I %M %S %j %u %w %R %%", 0) ==
+        \\       "1970 70 01 01  1 00 12 00 00 001 4 4 00:00 %")
+        \\assert(os.date("!%a %b", 0) == "Thu Jan")
+        \\assert(os.date("!%D %G-W%V-%u %g %U %W", 1609459200) == "01/01/21 2020-W53-5 20 00 00")
+        \\assert(os.date("!%G-W%V-%u", 1546214400) == "2019-W01-1")
         \\local before = os.date("!*t", -1)
         \\assert(before.year == 1969 and before.month == 12 and before.day == 31)
         \\assert(before.hour == 23 and before.min == 59 and before.sec == 59)
