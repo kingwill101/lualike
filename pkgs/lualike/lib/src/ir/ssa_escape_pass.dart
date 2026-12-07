@@ -84,51 +84,6 @@ _TableFieldAccessKey? _fieldAccessKey(LualikeIrInstruction inst) {
   };
 }
 
-int? _writeValueRegister(LualikeIrInstruction inst) {
-  if (inst is! ABCInstruction) {
-    return null;
-  }
-  return switch (inst.opcode) {
-    LualikeIrOpcode.setField ||
-    LualikeIrOpcode.setI ||
-    LualikeIrOpcode.setTable => inst.c,
-    _ => null,
-  };
-}
-
-/// True when [inst] uses the table in a way SROA cannot rewrite.
-bool _blocksScalarReplacement(LualikeIrInstruction inst, int tableReg) {
-  if (inst is! ABCInstruction) {
-    return false;
-  }
-  final op = inst.opcode;
-  // Scalar replacement currently rewrites accesses through the allocation
-  // register only. Keep tables that are copied until MOVE aliases are tracked
-  // and rewritten as part of the same scalar object.
-  if (op == LualikeIrOpcode.move && inst.b == tableReg) {
-    return true;
-  }
-  // Array batch fill — not rewritten into per-slot MOVEs.
-  if (op == LualikeIrOpcode.setList && inst.a == tableReg) {
-    return true;
-  }
-  // Dynamic key get/set — SROA only handles constant field/int keys.
-  if (op == LualikeIrOpcode.getTable && inst.b == tableReg) {
-    return true;
-  }
-  if (op == LualikeIrOpcode.setTable && inst.a == tableReg) {
-    return true;
-  }
-  // Table used as a dynamic key of another store.
-  if (op == LualikeIrOpcode.setTable && inst.b == tableReg) {
-    return true;
-  }
-  if (op == LualikeIrOpcode.getTable && inst.c == tableReg) {
-    return true;
-  }
-  return false;
-}
-
 /// Whether [reg] is read by a multi-reg CALL/RETURN window (or single RETURN1).
 bool _registerInCallOrReturnWindow(
   LualikeIrInstruction inst,
@@ -173,36 +128,6 @@ bool _registerInCallOrReturnWindow(
   }
 }
 
-/// Check if instruction causes the value in [reg] to "escape".
-bool _causesEscape(
-  LualikeIrInstruction inst,
-  int reg, {
-  required int registerCount,
-}) {
-  final op = inst.opcode;
-  if (op == LualikeIrOpcode.call ||
-      op == LualikeIrOpcode.tailCall ||
-      op == LualikeIrOpcode.ret ||
-      op == LualikeIrOpcode.return1) {
-    return _registerInCallOrReturnWindow(inst, reg, registerCount);
-  }
-  // IR SETUPVAL stores value in C (lowering remaps to Lua A); SETTABUP C.
-  if (op == LualikeIrOpcode.setUpval || op == LualikeIrOpcode.setTabUp) {
-    return inst is ABCInstruction && inst.c == reg;
-  }
-  // CONCAT / CLOSE / TBC hold the value without "escaping" to another
-  // allocation — but CLOSE/TBC keep identity. Treat as escape for safety.
-  if (op == LualikeIrOpcode.close || op == LualikeIrOpcode.tbc) {
-    return inst is ABCInstruction && inst.a == reg;
-  }
-  // CHECKGLOBAL reads an environment table from A. SROA cannot rewrite the
-  // dynamic name lookup performed by the VM, so the table must stay intact.
-  if (op == LualikeIrOpcode.checkGlobal) {
-    return inst is ABxInstruction && inst.a == reg;
-  }
-  return false;
-}
-
 int _destRegister(LualikeIrInstruction inst) {
   return inst.when(
     abc: (i) => i.a,
@@ -222,7 +147,6 @@ LualikeIrPrototype? _runOnce(LualikeIrPrototype prototype) {
   final registerCount = prototype.registerCount;
 
   // Phase 1: Find non-escaping NEWTABLEs
-  final escapes = <int, bool>{}; // register → escapes
   final newTableRegs = <int>{};
 
   for (var pc = 0; pc < instructions.length; pc++) {
@@ -233,7 +157,6 @@ LualikeIrPrototype? _runOnce(LualikeIrPrototype prototype) {
     final reg = _destRegister(inst);
     if (reg >= 0 && reg < registerCount) {
       newTableRegs.add(reg);
-      escapes[reg] = false;
     }
   }
 
@@ -241,39 +164,48 @@ LualikeIrPrototype? _runOnce(LualikeIrPrototype prototype) {
     return null;
   }
 
-  // Fixed-point: propagate escape
-  var changed = true;
-  while (changed) {
-    changed = false;
-    for (final inst in instructions) {
-      for (final reg in newTableRegs) {
-        if (escapes[reg] == true) {
-          continue;
-        }
-        if (_causesEscape(inst, reg, registerCount: registerCount)) {
-          escapes[reg] = true;
-          changed = true;
-        }
-      }
-
-      final tableReg = _tableRegisterForAccess(inst);
-      final valueReg = _writeValueRegister(inst);
-      if (tableReg != null &&
-          valueReg != null &&
-          newTableRegs.contains(tableReg) &&
-          newTableRegs.contains(valueReg) &&
-          escapes[tableReg] == true &&
-          escapes[valueReg] != true) {
-        escapes[valueReg] = true;
-        changed = true;
-      }
+  final nonEscaping = Set<int>.of(newTableRegs);
+  final storedTables = <int, Set<int>>{};
+  for (final inst in instructions) {
+    if (inst is ABxInstruction && inst.opcode == LualikeIrOpcode.checkGlobal) {
+      nonEscaping.remove(inst.a);
     }
+    if (inst is! ABCInstruction) continue;
+    switch (inst.opcode) {
+      case LualikeIrOpcode.call ||
+          LualikeIrOpcode.tailCall ||
+          LualikeIrOpcode.ret:
+        nonEscaping.removeWhere(
+          (reg) => _registerInCallOrReturnWindow(inst, reg, registerCount),
+        );
+      case LualikeIrOpcode.return1 ||
+          LualikeIrOpcode.close ||
+          LualikeIrOpcode.tbc:
+        nonEscaping.remove(inst.a);
+      case LualikeIrOpcode.setUpval || LualikeIrOpcode.setTabUp:
+        nonEscaping.remove(inst.c);
+      case LualikeIrOpcode.setField ||
+          LualikeIrOpcode.setI ||
+          LualikeIrOpcode.setTable:
+        if (newTableRegs.contains(inst.a) && newTableRegs.contains(inst.c)) {
+          (storedTables[inst.a] ??= <int>{}).add(inst.c);
+        }
+      default:
+        break;
+    }
+    if (nonEscaping.isEmpty) return null;
   }
 
-  final nonEscaping = <int>{};
-  for (final reg in newTableRegs) {
-    if (escapes[reg] != true) {
-      nonEscaping.add(reg);
+  // When a container escapes, so do the candidate tables stored in it.
+  final pending = [
+    for (final reg in storedTables.keys)
+      if (!nonEscaping.contains(reg)) reg,
+  ];
+  while (pending.isNotEmpty) {
+    final values = storedTables[pending.removeLast()];
+    if (values == null) continue;
+    for (final value in values) {
+      if (nonEscaping.remove(value)) pending.add(value);
     }
   }
 
@@ -289,10 +221,20 @@ LualikeIrPrototype? _runOnce(LualikeIrPrototype prototype) {
 
   // Drop candidates that use ops SROA cannot rewrite (SETLIST / dynamic keys).
   for (final inst in instructions) {
-    for (final reg in nonEscaping.toList()) {
-      if (_blocksScalarReplacement(inst, reg)) {
-        nonEscaping.remove(reg);
-      }
+    if (inst is! ABCInstruction) continue;
+    switch (inst.opcode) {
+      case LualikeIrOpcode.move:
+        nonEscaping.remove(inst.b);
+      case LualikeIrOpcode.setList:
+        nonEscaping.remove(inst.a);
+      case LualikeIrOpcode.getTable:
+        nonEscaping.remove(inst.b);
+        nonEscaping.remove(inst.c);
+      case LualikeIrOpcode.setTable:
+        nonEscaping.remove(inst.a);
+        nonEscaping.remove(inst.b);
+      default:
+        break;
     }
   }
 

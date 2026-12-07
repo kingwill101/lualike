@@ -31,6 +31,98 @@ LualikeIrPrototype _prototype({
 
 void main() {
   group('SSA escape analysis', () {
+    test('propagates escape through cyclic stores in reverse order', () {
+      final prototype = _prototype(
+        registerCount: 6,
+        instructions: [
+          for (var reg = 0; reg < 4; reg++)
+            ABCInstruction(
+              opcode: LualikeIrOpcode.newTable,
+              a: reg,
+              b: 0,
+              c: 0,
+            ),
+          const ABCInstruction(
+            opcode: LualikeIrOpcode.setField,
+            a: 2,
+            b: 0,
+            c: 1,
+          ),
+          const ABCInstruction(
+            opcode: LualikeIrOpcode.setField,
+            a: 1,
+            b: 0,
+            c: 2,
+          ),
+          const ABCInstruction(
+            opcode: LualikeIrOpcode.setField,
+            a: 0,
+            b: 0,
+            c: 1,
+          ),
+          const ABCInstruction(
+            opcode: LualikeIrOpcode.setField,
+            a: 3,
+            b: 0,
+            c: 4,
+          ),
+          const ABCInstruction(
+            opcode: LualikeIrOpcode.return1,
+            a: 0,
+            b: 0,
+            c: 0,
+          ),
+        ],
+      );
+
+      final code = replaceScalars(prototype).instructions;
+      expect(
+        code.take(3).map((inst) => inst.opcode),
+        everyElement(LualikeIrOpcode.newTable),
+      );
+      expect(code[3].opcode, LualikeIrOpcode.loadNil);
+      expect(code[7].opcode, LualikeIrOpcode.move);
+    });
+
+    for (final (opcode, b, kept) in [
+      (LualikeIrOpcode.call, 2, [1, 2]),
+      (LualikeIrOpcode.tailCall, 0, [1, 2, 3]),
+      (LualikeIrOpcode.ret, 1, <int>[]),
+      (LualikeIrOpcode.ret, 3, [1, 2]),
+      (LualikeIrOpcode.ret, 0, [1, 2, 3]),
+    ]) {
+      test(
+        'keeps only table registers in the ${opcode.name} window for B=$b',
+        () {
+          final prototype = _prototype(
+            registerCount: 5,
+            instructions: [
+              for (var reg = 0; reg < 4; reg++) ...[
+                ABCInstruction(
+                  opcode: LualikeIrOpcode.newTable,
+                  a: reg,
+                  b: 0,
+                  c: 0,
+                ),
+                ABCInstruction(
+                  opcode: LualikeIrOpcode.setField,
+                  a: reg,
+                  b: 0,
+                  c: 4,
+                ),
+              ],
+              ABCInstruction(opcode: opcode, a: 1, b: b, c: 1),
+            ],
+          );
+          final code = replaceScalars(prototype).instructions;
+          expect([
+            for (var reg = 0; reg < 4; reg++)
+              if (code[2 * reg].opcode == LualikeIrOpcode.newTable) reg,
+          ], kept);
+        },
+      );
+    }
+
     test('keeps a table copied through MOVE', () {
       final prototype = _prototype(
         registerCount: 3,
