@@ -104,6 +104,9 @@ final class CompilePipelineConfig {
   /// Whether to tree-shake unused module exports after bundling.
   final bool enableDeadCodeElimination;
 
+  /// Keeps runtime string concatenation available for `%p` identity checks.
+  final bool preserveStringIdentity;
+
   /// Target backend for bytecode emission.
   final CompileBackend target;
 
@@ -129,6 +132,7 @@ final class CompilePipelineConfig {
     bool enableBundling = false,
     List<String> bundleSearchPaths = const ['.'],
     bool enableBytecodePeephole = true,
+    bool preserveStringIdentity = false,
   }) {
     return CompilePipelineConfig(
       stripDebug: stripDebug,
@@ -163,6 +167,7 @@ final class CompilePipelineConfig {
       bundleSearchPaths: bundleSearchPaths,
       enableDeadCodeElimination: true,
       target: CompileBackend.luaBytecode,
+      preserveStringIdentity: preserveStringIdentity,
     );
   }
 
@@ -190,6 +195,7 @@ final class CompilePipelineConfig {
     this.enableBundling = false,
     this.bundleSearchPaths = const ['.'],
     this.enableDeadCodeElimination = false,
+    this.preserveStringIdentity = false,
     this.target = CompileBackend.luaBytecode,
   });
 }
@@ -307,7 +313,10 @@ final class CompilePipeline {
       // Inlining heuristics: configure when inlining is profitable
       if (config.enableConstantFolding) InliningHeuristicsPass(),
       // Folding phase: analyze and annotate constant expressions
-      if (config.enableConstantFolding) ConstantFoldingPass(),
+      if (config.enableConstantFolding)
+        ConstantFoldingPass(
+          preserveStringIdentity: config.preserveStringIdentity,
+        ),
       // Dead code elimination: tree-shake unused module exports
       if (config.enableDeadCodeElimination) DeadCodeEliminationPass(),
     ];
@@ -335,6 +344,7 @@ final class CompilePipeline {
     // refine the chunk before any lowering or serialization happens.
     final irCompiler = LualikeIrCompiler(
       foldingResult: context.foldingResult,
+      useHiddenVarargAccess: config.target == CompileBackend.luaBytecode,
       enableLoopUnrolling: config.target == CompileBackend.luaBytecode
           ? config.enableLoopUnrolling
           : false,

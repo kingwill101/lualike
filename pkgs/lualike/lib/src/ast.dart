@@ -17,18 +17,26 @@ abstract class Dumpable {
 
 /// Base class for all ASFuture`<T>` nodes.
 sealed class AstNode {
-  // Optional span info for error reporting, debugging, traces, etc.
-  SourceSpan? span;
+  SourceSpan? _span;
+  SourceSpan? get span => _span;
+  set span(SourceSpan? value) {
+    _span = value;
+    _startLine = null;
+    _endLine = null;
+    cachedDebugHookLine = -2;
+    cachedTraceLine = -2;
+  }
 
-  /// Cached start line (0-based) from [span], set once in [setSpan].
-  ///
-  /// Avoids repeated [SourceFile.getLine] binary-search calls on hot
-  /// interpreter paths that need the line number every statement.
-  /// -1 means no span has been attached yet.
-  int cachedStartLine = -1;
+  int? _startLine;
+  int? _endLine;
 
-  /// Cached end line (0-based) from [span], set once in [setSpan].
-  int cachedEndLine = -1;
+  /// Zero-based start line, resolved on first use, or -1 without a span.
+  int get cachedStartLine => _startLine ??= _span?.start.line ?? -1;
+  set cachedStartLine(int value) => _startLine = value;
+
+  /// Zero-based end line, resolved on first use, or -1 without a span.
+  int get cachedEndLine => _endLine ??= _span?.end.line ?? -1;
+  set cachedEndLine(int value) => _endLine = value;
 
   /// Cached line selected for statement debug hooks.
   ///
@@ -42,14 +50,7 @@ sealed class AstNode {
   /// `-2` means unresolved and `-1` means that this node has no trace line.
   int cachedTraceLine = -2;
 
-  // A helper to set/update the position information.
-  void setSpan(SourceSpan span) {
-    this.span = span;
-    cachedStartLine = span.start.line;
-    cachedEndLine = span.end.line;
-    cachedDebugHookLine = -2;
-    cachedTraceLine = -2;
-  }
+  void setSpan(SourceSpan span) => this.span = span;
 
   // A getter so you can easily access the span.
   SourceSpan? getSpan() => span;
@@ -992,8 +993,9 @@ class FunctionName extends AstNode implements Dumpable {
 class LocalFunctionDef extends AstNode implements Dumpable {
   final Identifier name;
   final FunctionBody funcBody;
+  final int? functionLine;
 
-  LocalFunctionDef(this.name, this.funcBody);
+  LocalFunctionDef(this.name, this.funcBody, {this.functionLine});
 
   @override
   Future<T> accept<T>(AstVisitor<T> visitor) =>
@@ -1006,6 +1008,7 @@ class LocalFunctionDef extends AstNode implements Dumpable {
   @override
   Map<String, dynamic> dump() => {
     'type': 'LocalFunctionDef',
+    if (functionLine != null) 'functionLine': functionLine,
     'name': name.dump(),
     'funcBody': funcBody.dump(),
   };
@@ -1015,7 +1018,11 @@ class LocalFunctionDef extends AstNode implements Dumpable {
     final funcBody = FunctionBody.fromDump(
       Map<String, dynamic>.from(data['funcBody']),
     );
-    return LocalFunctionDef(name, funcBody);
+    return LocalFunctionDef(
+      name,
+      funcBody,
+      functionLine: data['functionLine'] as int?,
+    );
   }
 }
 
@@ -1024,6 +1031,9 @@ class FunctionBody extends AstNode implements Dumpable {
   final bool isVararg;
   final Identifier? varargName;
   final List<AstNode> body;
+
+  /// One-based line of the closing `end`, before any trailing trivia.
+  final int? closingLine;
   bool implicitSelf;
 
   FunctionBody(
@@ -1031,6 +1041,7 @@ class FunctionBody extends AstNode implements Dumpable {
     this.body,
     this.isVararg, {
     this.varargName,
+    this.closingLine,
     this.implicitSelf = false,
   });
 
@@ -1054,6 +1065,7 @@ class FunctionBody extends AstNode implements Dumpable {
     'params': (parameters ?? const <Identifier>[]).map((p) => p.name).toList(),
     'vararg': isVararg,
     if (varargName != null) 'varargName': varargName!.name,
+    if (closingLine != null) 'closingLine': closingLine,
     'body': body
         .map(
           (s) => s is Dumpable ? (s as Dumpable).dump() : {'type': 'Unknown'},
@@ -1079,6 +1091,7 @@ class FunctionBody extends AstNode implements Dumpable {
       bodyNodes,
       isVararg,
       varargName: varargName,
+      closingLine: data['closingLine'] as int?,
     );
 
     // Restore span information

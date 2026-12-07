@@ -141,7 +141,10 @@ final class LuaBytecodeVm {
     final parentFrameEnv = parentFrame?.env;
     runtime.pushExternalGcRoots(frame.externalGcRootProvider);
     runtime.setCurrentEnv(closure.environment);
-    final activeScriptPath = closure.prototype.source ?? previousScriptPath;
+    final source = closure.prototype.source;
+    final activeScriptPath = source != null && source.startsWith('@')
+        ? source.substring(1)
+        : source ?? previousScriptPath;
     runtime.currentScriptPath = activeScriptPath;
     runtime.callStack.setScriptPath(activeScriptPath);
     final callableValue = switch (frame.functionValue) {

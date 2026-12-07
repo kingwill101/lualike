@@ -166,7 +166,7 @@ class LualikeIrPrototypeBuilder {
       NilConstant() => const Symbol('nil'),
       BooleanConstant(value: final value) => value,
       IntegerConstant(value: final value) => ('int', value),
-      NumberConstant(value: final value) => ('num', value),
+      NumberConstant(value: final value) => ('num', value, value.isNegative),
       ShortStringConstant(value: final value) => ('short', value),
       LongStringConstant(value: final value) => ('long', value),
     };

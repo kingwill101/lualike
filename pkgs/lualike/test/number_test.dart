@@ -7,10 +7,31 @@ void main() {
       expect(LuaNumberParser.parse('-22'), equals(-22));
     });
 
+    test('preserves integer values across the short decimal cutoff', () {
+      for (final value in [999999999999999, 1000000000000000]) {
+        for (final signed in [value, -value]) {
+          final parsed = LuaNumberParser.parse(signed.toString());
+          expect(parsed, isA<int>());
+          expect(parsed, signed);
+        }
+      }
+      expect(LuaNumberParser.parse('1E2'), 100.0);
+      expect(LuaNumberParser.parse('0X1P4'), 16.0);
+    });
+
     test('decimal floats & scientific', () {
       expect(LuaNumberParser.parse('1.25'), equals(1.25));
       expect(LuaNumberParser.parse('12e3'), equals(12000.0));
       expect(LuaNumberParser.parse('-6.02e-23'), equals(-6.02e-23));
+    });
+
+    test('allows Lua whitespace around a numeral, but not after its sign', () {
+      expect(LuaNumberParser.parse(' 3e0 '), 3.0);
+      expect(LuaNumberParser.parse(' -3.4  '), -3.4);
+      expect(LuaNumberParser.parse('\t+0x10\r\n'), 16);
+      for (final input in ['+ 0.01', ' -\t3 ', ' \t\n', '\u00a03.4']) {
+        expect(() => LuaNumberParser.parse(input), throwsFormatException);
+      }
     });
 
     test('binary integers', () {

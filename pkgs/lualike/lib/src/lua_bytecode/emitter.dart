@@ -1926,7 +1926,7 @@ final class LuaBytecodeStructuredCompiler {
   ) {
     if (_unwrapExpression(table) case Identifier(
       name: final name,
-    ) when name == _virtualVarargName) {
+    ) when name == _virtualVarargName && _lookupLocal(name) == null) {
       return _emitVirtualVarargKeyAccess(
         literalKey: fieldName,
         targetRegister: targetRegister,
@@ -1942,7 +1942,7 @@ final class LuaBytecodeStructuredCompiler {
   ) {
     if (_unwrapExpression(table) case Identifier(
       name: final name,
-    ) when name == _virtualVarargName) {
+    ) when name == _virtualVarargName && _lookupLocal(name) == null) {
       final immediateIndex = _immediateIndex(index);
       if (immediateIndex != null) {
         return _emitVirtualVarargKeyAccess(
@@ -2234,7 +2234,7 @@ final class LuaBytecodeStructuredCompiler {
         (parameterList.isEmpty || parameterList.first.name != 'self')) {
       parameterList.insert(0, Identifier('self'));
     }
-    final needsVarargTable = _needsMaterializedVarargTable(body);
+    final needsVarargTable = needsMaterializedVarargTable(body);
     final flags =
         (body.isVararg ? LuaBytecodePrototypeFlags.hasHiddenVarargs : 0) |
         (needsVarargTable ? LuaBytecodePrototypeFlags.hasVarargTable : 0);
@@ -2283,7 +2283,7 @@ final class LuaBytecodeStructuredCompiler {
     );
   }
 
-  bool _needsMaterializedVarargTable(FunctionBody body) {
+  static bool needsMaterializedVarargTable(FunctionBody body) {
     final varargName = body.varargName?.name;
     if (varargName == null) {
       return false;
@@ -2293,6 +2293,7 @@ final class LuaBytecodeStructuredCompiler {
     }
 
     var needsTable = false;
+    var nestedDepth = 0;
 
     bool nestedFunctionShadows(FunctionBody nestedBody) {
       for (final parameter in nestedBody.parameters ?? const <Identifier>[]) {
@@ -2307,7 +2308,6 @@ final class LuaBytecodeStructuredCompiler {
       AstNode? node, {
       AstNode? parent,
       bool assignmentTarget = false,
-      bool nestedFunction = false,
     }) {
       if (node == null || needsTable) {
         return;
@@ -2321,7 +2321,7 @@ final class LuaBytecodeStructuredCompiler {
                   (parent is TableFieldAccess &&
                       identical(parent.table, node)) ||
                   (parent is TableAccessExpr && identical(parent.table, node)));
-          if (!isReadonlyVirtualAccess || nestedFunction) {
+          if (!isReadonlyVirtualAccess || nestedDepth != 0) {
             needsTable = true;
           }
         case Identifier():
@@ -2400,23 +2400,22 @@ final class LuaBytecodeStructuredCompiler {
           }
           visitNode(cond);
         case FunctionDef(name: final name, body: final nestedBody):
-          visitNode(name);
+          visitNode(name.first);
           if (!nestedFunctionShadows(nestedBody)) {
+            nestedDepth++;
             for (final statement in nestedBody.body) {
-              visitNode(statement, nestedFunction: true);
+              visitNode(statement);
             }
+            nestedDepth--;
           }
-        case LocalFunctionDef(funcBody: final nestedBody):
+        case LocalFunctionDef(funcBody: final nestedBody) ||
+            FunctionLiteral(funcBody: final nestedBody):
           if (!nestedFunctionShadows(nestedBody)) {
+            nestedDepth++;
             for (final statement in nestedBody.body) {
-              visitNode(statement, nestedFunction: true);
+              visitNode(statement);
             }
-          }
-        case FunctionLiteral(funcBody: final nestedBody):
-          if (!nestedFunctionShadows(nestedBody)) {
-            for (final statement in nestedBody.body) {
-              visitNode(statement, nestedFunction: true);
-            }
+            nestedDepth--;
           }
         case ReturnStatement(expr: final values):
           for (final value in values) {
@@ -2470,9 +2469,14 @@ final class LuaBytecodeStructuredCompiler {
           visitNode(value);
         case TableEntryLiteral(expr: final value):
           visitNode(value);
-        case AssignmentIndexAccessExpr(target: final table, index: final index):
+        case AssignmentIndexAccessExpr(
+          target: final table,
+          index: final index,
+          :final value,
+        ):
           visitNode(table, parent: node, assignmentTarget: assignmentTarget);
           visitNode(index);
+          visitNode(value);
         case Break() ||
             Goto() ||
             Label() ||
@@ -2483,11 +2487,8 @@ final class LuaBytecodeStructuredCompiler {
             VarArg() ||
             FunctionName():
           return;
-        case final other:
-          throw UnsupportedError(
-            'lua_bytecode emitter cannot analyze vararg usage in '
-            '${other.runtimeType}',
-          );
+        default:
+          needsTable = true;
       }
     }
 

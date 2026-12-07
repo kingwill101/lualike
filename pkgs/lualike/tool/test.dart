@@ -54,6 +54,15 @@ final testFiles = [
 /// Console instance for colored output
 Console console = Console();
 
+Future<String> _readLuaSource(File file) async {
+  final bytes = await file.readAsBytes();
+  try {
+    return utf8.decode(bytes);
+  } on FormatException {
+    return latin1.decode(bytes);
+  }
+}
+
 /// Test result class to store information about each test run
 class TestResult {
   final String fileName;
@@ -423,7 +432,7 @@ Future<List<TestResult>> runTests({
     final initParts = <String>[];
     initParts.add(port ? '_port = true' : '_port = false');
     initParts.add(soft ? '_soft = true' : '_soft = false');
-    if (!nativeRt && !nativeBytecode) {
+    if (!nativeRt) {
       initParts.add("package.path = 'luascripts/test/?.lua;' .. package.path");
     }
     final initCode = initParts.join('; ');
@@ -482,13 +491,15 @@ Future<List<TestResult>> runTests({
       if (nativeBytecode) {
         final ioTimer = Stopwatch()..start();
         final testSource =
-            inlineCode ?? latin1.decode(await File(targetPath!).readAsBytes());
+            inlineCode ?? await _readLuaSource(File(targetPath!));
         final source = '$initCode; $testSource';
         phases['read source'] = ioTimer.elapsed;
         final chunk = CompilePipeline(
           onPhase: (name, duration) => phases[name] = duration,
-          config: CompilePipelineConfig.luaBytecodeOptimized(),
-        ).compileSource(source, chunkName: '=$file');
+          config: CompilePipelineConfig.luaBytecodeOptimized(
+            preserveStringIdentity: true,
+          ),
+        ).compileSource(source, chunkName: targetPath ?? '=$file');
         ioTimer.reset();
         chunkDirectory = await Directory.systemTemp.createTemp(
           'lualike-bytecode-',

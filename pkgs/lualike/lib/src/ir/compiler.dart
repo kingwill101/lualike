@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:lualike/src/ast.dart';
 import 'package:lualike/src/compile/fold_result.dart';
+import 'package:lualike/src/lua_bytecode/emitter.dart'
+    show LuaBytecodeStructuredCompiler;
 import 'package:lualike/src/lua_bytecode/instruction.dart';
 
 import 'chunk_builder.dart';
@@ -27,6 +29,9 @@ class LualikeIrCompiler {
   /// but produces tighter bytecode for the bytecode VM.
   final bool enableLoopUnrolling;
 
+  /// Emit Lua bytecode's register-keyed GETVARG for read-only named varargs.
+  final bool useHiddenVarargAccess;
+
   /// Whether compilation must preserve source-level debug frame semantics.
   ///
   /// Loop unrolling currently duplicates lexical scopes, so it is only safe
@@ -36,6 +41,7 @@ class LualikeIrCompiler {
   LualikeIrCompiler({
     this.foldingResult,
     this.enableLoopUnrolling = false,
+    this.useHiddenVarargAccess = false,
     this.preserveDebug = true,
   });
 
@@ -53,6 +59,7 @@ class LualikeIrCompiler {
       isVararg: true,
       foldingResult: foldingResult,
       enableLoopUnrolling: enableLoopUnrolling,
+      useHiddenVarargAccess: useHiddenVarargAccess,
       preserveDebug: preserveDebug,
     );
 
@@ -155,11 +162,11 @@ class _PrototypeContext {
     this.isVararg = false,
     this.foldingResult,
     this.enableLoopUnrolling = false,
+    this.useHiddenVarargAccess = false,
     this.preserveDebug = true,
   }) : emitter = LualikeIrEmitter(builder),
        _localScopes = <Map<String, int>>[<String, int>{}],
        _globalBindingScopes = <Set<String>>[<String>{}],
-       _wildcardGlobalScopes = <bool>[false],
        _localDebugScopes = <List<_ActiveLocalDebug>>[<_ActiveLocalDebug>[]],
        _toBeClosedScopes = <List<int>>[<int>[]],
        _nextRegister = parameterNames.length,
@@ -180,6 +187,7 @@ class _PrototypeContext {
   final LualikeIrEmitter emitter;
   final _PrototypeContext? parent;
   final bool isVararg;
+  final bool useHiddenVarargAccess;
 
   /// Optional constant folding result.
   final ConstantFoldingResult? foldingResult;
@@ -194,9 +202,10 @@ class _PrototypeContext {
   int _maxRegister;
   final List<Map<String, int>> _localScopes;
   final List<Set<String>> _globalBindingScopes;
-  final List<bool> _wildcardGlobalScopes;
   final List<List<_ActiveLocalDebug>> _localDebugScopes;
   final List<List<int>> _toBeClosedScopes;
+  final List<int?> _firstCapturedLocal = [null];
+  String? _virtualVarargName;
   final List<int> _activeImplicitToBeClosedRegisters = <int>[];
   final Map<String, int> _upvalues = <String, int>{};
   final List<Map<String, int>> _labelScopes = <Map<String, int>>[
@@ -213,7 +222,7 @@ class _PrototypeContext {
       if (reg != null) {
         return _CurrentFunctionBinding.local(reg);
       }
-      if (_wildcardGlobalScopes[i] || _globalBindingScopes[i].contains(name)) {
+      if (_globalBindingScopes[i].contains(name)) {
         return const _CurrentFunctionBinding.global();
       }
     }
@@ -244,9 +253,9 @@ class _PrototypeContext {
   void _pushLocalScope() {
     _localScopes.add(<String, int>{});
     _globalBindingScopes.add(<String>{});
-    _wildcardGlobalScopes.add(false);
     _localDebugScopes.add(<_ActiveLocalDebug>[]);
     _toBeClosedScopes.add(<int>[]);
+    _firstCapturedLocal.add(null);
     _labelScopes.add(<String, int>{});
     _scopeIdStack.add(_nextScopeId++);
   }
@@ -270,9 +279,9 @@ class _PrototypeContext {
       );
     }
     _toBeClosedScopes.removeLast();
+    _firstCapturedLocal.removeLast();
     _localScopes.removeLast();
     _globalBindingScopes.removeLast();
-    _wildcardGlobalScopes.removeLast();
     _labelScopes.removeLast();
     _scopeIdStack.removeLast();
   }
@@ -315,10 +324,6 @@ class _PrototypeContext {
     _globalBindingScopes.last.add(name);
   }
 
-  void _declareWildcardGlobalBinding() {
-    _wildcardGlobalScopes[_wildcardGlobalScopes.length - 1] = true;
-  }
-
   bool _resolvesCurrentFunctionBindingAsGlobal(String name) {
     return _resolveCurrentFunctionBinding(name).isGlobal;
   }
@@ -328,7 +333,7 @@ class _PrototypeContext {
   }
 
   int? _lowestToBeClosedRegisterForScope(int scopeIndex) {
-    int? minReg;
+    int? minReg = _firstCapturedLocal[scopeIndex];
     for (final reg in _toBeClosedScopes[scopeIndex]) {
       if (minReg == null || reg < minReg) {
         minReg = reg;
@@ -450,11 +455,8 @@ class _PrototypeContext {
   }
 
   int? _resolveUpvalueIndex(String name) {
-    // The root environment is represented by prototype metadata and accessed
-    // directly by GETTABUP/SETTABUP. Treating it as a captured lookup here
-    // would materialize _ENV into a register for every global access.
     if (name == '_ENV' && parent == null) {
-      return null;
+      return 0;
     }
     final existing = _upvalues[name];
     if (existing != null) {
@@ -478,6 +480,13 @@ class _PrototypeContext {
   _UpvalueReference? _ensureUpvalueForChild(String name) {
     final localRegister = _lookupLocal(name);
     if (localRegister != null) {
+      final scope = _localScopes.lastIndexWhere(
+        (s) => s[name] == localRegister,
+      );
+      final first = _firstCapturedLocal[scope];
+      if (first == null || localRegister < first) {
+        _firstCapturedLocal[scope] = localRegister;
+      }
       return _UpvalueReference(inStack: true, index: localRegister);
     }
 
@@ -650,137 +659,53 @@ class _PrototypeContext {
       return;
     }
 
-    final valueRegs = <int>[];
-    var capturesAll = false;
+    // Contiguous local reads already form a complete fixed return window.
+    int? firstLocal;
+    for (var i = 0; i < node.expr.length; i++) {
+      final expr = node.expr[i];
+      if (expr is! Identifier) break;
+      final register = _resolveCurrentFunctionBinding(expr.name).register;
+      if (register == null) break;
+      firstLocal ??= register;
+      if (register != firstLocal + i) break;
+      if (i == node.expr.length - 1) {
+        emitter.emitABC(
+          opcode: LualikeIrOpcode.ret,
+          a: firstLocal,
+          b: node.expr.length + 1,
+          c: 0,
+        );
+        return;
+      }
+    }
+
+    // Evaluate the fixed prefix before the final expression can change a local
+    // or produce open results. RETURN B=0 must immediately follow that producer.
+    final base = _allocateRegister();
+    var open = false;
 
     for (var i = 0; i < node.expr.length; i++) {
       final expr = node.expr[i];
       final isLast = i == node.expr.length - 1;
 
-      if (!isLast) {
-        // Simple identifier reads: use the local's register directly.
-        // _emitExpression would allocate a temp + MOVE, which is harmless
-        // but wasteful when we're about to return from these registers.
-        if (expr is Identifier) {
-          final binding = _resolveCurrentFunctionBinding(expr.name);
-          final localReg = binding.register;
-          if (localReg != null) {
-            valueRegs.add(localReg);
-            continue;
-          }
-        }
-        final reg = _emitExpression(expr);
-        valueRegs.add(reg);
-        continue;
-      }
-
-      if (expr is FunctionCall) {
-        final call = _emitFunctionCall(expr, captureAll: true);
-        valueRegs.add(call.base);
-        capturesAll = true;
-        continue;
-      }
-
-      if (expr is MethodCall) {
-        final call = _emitMethodCall(expr, captureAll: true);
-        valueRegs.add(call.base);
-        capturesAll = true;
-        continue;
-      }
-
-      if (expr is VarArg) {
-        final reg = _emitVarArg(resultCount: 0);
-        valueRegs.add(reg);
-        capturesAll = true;
-        continue;
-      }
-
-      // Last expression: also use local register directly for simple reads.
-      if (expr is Identifier) {
-        final binding = _resolveCurrentFunctionBinding(expr.name);
-        final localReg = binding.register;
-        if (localReg != null) {
-          valueRegs.add(localReg);
-          continue;
-        }
-      }
-      final reg = _emitExpression(expr);
-      valueRegs.add(reg);
-    }
-
-    // Open-result last expression (`f()` / `...`): fixed prefix values must
-    // sit in consecutive registers immediately before the open window so
-    // `RETURN A, 0` yields a contiguous multi-return list. Evaluating
-    // `return a, b, rawget(...)` into scattered regs and returning from the
-    // first reg was leaking holes (and leftover stack values) into results.
-    if (capturesAll) {
-      final openBase = valueRegs.last;
-      final fixedCount = valueRegs.length - 1;
-      final returnBase = openBase - fixedCount;
-      if (returnBase < 0) {
-        throw StateError(
-          'IR return packing: open base $openBase cannot hold '
-          '$fixedCount fixed results',
-        );
-      }
-      // Move high indices first so we do not clobber still-needed sources.
-      for (var i = fixedCount - 1; i >= 0; i--) {
-        final sourceReg = valueRegs[i];
-        final targetReg = returnBase + i;
-        if (sourceReg == targetReg) {
-          continue;
-        }
-        emitter.emitABC(
-          opcode: LualikeIrOpcode.move,
-          a: targetReg,
-          b: sourceReg,
-          c: 0,
-        );
-      }
-      emitter.emitABC(opcode: LualikeIrOpcode.ret, a: returnBase, b: 0, c: 0);
-      return;
-    }
-
-    final valueCount = valueRegs.length;
-
-    // Fast path: when all result values sit in a contiguous block of
-    // registers (e.g. computed by sequential arithmetic ops), return
-    // directly from that block instead of MOVing everything to a fresh
-    // base.  luac55 always uses this form.
-    bool isContiguous(List<int> regs) {
-      if (regs.isEmpty) return false;
-      for (var i = 1; i < regs.length; i++) {
-        if (regs[i] != regs[i - 1] + 1) return false;
-      }
-      return true;
-    }
-
-    final packedBase = isContiguous(valueRegs)
-        ? valueRegs.first
-        : _allocateRegister();
-
-    if (!isContiguous(valueRegs)) {
-      if (valueCount > 1) {
-        _ensureRegister(packedBase + valueCount - 1);
-      }
-      for (var i = 0; i < valueCount; i++) {
-        final sourceReg = valueRegs[i];
-        final targetReg = packedBase + i;
-        if (sourceReg == targetReg) {
-          continue;
-        }
-        emitter.emitABC(
-          opcode: LualikeIrOpcode.move,
-          a: targetReg,
-          b: sourceReg,
-          c: 0,
-        );
+      final slot = _ensureRegister(base + i);
+      if (isLast && expr is FunctionCall) {
+        _emitFunctionCall(expr, captureAll: true, baseRegister: slot);
+        open = true;
+      } else if (isLast && expr is MethodCall) {
+        _emitMethodCall(expr, captureAll: true, baseRegister: slot);
+        open = true;
+      } else if (isLast && expr is VarArg) {
+        _emitVarArg(target: slot, resultCount: 0);
+        open = true;
+      } else {
+        _emitExpression(expr, target: slot);
       }
     }
     emitter.emitABC(
       opcode: LualikeIrOpcode.ret,
-      a: packedBase,
-      b: valueCount + 1,
+      a: base,
+      b: open ? 0 : node.expr.length + 1,
       c: 0,
     );
   }
@@ -1181,13 +1106,6 @@ class _PrototypeContext {
       );
     }
 
-    // Lowered bytecode currently mishandles direct `<close>` bindings that
-    // occupy register 0. Keep the first closable local off register 0 so IR
-    // execution continues to route through the shared bytecode VM.
-    if (closableIndices.isNotEmpty && _nextRegister == 0) {
-      _allocateRegister();
-    }
-
     final targets = <({String name, int register})>[];
     for (final identifier in node.names) {
       final register = _allocateRegister();
@@ -1243,9 +1161,8 @@ class _PrototypeContext {
   void _emitGlobalDeclaration(GlobalDeclaration node) {
     _trackSource(node);
     if (node.isWildcard || node.names.isEmpty) {
-      if (node.isWildcard) {
-        _declareWildcardGlobalBinding();
-      }
+      // `global *` permits undeclared globals; it does not shadow locals or
+      // upvalues. Unbound names already fall back to _ENV.
       return;
     }
 
@@ -1364,37 +1281,13 @@ class _PrototypeContext {
       return reg;
     }
 
-    if (value is int) {
-      _emitNumericConstant(reg, value);
-      return reg;
-    }
-
-    if (value is double) {
+    if (value is num) {
       _emitNumericConstant(reg, value);
       return reg;
     }
 
     if (value is BigInt) {
-      final intValue = value.toInt();
-      if (_fitsSignedImmediate(intValue)) {
-        emitter.emitAsBx(opcode: LualikeIrOpcode.loadI, a: reg, sBx: intValue);
-        return reg;
-      }
-      final constant = IntegerConstant(intValue);
-      final index = builder.addConstant(constant);
-      emitter.emitABx(opcode: LualikeIrOpcode.loadK, a: reg, bx: index);
-      return reg;
-    }
-
-    if (value is num) {
-      final intValue = value.toInt();
-      if (_fitsSignedImmediate(intValue)) {
-        emitter.emitAsBx(opcode: LualikeIrOpcode.loadI, a: reg, sBx: intValue);
-        return reg;
-      }
-      final constant = NumberConstant(value.toDouble());
-      final index = builder.addConstant(constant);
-      emitter.emitABx(opcode: LualikeIrOpcode.loadK, a: reg, bx: index);
+      _emitNumericConstant(reg, value.toInt());
       return reg;
     }
 
@@ -1757,11 +1650,9 @@ class _PrototypeContext {
     }
 
     if (localReg != null) {
-      // Pass the local register as target so _emitBinaryExpression (and
-      // other expression forms) can write directly into it.  For a simple
-      // `sum = sum + i` this eliminates three MOVEs that would otherwise
-      // copy operands to temps and copy the result back.
-      final valueReg = _emitExpression(valueNode, target: localReg);
+      // Keep the old binding visible through evaluation of the entire RHS
+      // (e.g. n = a[n].next, or an expression calling a closure over n).
+      final valueReg = _emitExpression(valueNode);
       if (valueReg != localReg) {
         emitter.emitABC(
           opcode: LualikeIrOpcode.move,
@@ -1820,8 +1711,10 @@ class _PrototypeContext {
   }
 
   int? _emitEnvFieldRead(String name, {int? target}) {
-    final dest = _materializeRegister(target);
     final localEnvReg = _lookupLocal('_ENV');
+    // Ordinary root globals already have the single-instruction GETTABUP path.
+    if (localEnvReg == null && parent == null) return null;
+    final dest = _materializeRegister(target);
     final upvalueEnvIndex = localEnvReg == null
         ? _resolveUpvalueIndex('_ENV')
         : null;
@@ -1855,6 +1748,7 @@ class _PrototypeContext {
 
   bool _emitEnvFieldWrite(String name, int valueReg) {
     final localEnvReg = _lookupLocal('_ENV');
+    if (localEnvReg == null && parent == null) return false;
     final upvalueEnvIndex = localEnvReg == null
         ? _resolveUpvalueIndex('_ENV')
         : null;
@@ -2117,6 +2011,15 @@ class _PrototypeContext {
     final bodyStart = _currentInstructionIndex;
 
     _pushLocalScope();
+    for (var reg = base; reg < stepReg; reg++) {
+      _localDebugScopes.last.add(
+        _ActiveLocalDebug(
+          name: '(for state)',
+          register: reg,
+          startPc: bodyStart,
+        ),
+      );
+    }
     _declareLocal(node.varName.name, stepReg);
     _emitBlock(node.body, useNewScope: false);
     _popLocalScope();
@@ -2264,7 +2167,9 @@ class _PrototypeContext {
       emitter.emitAsBx(opcode: LualikeIrOpcode.loadI, a: reg, sBx: value);
       return;
     }
-    if (value is double) {
+    if (value is double &&
+        value.isFinite &&
+        !(value == 0 && value.isNegative)) {
       final intValue = value.toInt();
       if (value == intValue.toDouble() && _fitsSignedImmediate(intValue)) {
         emitter.emitAsBx(opcode: LualikeIrOpcode.loadF, a: reg, sBx: intValue);
@@ -2339,6 +2244,15 @@ class _PrototypeContext {
     _activeImplicitToBeClosedRegisters.add(base + 2);
     try {
       _pushLocalScope();
+      for (var reg = base; reg < base + 3; reg++) {
+        _localDebugScopes.last.add(
+          _ActiveLocalDebug(
+            name: '(for state)',
+            register: reg,
+            startPc: bodyStart,
+          ),
+        );
+      }
       for (var i = 0; i < node.names.length; i++) {
         _declareLocal(node.names[i].name, loopVarRegs[i]);
       }
@@ -2431,6 +2345,7 @@ class _PrototypeContext {
     };
     final prototypeIndex = _compileFunctionBody(
       node.body,
+      definition: node,
       debugName: debugName,
       debugNameWhat: debugNameWhat,
       declaredGlobals: declaresSimpleGlobal ? <String>{simpleName} : const {},
@@ -2566,6 +2481,7 @@ class _PrototypeContext {
     _declareLocal(node.name.name, register);
     final prototypeIndex = _compileFunctionBody(
       node.funcBody,
+      definition: node,
       debugName: node.name.name,
       debugNameWhat: 'local',
     );
@@ -2578,6 +2494,7 @@ class _PrototypeContext {
 
   int _compileFunctionBody(
     FunctionBody body, {
+    required AstNode definition,
     String? debugName,
     String debugNameWhat = '',
     Set<String> declaredGlobals = const <String>{},
@@ -2594,11 +2511,20 @@ class _PrototypeContext {
     }
 
     final childBuilder = builder.createChild();
+    if (definition.span case final span?) {
+      childBuilder.builder.lineDefined =
+          definition is LocalFunctionDef && definition.functionLine != null
+          ? definition.functionLine!
+          : span.start.line + 1;
+      childBuilder.builder.lastLineDefined =
+          body.closingLine ?? span.end.line + 1;
+    }
     childBuilder.builder.preferredDebugName = debugName;
     childBuilder.builder.preferredDebugNameWhat = debugNameWhat;
     final childContext = _PrototypeContext(
       childBuilder.builder,
       parent: this,
+      useHiddenVarargAccess: useHiddenVarargAccess,
       parameterNames: positionalParams,
       isVararg: body.isVararg,
       foldingResult: foldingResult,
@@ -2611,7 +2537,17 @@ class _PrototypeContext {
     if (body.varargName case final Identifier varargName) {
       final register = childContext._allocateRegister();
       childContext._declareLocal(varargName.name, register);
-      childBuilder.builder.namedVarargRegister = register;
+      if (!useHiddenVarargAccess ||
+          LuaBytecodeStructuredCompiler.needsMaterializedVarargTable(body)) {
+        childBuilder.builder.namedVarargRegister = register;
+      } else {
+        childContext._virtualVarargName = varargName.name;
+      }
+    } else if (body.isVararg) {
+      childContext._declareLocal(
+        '(vararg table)',
+        childContext._allocateRegister(),
+      );
     }
 
     final bodyTerminates = childContext._emitBlock(
@@ -2649,6 +2585,7 @@ class _PrototypeContext {
     }
     final prototypeIndex = _compileFunctionBody(
       node.funcBody,
+      definition: node,
       debugName: debugName,
       debugNameWhat: debugNameWhat,
     );
@@ -2717,6 +2654,9 @@ class _PrototypeContext {
       if (emitStatement(statement)) {
         returned = true;
       }
+      // Expression temporaries never survive a statement. Leaving gaps before
+      // the next local also breaks the implicit local slots in serialized Lua.
+      _releaseDownTo(_firstFreeRegister());
     }
     if (useNewScope) {
       _popLocalScope();
@@ -3140,7 +3080,8 @@ class _PrototypeContext {
     // handler still creates temp copies for multi-expression sequences
     // (return a+b, a-1) so expression evaluation won't trample shared
     // variable registers.
-    final canWriteDirectlyToTarget = !isComparison && target != null;
+    final canWriteDirectlyToTarget =
+        !isComparison && target != null && !_isRegisterOccupiedByLocal(target);
 
     final leftReg = isComparison
         ? _emitExpression(node.left)
@@ -3543,15 +3484,17 @@ class _PrototypeContext {
       throw StateError('Concatenation requires at least one operand.');
     }
 
-    final tempRegs = <int>[];
-    for (final operand in operands) {
-      final reg = _allocateRegister();
-      _emitExpression(operand, target: reg);
-      tempRegs.add(reg);
+    final baseReg =
+        target != null &&
+            target == _nextRegister - 1 &&
+            !_isRegisterOccupiedByLocal(target)
+        ? target
+        : _allocateRegister();
+    final lastReg = baseReg + operands.length - 1;
+    for (var i = 0; i < operands.length; i++) {
+      final slot = _ensureRegister(baseReg + i);
+      _emitExpression(operands[i], target: slot);
     }
-
-    final baseReg = tempRegs.first;
-    final lastReg = tempRegs.last;
     emitter.emitABC(
       opcode: LualikeIrOpcode.concat,
       a: baseReg,
@@ -3559,11 +3502,8 @@ class _PrototypeContext {
       c: lastReg,
     );
 
-    for (var i = tempRegs.length - 1; i >= 1; i--) {
-      _releaseRegister(tempRegs[i]);
-    }
-
-    final resultReg = tempRegs.first;
+    _releaseDownTo(baseReg + 1);
+    final resultReg = baseReg;
     if (target != null && resultReg != target) {
       emitter.emitABC(
         opcode: LualikeIrOpcode.move,
@@ -3757,7 +3697,32 @@ class _PrototypeContext {
     return builder.addConstant(constant);
   }
 
+  bool _isVirtualVararg(AstNode table) {
+    while (table is GroupedExpression) {
+      table = table.expr;
+    }
+    return table is Identifier &&
+        table.name == _virtualVarargName &&
+        _resolveCurrentFunctionBinding(table.name).register ==
+            builder.paramCount;
+  }
+
   int _emitTableFieldAccess(TableFieldAccess node, {int? target}) {
+    if (_isVirtualVararg(node.table)) {
+      final reg = _materializeRegister(target);
+      emitter.emitABx(
+        opcode: LualikeIrOpcode.loadK,
+        a: reg,
+        bx: _ensureConstantIndex(node.fieldName.name),
+      );
+      emitter.emitABC(
+        opcode: LualikeIrOpcode.getVarArg,
+        a: reg,
+        b: builder.paramCount,
+        c: reg,
+      );
+      return reg;
+    }
     final tableReg = _emitExpression(node.table, target: target);
     final fieldIndex = _ensureConstantIndex(node.fieldName.name);
     emitter.emitABC(
@@ -3774,6 +3739,17 @@ class _PrototypeContext {
     AstNode indexNode, {
     int? target,
   }) {
+    if (_isVirtualVararg(tableNode)) {
+      final reg = _materializeRegister(target);
+      final key = _emitExpression(indexNode, target: reg);
+      emitter.emitABC(
+        opcode: LualikeIrOpcode.getVarArg,
+        a: reg,
+        b: builder.paramCount,
+        c: key,
+      );
+      return reg;
+    }
     final tableReg = _emitExpression(tableNode, target: target);
     final numericIndex = _numericLiteralValue(indexNode);
     if (numericIndex is int && _fitsInlineTableIntegerIndex(numericIndex)) {
@@ -3817,7 +3793,17 @@ class _PrototypeContext {
     // An explicit return in one branch does not terminate the other paths.
     // Use the whole body's control-flow result, not whether any return exists.
     if (!bodyTerminates) {
+      if (parent != null && builder.lastLineDefined > 0) {
+        emitter.currentLine = builder.lastLineDefined;
+      }
       _emitCloseForActiveToBeClosed(clear: true);
+      emitter.emitABC(opcode: LualikeIrOpcode.return0, a: 0, b: 0, c: 0);
+    } else if (parent != null &&
+        preserveDebug &&
+        builder.lastLineDefined > (emitter.currentLine ?? 0)) {
+      // Lua lists the function's `end` in activelines even when an explicit
+      // return makes its implicit epilogue unreachable.
+      emitter.currentLine = builder.lastLineDefined;
       emitter.emitABC(opcode: LualikeIrOpcode.return0, a: 0, b: 0, c: 0);
     }
 
@@ -4126,8 +4112,9 @@ class _PrototypeContext {
   }
 
   void _releaseDownTo(int nextRegister) {
-    while (_nextRegister > nextRegister) {
-      _releaseRegister(_nextRegister - 1);
+    final floor = _firstFreeRegister();
+    if (_nextRegister > nextRegister && _nextRegister > floor) {
+      _nextRegister = nextRegister > floor ? nextRegister : floor;
     }
   }
 

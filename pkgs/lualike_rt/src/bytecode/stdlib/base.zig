@@ -1,8 +1,20 @@
 //! Base library for the typed bytecode VM.
 const std = @import("std");
+const builtin = @import("builtin");
 const stdin_wire = @import("../../testing/tripwire.zig").module(enum { reserve }, error{OutOfMemory});
-const files = @import("files.zig");
 const shared = @import("../../shared/base_operations.zig");
+const platform = if (builtin.os.tag == .freestanding)
+    @import("portable_stdio.zig")
+else
+    @import("platform_io.zig");
+
+fn chunkBody(bytes: []const u8) []const u8 {
+    const body = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    if (body.len == 0 or body[0] != '#') return body;
+    const newline = std.mem.indexOfScalar(u8, body, '\n') orelse return "";
+    if (std.mem.startsWith(u8, body[newline + 1 ..], "\x1b")) return body[newline + 1 ..];
+    return body[newline..];
+}
 
 pub fn Library(comptime Core: type) type {
     return struct {
@@ -362,7 +374,7 @@ pub fn Library(comptime Core: type) type {
                     if (value != .string or value.string.len > count) return error.InvalidHostResult;
                     @memcpy(dest[0..value.string.len], value.string);
                     break :blk value.string.len;
-                } else try @import("platform_io.zig").readStdin(dest);
+                } else try platform.readStdin(dest);
                 if (n == 0) break;
                 if (n > limit - input.items.len) return error.FileTooLarge;
                 input.items.len += n;
@@ -377,10 +389,10 @@ pub fn Library(comptime Core: type) type {
             const bytes = if (path) |filename| blk: {
                 const virtual = ctx.environment.readHostFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err|
                     return loadError(ctx, err);
-                const resolved = virtual orelse if (ctx.environment.provides(.module_file)) null else files.readFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err| return loadError(ctx, err);
+                const resolved: ?[]u8 = virtual orelse if (ctx.environment.provides(.module_file)) null else if (comptime builtin.os.tag == .freestanding) null else @import("files.zig").readFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err| return loadError(ctx, err);
                 break :blk resolved orelse return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "cannot open {s}", .{filename}));
             } else readStdin(ctx, Core.max_chunk_bytes) catch |err| return loadError(ctx, err);
-            const source = files.chunkBody(bytes);
+            const source = chunkBody(bytes);
             const binary = source.len != 0 and source[0] == 0x1b;
             if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
                 return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "attempt to load a {s} chunk (mode is '{s}')", .{ if (binary) "binary" else "text", mode }));

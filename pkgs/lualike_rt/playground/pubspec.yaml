@@ -1,0 +1,16 @@
+name: lualike_rt_playground
+description: Browser playground for the lualike Zig bytecode runtime.
+publish_to: none
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  lualike:
+    path: ../../lualike
+  lualike_rt:
+    path: ..
+  web: ^1.1.1
+
+dev_dependencies:
+  build_web_compilers: ^4.4.19

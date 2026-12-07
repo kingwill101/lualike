@@ -17,20 +17,26 @@ const Prototype = @import("vm.zig").Prototype;
 const max_items = @import("limits.zig").max_items;
 const metamethodEvent = opcodes.metamethodEvent;
 
+pub const UnsupportedInstruction = struct { pc: usize, opcode: u32, word: u32 };
+
 pub fn validateTree(allocator: std.mem.Allocator, proto: Prototype, depth: usize) !void {
+    return validateDiagnosed(allocator, proto, depth, null);
+}
+
+pub fn validateDiagnosed(allocator: std.mem.Allocator, proto: Prototype, depth: usize, failure: ?*UnsupportedInstruction) !void {
     if (depth > 200 or proto.child_count != proto.children.len or proto.upvalue_count != proto.upvalues.len)
         return error.InvalidPrototype;
-    try validateInstructions(allocator, proto);
+    try validateInstructions(allocator, proto, failure);
     for (proto.children) |child| {
         for (child.upvalues) |descriptor| {
             const limit = if (descriptor.in_stack) proto.max_stack else proto.upvalue_count;
             if (descriptor.index >= limit) return error.InvalidUpvalue;
         }
-        try validateTree(allocator, child, depth + 1);
+        try validateDiagnosed(allocator, child, depth + 1, failure);
     }
 }
 
-fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
+fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype, failure: ?*UnsupportedInstruction) !void {
     if (proto.max_stack == 0 or proto.max_stack > 255 or proto.parameter_count > proto.max_stack or
         proto.upvalue_count > 255 or proto.code.len == 0 or proto.code.len > max_items)
         return error.InvalidPrototype;
@@ -101,6 +107,11 @@ fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
             opcodes.err_nnil => {
                 if (a >= proto.max_stack) return error.InvalidRegister;
                 if (word >> 15 > proto.constants.len) return error.InvalidConstant;
+            },
+            opcodes.check_global => {
+                if (a >= proto.max_stack) return error.InvalidRegister;
+                const index = word >> 15;
+                if (index >= proto.constants.len or proto.constants[index] != .string) return error.InvalidGlobalName;
             },
             opcodes.call, opcodes.tail_call => {
                 if (a >= proto.max_stack or (b != 0 and a + b > proto.max_stack)) return error.InvalidRegister;
@@ -226,7 +237,10 @@ fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
                     return error.InvalidRegister;
                 }
             },
-            else => return error.UnsupportedOpcode,
+            else => {
+                if (failure) |detail| detail.* = .{ .pc = pc, .opcode = op, .word = word };
+                return error.UnsupportedOpcode;
+            },
         }
     }
     // No branch may land in an EXTRAARG or arithmetic companion word. Check all
@@ -353,4 +367,13 @@ test "validation distinguishes register and constant operands in SETTABLE" {
     try validateTree(std.testing.allocator, proto, 0);
     code[0] = opcodes.set_table | (2 << 24);
     try std.testing.expectError(error.InvalidRegister, validateTree(std.testing.allocator, proto, 0));
+}
+
+test "unsupported instruction details identify the rejected PC" {
+    var code = [_]u32{ opcodes.load_i, 127 };
+    const proto: Prototype = .{ .code = &code, .constants = &.{}, .max_stack = 1, .parameter_count = 0, .flags = 0, .upvalue_count = 0, .child_count = 0 };
+    var failure: UnsupportedInstruction = undefined;
+    try std.testing.expectError(error.UnsupportedOpcode, validateDiagnosed(std.testing.allocator, proto, 0, &failure));
+    try std.testing.expectEqual(1, failure.pc);
+    try std.testing.expectEqual(127, failure.opcode);
 }

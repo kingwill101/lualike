@@ -2,6 +2,10 @@
 library;
 
 import 'package:lualike/src/interop.dart';
+import 'package:lualike/src/environment.dart';
+import 'package:lualike/src/ir/compiler.dart';
+import 'package:lualike/src/ir/vm.dart';
+import 'package:lualike/src/parse.dart';
 import 'package:lualike/src/ir/runtime.dart';
 import 'package:lualike/src/lua_string.dart';
 import 'package:lualike/src/value.dart';
@@ -22,6 +26,21 @@ Object? _unwrapResult(Object? value) {
 
 void main() {
   group('IR const locals', () {
+    test(
+      'standalone VM releases expired const slots and binds root _ENV',
+      () async {
+        final env = Environment()..define('_ENV', 17);
+        final vm = LualikeIrVm(environment: env);
+        final chunk = LualikeIrCompiler().compile(
+          parse('''
+do local x <const> = true end
+local y = false
+return y, _ENV
+'''),
+        );
+        expect(_unwrapResult(await vm.execute(chunk)), [false, 17]);
+      },
+    );
     test('initialises const locals and returns their values', () async {
       const source = '''
 local a <const>, b <const> = 1, 2

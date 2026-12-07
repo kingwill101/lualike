@@ -3,9 +3,20 @@ const std = @import("std");
 const Constant = @import("vm.zig").Constant;
 const opcodes = @import("opcodes.zig");
 
-// Match Lua's luai_numpow/libm behavior at overflow and underflow boundaries.
-// This native runtime already links libc; a Wasm host needs the same contract.
-extern "c" fn pow(f64, f64) f64;
+fn power(left: f64, right: f64) f64 {
+    const result = std.math.pow(f64, left, right);
+    if (std.math.isNan(result) or !std.math.isFinite(left) or !std.math.isFinite(right) or left == 0)
+        return result;
+
+    // Zig's portable implementation can preserve a very large finite
+    // intermediate where Lua/libm has already overflowed. Detect that
+    // boundary without calling a platform math library.
+    const logarithm = @log(@abs(left)) * right;
+    if (logarithm <= @log(std.math.floatMax(f64))) return result;
+    const negative = left < 0 and @trunc(right) == right and
+        @mod(@abs(right), 2) == 1;
+    return if (negative) -std.math.inf(f64) else std.math.inf(f64);
+}
 
 pub fn bitwiseInteger(value: Constant) !i64 {
     return switch (value) {
@@ -180,7 +191,7 @@ pub fn floatArithmetic(op: u32, left: f64, right: f64) f64 {
         opcodes.sub, opcodes.sub_k => left - right,
         opcodes.mul, opcodes.mul_k => left * right,
         opcodes.mod, opcodes.mod_k => luaFloatMod(left, right),
-        opcodes.pow, opcodes.pow_k => pow(left, right),
+        opcodes.pow, opcodes.pow_k => power(left, right),
         opcodes.div, opcodes.div_k => left / right,
         opcodes.idiv, opcodes.idiv_k => @floor(left / right),
         else => unreachable,
@@ -265,6 +276,7 @@ test "integer arithmetic wraps at signed 64-bit boundaries" {
 }
 
 test "mixed power matches upstream libm overflow" {
+    try std.testing.expect(std.math.isNan(floatArithmetic(opcodes.pow, -1e100, 3.5)));
     try std.testing.expectEqual(
         std.math.inf(f64),
         floatArithmetic(opcodes.pow, 1.0000000000000002, @floatFromInt(@as(i64, 3196577161301000000))),

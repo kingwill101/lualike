@@ -12,6 +12,11 @@ fn streamPointer(stream: anytype) ?*anyopaque {
     return @ptrCast(if (@typeInfo(@TypeOf(stream)) == .@"fn") stream() else stream);
 }
 
+/// Numeric identity stored in portable userdata for a borrowed native file.
+pub fn fileIdentity(file: std.Io.File) u64 {
+    return if (builtin.os.tag == .windows) @intFromPtr(file.handle) else @intCast(file.handle);
+}
+
 pub fn standardStream(fd: c_int) ?*anyopaque {
     if (builtin.os.tag == .windows) {
         if (fd < 0 or fd > 2) return null;

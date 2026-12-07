@@ -142,6 +142,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             } else if (self.output) |sink| {
                 try sink.write(sink.context, bytes);
             } else {
+                if (comptime @import("builtin").os.tag == .freestanding)
+                    return error.MissingHost;
                 try @import("stdlib/platform_io.zig").writeStandardStream(1, bytes);
             }
         }
@@ -157,6 +159,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 try self.writeOutput(bytes);
                 if (self.provides(.stdout_flush)) try self.checkStreamReply(try self.service(.stdout_flush, &.{}));
             } else {
+                if (comptime @import("builtin").os.tag == .freestanding)
+                    return error.MissingHost;
                 try @import("stdlib/platform_io.zig").writeStandardStream(2, bytes);
             }
         }
@@ -289,7 +293,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         }
 
         /// Owns the userdata wrapper, not the borrowed process stream.
-        pub fn newFileUserdata(self: *Self, file: ?std.Io.File) !*UserdataType {
+        pub fn newFileUserdata(self: *Self, file: ?u64) !*UserdataType {
             if (self.closure_budget < @sizeOf(UserdataType)) return error.ClosureMemoryLimit;
             const allocator = self.heap();
             const userdata = try allocator.create(UserdataType);
@@ -435,7 +439,10 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
 
         /// Replaces the pending error with an environment-owned value.
         pub fn setError(self: *Self, value: Value) !void {
-            const owned = try self.ownCapture(value);
+            const owned: Value = if (value == .string)
+                .{ .string = try (try self.strings()).ownResult(value.string) }
+            else
+                value;
             self.clearError();
             self.last_error = owned;
         }

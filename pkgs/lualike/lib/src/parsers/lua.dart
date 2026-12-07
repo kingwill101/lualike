@@ -952,13 +952,18 @@ class LuaGrammarDefinition extends GrammarDefinition {
   );
 
   Parser _localFunctionDefStat() => _span(
-    (_token('local') & _token('function') & _identifier() & _funcBody()).map((
-      vals,
-    ) {
-      final name = vals[2] as Identifier;
-      final body = vals[3] as FunctionBody;
-      return LocalFunctionDef(name, body);
-    }),
+    (_token('local') & _token('function').token() & _identifier() & _funcBody())
+        .map((vals) {
+          final name = vals[2] as Identifier;
+          final body = vals[3] as FunctionBody;
+          final token = vals[1] as Token;
+          final offset = _skipLuaTrivia(token.buffer, token.start);
+          return LocalFunctionDef(
+            name,
+            body,
+            functionLine: _sourceFile.getLine(offset) + 1,
+          );
+        }),
   );
 
   Parser _functionLiteral() => _span(
@@ -990,7 +995,7 @@ class LuaGrammarDefinition extends GrammarDefinition {
               _parlist().optional() &
               _token(')') &
               _block() &
-              _token('end'))
+              _token('end').token())
           .map((vals) {
             final parResult =
                 vals[1] as Map? ??
@@ -999,11 +1004,15 @@ class LuaGrammarDefinition extends GrammarDefinition {
             final hasVararg = parResult['vararg'] as bool;
             final varargName = parResult['varargName'] as Identifier?;
             final body = vals[3] as List<AstNode>;
+            final end = vals[4] as Token;
             return FunctionBody(
               params,
               body,
               hasVararg,
               varargName: varargName,
+              closingLine:
+                  _sourceFile.getLine(_skipLuaTrivia(end.buffer, end.start)) +
+                  1,
             );
           });
 

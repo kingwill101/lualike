@@ -2401,16 +2401,27 @@ export fn rt_session_execute(handle: *anyopaque, source: [*]const u8, len: usize
 /// opcodes fail explicitly; this entry point never falls back to source parsing.
 fn bytecodePrint(context: *anyopaque, bytes: []const u8) !void {
     const state: *State = @ptrCast(@alignCast(context));
-    printBytes(state, bytes);
+    if (state.print_fn != null) {
+        const Request = struct {
+            state: *State,
+            bytes: []const u8,
+            fn invoke(raw: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                printBytes(self.state, self.bytes);
+            }
+        };
+        var request: Request = .{ .state = state, .bytes = bytes };
+        HostRun.invokeOnCaller(&request, Request.invoke);
+    } else printBytes(state, bytes);
     if (state.err != 0) return error.OutputFailed;
 }
 
 export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, len: usize) i32 {
-    return executeSessionBytecode(handle, bytes, len, false);
+    return startHostRun(handle, bytes, len, false, false, false);
 }
 
 export fn rt_session_execute_retained(handle: *anyopaque, bytes: [*]const u8, len: usize) i32 {
-    return executeSessionBytecode(handle, bytes, len, true);
+    return startHostRun(handle, bytes, len, false, true, false);
 }
 
 fn executeSessionBytecode(handle: *anyopaque, bytes: [*]const u8, len: usize, retain_complex: bool) i32 {
@@ -2438,10 +2449,23 @@ fn executeSessionBytecode(handle: *anyopaque, bytes: [*]const u8, len: usize, re
         session.setError(@errorName(err));
         return 1;
     };
-    const prepared = bytecode.prepare(arena.allocator(), proto) catch |err| {
-        session.setError(@errorName(err));
+    const validation = @import("../bytecode/validation.zig");
+    var failure: validation.UnsupportedInstruction = undefined;
+    validation.validateDiagnosed(arena.allocator(), proto, 0, &failure) catch |err| {
+        if (err == error.UnsupportedOpcode) {
+            var detail: [192]u8 = undefined;
+            const message = std.fmt.bufPrint(
+                &detail,
+                "UnsupportedOpcode opcode={d} pc={d} word=0x{x}",
+                .{ failure.opcode, failure.pc, failure.word },
+            ) catch "UnsupportedOpcode";
+            session.setError(message);
+        } else {
+            session.setError(@errorName(err));
+        }
         return 1;
     };
+    const prepared: bytecode.PreparedPrototype = .{ .root = proto };
     const strings = session.bytecode_globals.strings() catch |err| {
         session.setError(@errorName(err));
         return 1;
@@ -3339,6 +3363,7 @@ fn invokeHost(session: *RtSession, id: i64, args: []const bytecode.Constant) !by
     HostRun.invokeOnCaller(&request, Request.invoke);
     const status = if (request.result == 2) blk: {
         const run = session.run orelse return error.AsyncExecutionRequired;
+        if (!run.allow_suspend) return error.AsyncExecutionRequired;
         session.request_id = try std.math.add(i64, session.request_id, 1);
         run.waiting = true;
         run.stack.suspendRun();
@@ -3442,6 +3467,8 @@ const HostRun = struct {
     session: *RtSession,
     input: []u8,
     is_call: bool,
+    retain_complex: bool,
+    allow_suspend: bool,
     stack: Stack,
     providers: Host,
     result: i32 = 1,
@@ -3458,7 +3485,7 @@ const HostRun = struct {
 
     fn entry(raw: *anyopaque) void {
         const self: *HostRun = @ptrCast(@alignCast(raw));
-        self.result = if (self.is_call) rt_session_call(self.session, self.input.ptr, self.input.len) else executeSessionBytecode(self.session, self.input.ptr, self.input.len, true);
+        self.result = if (self.is_call) rt_session_call(self.session, self.input.ptr, self.input.len) else executeSessionBytecode(self.session, self.input.ptr, self.input.len, self.retain_complex);
     }
 
     fn invokeOnCaller(arg: *anyopaque, invoke: *const fn (*anyopaque) void) void {
@@ -3533,13 +3560,19 @@ const HostRun = struct {
 };
 
 export fn rt_session_start(handle: *anyopaque, bytes: [*]const u8, size: usize, is_call: bool) i32 {
+    return startHostRun(handle, bytes, size, is_call, true, true);
+}
+
+// Synchronous FFI calls also need a bounded VM stack: an embedder worker's
+// stack can be much smaller than the space needed for nested coroutine resumes.
+fn startHostRun(handle: *anyopaque, bytes: [*]const u8, size: usize, is_call: bool, retain_complex: bool, allow_suspend: bool) i32 {
     const session: *RtSession = @ptrCast(@alignCast(handle));
     if (session.run != null or size > bytecode.max_chunk_bytes) {
-        session.setError("invalid execution request");
+        session.setError(if (!allow_suspend and size > bytecode.max_chunk_bytes) "ChunkLimitExceeded" else "invalid execution request");
         return 1;
     }
     if (!@import("../bytecode/host_continuation.zig").supported) {
-        return if (is_call) rt_session_call(handle, bytes, size) else executeSessionBytecode(handle, bytes, size, true);
+        return if (is_call) rt_session_call(handle, bytes, size) else executeSessionBytecode(handle, bytes, size, retain_complex);
     }
     const driver = HostRun.enterDriver() catch |err| {
         session.setError(@errorName(err));
@@ -3561,7 +3594,7 @@ export fn rt_session_start(handle: *anyopaque, bytes: [*]const u8, size: usize, 
         session.setError(@errorName(err));
         return 1;
     };
-    run.* = .{ .session = session, .input = input, .is_call = is_call, .stack = stack, .providers = session.bytecode_globals.host };
+    run.* = .{ .session = session, .input = input, .is_call = is_call, .retain_complex = retain_complex, .allow_suspend = allow_suspend, .stack = stack, .providers = session.bytecode_globals.host };
     session.run = run;
     if (run.providers.virtual_file != null) session.bytecode_globals.host.virtual_file = HostRun.lookup;
     if (run.providers.case_map != null) session.bytecode_globals.host.case_map = HostRun.map;
@@ -3592,7 +3625,7 @@ fn resumeWithReason(handle: *anyopaque, id: i64, failed: bool, reason: ?[]const 
     return run.drive();
 }
 
-/// dart_zig ReplyKind values. A value chunk is followed by a terminal end;
+/// Dart bridge reply-kind values. A value chunk is followed by a terminal end;
 /// failures carry UTF-8 text. Only the suspended request may accept replies.
 export fn rt_session_reply(handle: *anyopaque, id: i64, kind: u32, bytes: [*]const u8, len: usize) i32 {
     const session: *RtSession = @ptrCast(@alignCast(handle));
@@ -3670,7 +3703,7 @@ test "a host reply belongs to one suspended request and resumes it once" {
     try testing.expectEqual(1, rt_session_reply(session, next, 2, "provider failed", 15));
     try testing.expectEqualStrings("provider failed", std.mem.span(rt_session_error(session)));
 
-    // dart_zig sends an empty body for cancellation. Lua receives a reason
+    // The Dart bridge sends an empty body for cancellation. Lua receives a reason
     // and can issue another host request in the same protected execution.
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

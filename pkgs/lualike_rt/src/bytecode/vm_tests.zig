@@ -341,15 +341,18 @@ test "userdata equality dispatch keeps operands live during collection" {
             try ctx.collect();
             try std.testing.expect(args[0] == .userdata and args[1] == .userdata);
             try std.testing.expect(args[0].userdata != args[1].userdata);
-            try std.testing.expectEqual(std.Io.File.stdin().handle, args[0].userdata.file.?.handle);
+            try std.testing.expectEqual(
+                @import("stdlib/platform_io.zig").fileIdentity(std.Io.File.stdin()),
+                args[0].userdata.file.?,
+            );
             try ctx.output.append(ctx.environment.heap(), .{ .boolean = true });
             return ctx.output.items;
         }
     };
     var env: Environment = .{ .allocator = std.testing.allocator };
     defer env.deinit();
-    const first = try env.newFileUserdata(std.Io.File.stdin());
-    const second = try env.newFileUserdata(std.Io.File.stdin());
+    const first = try env.newFileUserdata(@import("stdlib/platform_io.zig").fileIdentity(std.Io.File.stdin()));
+    const second = try env.newFileUserdata(@import("stdlib/platform_io.zig").fileIdentity(std.Io.File.stdin()));
     const meta = try env.newTable();
     try meta.set(.{ .string = "__eq" }, .{ .native = Callback.equal });
     first.metatable = meta;

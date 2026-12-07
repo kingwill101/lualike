@@ -437,6 +437,7 @@ class _GetLocal extends BuiltinFunction {
       }
 
       if (frame.callable?.functionBody?.isVararg == true &&
+          !frame.debugLocals.any((entry) => entry.key == '(vararg table)') &&
           envs.any((env) => env.values.containsKey('...'))) {
         locals.add(
           MapEntry('(vararg table)', _debugNilValue(_debugFrameRuntime(frame))),
@@ -502,6 +503,7 @@ class _GetLocal extends BuiltinFunction {
     final preferred = <String>{};
     final exposesVarargTable =
         frame.callable?.functionBody?.isVararg == true &&
+        !frame.debugLocals.any((entry) => entry.key == '(vararg table)') &&
         envs.any((env) => env.values.containsKey('...'));
     bool envHasVisibleLocal(String name) {
       return envs.any((env) {
@@ -1060,6 +1062,7 @@ class _SetLocal extends BuiltinFunction {
     }
 
     if (frame.callable?.functionBody?.isVararg == true &&
+        !frame.debugLocals.any((entry) => entry.key == '(vararg table)') &&
         envs.any((env) => env.values.containsKey('...'))) {
       locals.add(
         MapEntry('(vararg table)', _debugNilValue(_debugFrameRuntime(frame))),

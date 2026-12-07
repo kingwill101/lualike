@@ -5,11 +5,12 @@
 //! type checks and resource operations. Finalization must release the host
 //! resource exactly once, including when allocation or session shutdown is
 //! interrupted by an error.
-const std = @import("std");
-
 pub fn FileUserdata(comptime Table: type) type {
     return struct {
-        file: ?std.Io.File,
+        /// Optional host file identity. The portable VM stores only an opaque
+        /// numeric handle; native providers may map it to `std.Io.File` or a
+        /// CRT stream, while browser providers use their own session table.
+        file: ?u64,
         host_id: ?i64 = null,
         /// Root the unpublished handle until open or its rollback completes.
         open_pending: bool = false,

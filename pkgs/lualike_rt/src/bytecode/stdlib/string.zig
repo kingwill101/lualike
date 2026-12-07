@@ -1,8 +1,8 @@
 //! String library for the typed bytecode VM. The pattern engine is shared.
 const std = @import("std");
+const builtin = @import("builtin");
 const pattern = @import("../../shared/pattern.zig");
 const shared = @import("../../shared/base_operations.zig");
-extern "c" fn snprintf([*]u8, usize, [*:0]const u8, ...) c_int;
 pub const max_string_bytes = 16 * 1024 * 1024;
 
 pub fn Library(comptime Core: type) type {
@@ -252,10 +252,9 @@ pub fn Library(comptime Core: type) type {
                                 else if (std.math.isInf(n))
                                     if (n < 0) "-1e9999" else "1e9999"
                                 else blk_float: {
-                                    const nfmt = try ctx.allocator.dupeZ(u8, "%a");
-                                    const count = snprintf(&buffer, buffer.len, nfmt, n);
-                                    if (count < 0 or count >= buffer.len) return error.ExecutionMemoryLimit;
-                                    break :blk_float buffer[0..@intCast(count)];
+                                    if (comptime builtin.os.tag == .freestanding)
+                                        break :blk_float try std.fmt.bufPrint(&buffer, "{x}", .{n});
+                                    break :blk_float try @import("native_format.zig").float(&buffer, "%a", n);
                                 },
                                 else => return fail(ctx, "no literal"),
                             };
@@ -312,6 +311,10 @@ pub fn Library(comptime Core: type) type {
                             else => return fail(ctx, "number expected"),
                         };
                         var spec_buffer: [64]u8 = undefined;
+                        const is_integer = std.mem.indexOfScalar(u8, "diuoxX", spec) != null;
+                        if (comptime builtin.os.tag == .freestanding) {
+                            break :blk try @import("portable_format.zig").render(ctx.allocator, &buffer, spec, number, if (is_integer) try integer(ctx, value) else null, .{ .precision = precision, .width = width, .left = left, .plus = plus, .space = space, .alternate = alternate, .zero = zero });
+                        }
                         var spec_len: usize = 0;
                         spec_buffer[spec_len] = '%';
                         spec_len += 1;
@@ -345,7 +348,6 @@ pub fn Library(comptime Core: type) type {
                             const pr = try std.fmt.bufPrint(spec_buffer[spec_len..], "{d}", .{p});
                             spec_len += pr.len;
                         }
-                        const is_integer = spec == 'd' or spec == 'i' or spec == 'u' or spec == 'o' or spec == 'x' or spec == 'X';
                         if (is_integer) {
                             spec_buffer[spec_len] = 'l';
                             spec_buffer[spec_len + 1] = 'l';
@@ -354,13 +356,11 @@ pub fn Library(comptime Core: type) type {
                         spec_buffer[spec_len] = spec;
                         spec_buffer[spec_len + 1] = 0;
                         const nfmt: [*:0]const u8 = @ptrCast(&spec_buffer);
-                        const count = if (is_integer) switch (spec) {
-                            'd', 'i' => snprintf(&buffer, buffer.len, nfmt, @as(c_longlong, @intCast(try integer(ctx, value)))),
-                            'u', 'o', 'x', 'X' => snprintf(&buffer, buffer.len, nfmt, @as(c_ulonglong, @bitCast(try integer(ctx, value)))),
+                        break :blk if (is_integer) switch (spec) {
+                            'd', 'i' => try @import("native_format.zig").signed(&buffer, nfmt, try integer(ctx, value)),
+                            'u', 'o', 'x', 'X' => try @import("native_format.zig").unsigned(&buffer, nfmt, @bitCast(try integer(ctx, value))),
                             else => unreachable,
-                        } else snprintf(&buffer, buffer.len, nfmt, number);
-                        if (count < 0 or count >= buffer.len) return error.ExecutionMemoryLimit;
-                        break :blk buffer[0..@intCast(count)];
+                        } else try @import("native_format.zig").float(&buffer, nfmt, number);
                     },
                     else => return fail(ctx, "unsupported string format option"),
                 };

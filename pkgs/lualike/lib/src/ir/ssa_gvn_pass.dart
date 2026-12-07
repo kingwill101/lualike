@@ -279,6 +279,10 @@ LualikeIrPrototype? _runOnce(LualikeIrPrototype prototype) {
   final replacements = <int, int>{};
 
   for (final block in ssa.blocks) {
+    // A physical register from a different path need not hold its result at
+    // this entry, even if the expression itself has the same SSA key.
+    valueToSourceReg.clear();
+    ssaLabels.clear();
     for (final entry in block.entryValues.entries) {
       ssaLabels[entry.key] = entry.value.label;
     }

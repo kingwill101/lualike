@@ -3,4 +3,5 @@
 comptime {
     _ = @import("lualike_rt.zig");
     _ = @import("testing/allocator.zig");
+    _ = @import("bytecode/stdlib/portable_format.zig");
 }

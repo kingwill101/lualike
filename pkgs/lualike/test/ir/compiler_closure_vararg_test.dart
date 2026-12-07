@@ -1,6 +1,7 @@
 @Tags(['ir'])
 library;
 
+import 'package:lualike/src/ast.dart';
 import 'package:lualike/src/ir/compiler.dart';
 import 'package:lualike/src/ir/opcode.dart';
 import 'package:lualike/src/parse.dart';
@@ -8,6 +9,19 @@ import 'package:test/test.dart';
 
 void main() {
   group('LualikeIrCompiler closures and varargs', () {
+    test('index assignment values can require a materialized vararg table', () {
+      final program = parse('local function store(t, ...xs) t[1] = xs end');
+      final body = (program.statements.single as LocalFunctionDef).funcBody;
+      body.body[0] = AssignmentIndexAccessExpr(
+        Identifier('t'),
+        NumberLiteral(1),
+        Identifier('xs'),
+      );
+      final prototype = LualikeIrCompiler(
+        useHiddenVarargAccess: true,
+      ).compile(program).mainPrototype.prototypes.single;
+      expect(prototype.namedVarargRegister, isNotNull);
+    });
     test(
       'emits child prototypes and upvalue descriptors for nested closure',
       () {

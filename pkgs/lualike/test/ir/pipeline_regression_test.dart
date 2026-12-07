@@ -90,6 +90,79 @@ void main() {
       expect(artifact.disassembly, isNotEmpty);
       expect(artifact.ssaDisassembly, isNotEmpty);
     });
+    test('file-backed bytecode resolves a sibling module', () async {
+      final script = File('luascripts/test_bundle_a.lua').absolute;
+      await executeCode(
+        'assert(require("test_bundle_b").value == 42)',
+        mode: EngineMode.luaBytecode,
+        url: script.uri,
+      );
+    });
+    test(
+      'reads suspended vararg locals without shifting their slots',
+      () async {
+        await executeCode('''
+local co = coroutine.create(function(...)
+  local x = 42
+  coroutine.yield()
+  return x
+end)
+assert(coroutine.resume(co, 7))
+local name, value = debug.getlocal(co, 1, 2)
+assert(name == "x" and value == 42)
+''', mode: EngineMode.luaBytecode);
+      },
+    );
+
+    test('records the function keyword line after a multiline local', () async {
+      await executeCode('''local
+-- declaration continues
+function f() return 1 end
+assert(debug.getinfo(f).linedefined == 3)
+''', mode: EngineMode.luaBytecode);
+    });
+
+    test('folds tostring of non-finite powers', () async {
+      await executeCode(
+        'assert(tostring(10^400) == "inf")',
+        mode: EngineMode.luaBytecode,
+      );
+    });
+
+    test('returns a wide contiguous parameter window', () async {
+      final params = List.generate(127, (i) => 'v$i').join(',');
+      await executeCode('''
+local function f($params) return $params end
+assert(select('#', f(11)) == 127)
+assert(f(11) == 11)
+''', mode: EngineMode.luaBytecode);
+    });
+
+    test('folded zero retains its sign through serialized bytecode', () async {
+      await executeCode('''
+local plus, minus = 0.0, -0.0
+assert(plus == minus and 1 / plus > 0 and 1 / minus < 0)
+''', mode: EngineMode.luaBytecode);
+    });
+
+    test('named vararg lookup respects fixed parameters and scope', () async {
+      await executeCode('''
+local function lookup(key, ...args)
+  do
+    local args = {n = 99}
+    assert(args.n == 99)
+  end
+  return (args)[key], key, args.n
+end
+local value, key, count = lookup(2, nil, "second", nil)
+assert(value == "second" and key == 2 and count == 3)
+local function capture(...args)
+  return function(i) return args[i] end
+end
+assert(capture(4, 5)(2) == 5)
+''', mode: EngineMode.luaBytecode);
+    });
+
     test('empty table constructor still allocates under folding', () async {
       await executeCode(
         'local mt = {}; function mt.__gc(o) end; '

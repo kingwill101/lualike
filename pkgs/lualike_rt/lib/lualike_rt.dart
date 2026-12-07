@@ -10,7 +10,6 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:lualike/lualike.dart' show LuaError;
-import 'package:dart_zig/dart_zig.dart' show NativeRequest, ReplyKind;
 
 import 'src/bindings.g.dart' as native;
 import 'src/callback_arguments.dart';
@@ -42,6 +41,45 @@ int _dartCaseMap(
 }
 
 const _maxBytecodeChunkBytes = 16 * 1024 * 1024;
+
+enum _ReplyKind { chunk, end, failure }
+
+final class _NativeRequest {
+  _NativeRequest(
+    this.id,
+    this.bytes,
+    this._send, {
+    required this.isPending,
+  });
+
+  final int id;
+  final Uint8List bytes;
+  final Future<void> Function(int, _ReplyKind, Uint8List) _send;
+  final bool Function(int) isPending;
+  bool _busy = false;
+  bool _finished = false;
+
+  Future<void> add(Uint8List bytes) => _write(_ReplyKind.chunk, bytes);
+
+  Future<void> finish() => _write(_ReplyKind.end, Uint8List(0));
+
+  Future<void> fail(String message) => _write(
+    _ReplyKind.failure,
+    Uint8List.fromList(utf8.encode(message)),
+  );
+
+  Future<void> _write(_ReplyKind kind, Uint8List bytes) async {
+    if (_finished) throw StateError('Request $id is already complete.');
+    if (_busy) throw StateError('Await the previous request write.');
+    _busy = true;
+    try {
+      await _send(id, kind, bytes);
+      if (kind != _ReplyKind.chunk) _finished = true;
+    } finally {
+      _busy = false;
+    }
+  }
+}
 
 /// A synchronous, explicitly owned native interpreter session.
 ///
@@ -361,7 +399,7 @@ final class NativeLuaSession {
         final pending = _pending!;
         _pending = null;
         final closing = _closing = Completer<void>();
-        final request = NativeRequest(
+        final request = _NativeRequest(
           id,
           _pendingHeader!,
           (id, kind, bytes) async {
@@ -377,7 +415,7 @@ final class NativeLuaSession {
                 bytes.length,
               );
             });
-            if (kind == ReplyKind.chunk) {
+            if (kind == _ReplyKind.chunk) {
               if (next != 0) throw NativeLuaException(next, _errorMessage());
             } else {
               status = next;

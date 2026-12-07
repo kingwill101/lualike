@@ -169,6 +169,8 @@ bool _readsReg(LualikeIrInstruction inst, int reg) {
     case LualikeIrOpcode.return0:
     case LualikeIrOpcode.test:
       return reg == inst.a;
+    case LualikeIrOpcode.getVarArg:
+      return inst.c == reg;
     default:
       return (reg == inst.b && _bIsRegister(inst.opcode)) ||
           (reg == inst.c && _cIsRegister(inst.opcode));

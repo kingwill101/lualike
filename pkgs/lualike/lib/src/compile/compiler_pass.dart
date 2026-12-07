@@ -35,6 +35,9 @@ class CompilerContext {
   /// Folding result, populated by the fold pass and consumed by simplifier.
   ConstantFoldingResult? foldingResult;
 
+  /// Prevents folding operations whose runtime identity is observable.
+  bool preserveStringIdentity = false;
+
   CompilerContext(this.program);
 }
 

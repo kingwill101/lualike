@@ -945,7 +945,7 @@ Set<int> _usedRegistersForInstruction(
       single(b),
     ABCInstruction(opcode: LualikeIrOpcode.varArg, b: final b, a: final a) =>
       b == 0 ? const <int>{} : range(a, b - 1),
-    ABCInstruction(opcode: LualikeIrOpcode.getVarArg) => const <int>{},
+    ABCInstruction(opcode: LualikeIrOpcode.getVarArg, c: final c) => single(c),
     ABCInstruction(opcode: LualikeIrOpcode.tForCall, a: final a, c: final c) =>
       {
         ...single(a),

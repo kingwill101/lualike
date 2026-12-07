@@ -36,6 +36,27 @@ test "a Zig embedder provides a clock and retains native globals across chunks" 
     try std.testing.expectEqualDeep(lua.vm.Constant{ .integer = 1969 }, year.?);
 }
 
+test "direct compilation shares long literals across functions but not concatenations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: lua.vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try lua.vm.openLibraries(&env);
+    const allocator = arena.allocator();
+    const chunk = try lua.compiler.compile(allocator,
+        \\local a = "01234567890123456789012345678901234567890123456789"
+        \\local b = "01234567890123456789012345678901234567890123456789"
+        \\local function child() return "01234567890123456789012345678901234567890123456789" end
+        \\local function addr(s) return string.format("%p", s) end
+        \\local joined = "0123456789" .. "0123456789012345678901234567890123456789"
+        \\assert(addr(a) == addr(b) and addr(a) == addr(child()))
+        \\return a == joined and addr(a) ~= addr(joined)
+    );
+    try lua.vm.ownLiterals(&env, chunk.*);
+    const result = try lua.vm.executeWithEnvironment(allocator, chunk.*, &env);
+    try std.testing.expectEqualDeep(lua.vm.Constant{ .boolean = true }, result.?);
+}
+
 test "standalone streams seek and UTC dates use the target runtime types" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

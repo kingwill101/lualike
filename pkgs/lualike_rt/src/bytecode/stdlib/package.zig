@@ -4,8 +4,16 @@
 //! search paths, searchers, and the `require` implementation. Lua-file loading
 //! uses the configured module provider or the standalone Zig filesystem.
 const std = @import("std");
+const builtin = @import("builtin");
 const wire = @import("../../testing/tripwire.zig").module(enum { require_results, loadlib_results }, error{OutOfMemory});
-const files = @import("files.zig");
+
+fn chunkBody(bytes: []const u8) []const u8 {
+    const body = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    if (body.len == 0 or body[0] != '#') return body;
+    const newline = std.mem.indexOfScalar(u8, body, '\n') orelse return "";
+    if (std.mem.startsWith(u8, body[newline + 1 ..], "\x1b")) return body[newline + 1 ..];
+    return body[newline..];
+}
 
 pub fn Library(comptime Core: type) type {
     return struct {
@@ -89,7 +97,7 @@ pub fn Library(comptime Core: type) type {
                 }
                 if (!ctx.environment.provides(.module_file)) {
                     if (read_contents) {
-                        contents = files.readFile(allocator, filename, Core.max_chunk_bytes) catch |err| {
+                        contents = if (comptime builtin.os.tag == .freestanding) null else @import("files.zig").readFile(allocator, filename, Core.max_chunk_bytes) catch |err| {
                             return .{ .found = null, .contents = null, .tried = try std.fmt.allocPrint(
                                 allocator,
                                 "error loading module '{s}' from file '{s}': {s}",
@@ -97,7 +105,7 @@ pub fn Library(comptime Core: type) type {
                             ) };
                         };
                     }
-                    if (if (read_contents) contents != null else files.exists(allocator, filename)) {
+                    if (if (read_contents) contents != null else if (comptime builtin.os.tag == .freestanding) false else @import("files.zig").exists(allocator, filename)) {
                         found = filename;
                         break;
                     }
@@ -117,7 +125,7 @@ pub fn Library(comptime Core: type) type {
             const search = try searchPathIn(ctx, name, path.string, ".", "/", true);
             const filename = search.found orelse return .{ .missing = search.tried };
             const source = search.contents.?;
-            switch (try @import("base.zig").Library(Core).compileChunk(ctx, files.chunkBody(source), try std.fmt.allocPrint(ctx.allocator, "@{s}", .{filename}), null)) {
+            switch (try @import("base.zig").Library(Core).compileChunk(ctx, chunkBody(source), try std.fmt.allocPrint(ctx.allocator, "@{s}", .{filename}), null)) {
                 .failure => |message| return .{ .missing = try std.fmt.allocPrint(
                     ctx.allocator,
                     "error loading module '{s}' from file '{s}':\n\t{s}",
@@ -281,7 +289,8 @@ pub fn Library(comptime Core: type) type {
             const env = ctx.environment;
             const contents = try env.readHostFile(ctx.allocator, args[0].string, Core.max_chunk_bytes);
             defer if (contents) |bytes| ctx.allocator.free(bytes);
-            const exists = contents != null or (!env.provides(.module_file) and files.exists(ctx.allocator, args[0].string));
+            const exists = contents != null or (!env.provides(.module_file) and
+                (if (comptime builtin.os.tag == .freestanding) false else @import("files.zig").exists(ctx.allocator, args[0].string)));
             if (exists and std.mem.eql(u8, args[1].string, "*")) return one(ctx, .{ .boolean = true });
             try ctx.output.appendSlice(ctx.environment.heap(), &.{
                 .nil, .{ .string = if (exists) "dynamic libraries not supported" else try std.fmt.allocPrint(ctx.allocator, "cannot load {s}", .{args[0].string}) }, .{ .string = if (exists) "init" else "absent" },

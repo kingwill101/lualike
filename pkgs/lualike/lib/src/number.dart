@@ -28,21 +28,35 @@ class LuaNumberParser {
   static final BigInt _min64 = BigInt.from(NumberLimits.minInteger);
   static final BigInt _max64 = BigInt.from(NumberLimits.maxInteger);
 
+  static bool _isLuaSpace(int codeUnit) =>
+      codeUnit == 0x20 || (codeUnit >= 0x09 && codeUnit <= 0x0d);
+
   /// Parse [literal] and return `int`, `double`, or `BigInt`.
   static dynamic /* int | double | BigInt */ parse(String literal) {
-    if (literal.isEmpty) {
+    var start = 0;
+    var end = literal.length;
+    while (start < end && _isLuaSpace(literal.codeUnitAt(start))) {
+      start++;
+    }
+    while (end > start && _isLuaSpace(literal.codeUnitAt(end - 1))) {
+      end--;
+    }
+    if (start == end) {
       throw FormatException('Empty numeric literal');
     }
 
-    // ----- strip optional sign -----
-    final neg = literal.startsWith('-');
-    final unsigned = (neg || literal.startsWith('+'))
-        ? literal.substring(1)
-        : literal;
+    final neg = literal.startsWith('-', start);
+    if (neg || literal.startsWith('+', start)) {
+      start++;
+    }
+    final unsigned = literal.substring(start, end);
 
-    // Check for multiple signs (invalid in Lua)
     if (unsigned.startsWith('+') || unsigned.startsWith('-')) {
       throw FormatException('Multiple signs in numeric literal: $literal');
+    }
+    // Dart's numeric parsers may trim again, accepting e.g. "+ 0.01".
+    if (unsigned.trim() != unsigned) {
+      throw FormatException('Invalid whitespace in numeric literal: $literal');
     }
 
     final s = unsigned.toLowerCase();
@@ -59,7 +73,7 @@ class LuaNumberParser {
       }
 
       final hasDot = body.contains('.');
-      final pIndex = body.indexOf(RegExp(r'[pP]'));
+      final pIndex = body.indexOf('p');
 
       // ---------- hex integer ----------
       if (!hasDot && pIndex == -1) {
@@ -119,10 +133,15 @@ class LuaNumberParser {
       throw FormatException('Invalid decimal literal "$literal"');
     }
     final hasDot = s.contains('.');
-    final hasE = s.contains(RegExp(r'[eE]'));
+    final hasE = s.contains('e');
 
     // decimal integer
     if (!hasDot && !hasE) {
+      // Up to 15 decimal digits fit exactly on every Dart target.
+      if (s.length <= 15) {
+        final small = int.tryParse(s, radix: 10);
+        if (small != null) return neg ? -small : small;
+      }
       final big = BigInt.parse(s);
       final signed = neg ? -big : big;
       if (signed < _min64 || signed > _max64) {

@@ -70,8 +70,8 @@ pub fn Library(comptime Core: type) type {
             if (userdata.closed) return fail(ctx, "attempt to use a closed file");
             if (userdata.stream) |stream| return stream;
             if (userdata.host_id != null) return fail(ctx, "operation requires a native stream");
-            const handle = userdata.file.?.handle;
-            const fd: c_int = if (handle == std.Io.File.stdin().handle) 0 else if (handle == std.Io.File.stdout().handle) 1 else if (handle == std.Io.File.stderr().handle) 2 else return fail(ctx, "unknown process stream");
+            const handle = userdata.file.?;
+            const fd: c_int = if (handle == platform.fileIdentity(std.Io.File.stdin())) 0 else if (handle == platform.fileIdentity(std.Io.File.stdout())) 1 else if (handle == platform.fileIdentity(std.Io.File.stderr())) 2 else return fail(ctx, "unknown process stream");
             const stream = platform.standardStream(fd) orelse return fail(ctx, "unknown process stream");
             userdata.stream = stream;
             return stream;
@@ -157,14 +157,14 @@ pub fn Library(comptime Core: type) type {
 
         fn defaultInput(ctx: *Context) !*Userdata {
             if (ctx.environment.io_input) |current| return current;
-            const userdata = try ctx.environment.newFileUserdata(std.Io.File.stdin());
+            const userdata = try ctx.environment.newFileUserdata(platform.fileIdentity(std.Io.File.stdin()));
             ctx.environment.io_input = userdata;
             return userdata;
         }
 
         fn defaultOutput(ctx: *Context) !*Userdata {
             if (ctx.environment.io_output) |current| return current;
-            const userdata = try ctx.environment.newFileUserdata(std.Io.File.stdout());
+            const userdata = try ctx.environment.newFileUserdata(platform.fileIdentity(std.Io.File.stdout()));
             ctx.environment.io_output = userdata;
             return userdata;
         }
@@ -267,7 +267,7 @@ pub fn Library(comptime Core: type) type {
             try stream_tripwire.check(.read_results);
             try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), @max(requested.len, 3));
             const host_stdin = userdata.host_id == null and ctx.environment.provides(.stdin_read) and
-                userdata.closer == null and userdata.file.?.handle == std.Io.File.stdin().handle;
+                userdata.closer == null and userdata.file.? == platform.fileIdentity(std.Io.File.stdin());
             const stream = if (userdata.host_id == null and !host_stdin) try streamOf(ctx, userdata) else null;
             if (stream) |file| c.clearerr(file);
             for (requested) |raw| {
@@ -324,15 +324,15 @@ pub fn Library(comptime Core: type) type {
                 if (userdata.host_id) |id| {
                     const result = try ctx.environment.service(.file_write, &.{ .{ .integer = id }, .{ .string = bytes } });
                     if (result == .string) return fileError(ctx, result);
-                } else if (userdata.closer == null and userdata.file.?.handle == std.Io.File.stdout().handle and ctx.environment.provides(.stdout_write)) {
+                } else if (userdata.closer == null and userdata.file.? == platform.fileIdentity(std.Io.File.stdout()) and ctx.environment.provides(.stdout_write)) {
                     const result = try ctx.environment.service(.stdout_write, &.{.{ .string = bytes }});
                     if (result == .string) return fileError(ctx, result);
-                } else if (ctx.environment.output != null and userdata.closer == null and userdata.file.?.handle == std.Io.File.stdout().handle) {
+                } else if (ctx.environment.output != null and userdata.closer == null and userdata.file.? == platform.fileIdentity(std.Io.File.stdout())) {
                     try ctx.environment.writeOutput(bytes);
-                } else if (ctx.environment.provides(.stderr_write) and userdata.closer == null and userdata.file.?.handle == std.Io.File.stderr().handle) {
+                } else if (ctx.environment.provides(.stderr_write) and userdata.closer == null and userdata.file.? == platform.fileIdentity(std.Io.File.stderr())) {
                     const result = try ctx.environment.service(.stderr_write, &.{.{ .string = bytes }});
                     if (result == .string) return fileError(ctx, result);
-                } else if (ctx.environment.stderr != null and userdata.closer == null and userdata.file.?.handle == std.Io.File.stderr().handle) {
+                } else if (ctx.environment.stderr != null and userdata.closer == null and userdata.file.? == platform.fileIdentity(std.Io.File.stderr())) {
                     const sink = ctx.environment.stderr.?;
                     try sink.write(sink.context, bytes);
                 } else if (c.fwrite(bytes.ptr, 1, bytes.len, try streamOf(ctx, userdata)) != bytes.len) {
@@ -371,8 +371,8 @@ pub fn Library(comptime Core: type) type {
                 return one(ctx, .{ .boolean = true });
             }
             if (file.closer == null) {
-                const handle = file.file.?.handle;
-                const op: @import("../host_services.zig").Service = if (handle == std.Io.File.stdin().handle) .stdin_buffer else if (handle == std.Io.File.stdout().handle) .stdout_buffer else if (handle == std.Io.File.stderr().handle) .stderr_buffer else return fail(ctx, "unknown process stream");
+                const handle = file.file.?;
+                const op: @import("../host_services.zig").Service = if (handle == platform.fileIdentity(std.Io.File.stdin())) .stdin_buffer else if (handle == platform.fileIdentity(std.Io.File.stdout())) .stdout_buffer else if (handle == platform.fileIdentity(std.Io.File.stderr())) .stderr_buffer else return fail(ctx, "unknown process stream");
                 if (ctx.environment.provides(op)) {
                     const result = try ctx.environment.service(op, &.{ .{ .string = name }, if (default_size) .nil else .{ .integer = size } });
                     if (result == .string) return fileError(ctx, result);
@@ -403,7 +403,7 @@ pub fn Library(comptime Core: type) type {
                 if (result == .string) return fileError(ctx, result);
                 return one(ctx, result);
             }
-            const service: ?@import("../host_services.zig").Service = if (file.closer != null) null else if (file.file.?.handle == std.Io.File.stdin().handle) .stdin_seek else if (file.file.?.handle == std.Io.File.stdout().handle) .stdout_seek else if (file.file.?.handle == std.Io.File.stderr().handle) .stderr_seek else null;
+            const service: ?@import("../host_services.zig").Service = if (file.closer != null) null else if (file.file.? == platform.fileIdentity(std.Io.File.stdin())) .stdin_seek else if (file.file.? == platform.fileIdentity(std.Io.File.stdout())) .stdout_seek else if (file.file.? == platform.fileIdentity(std.Io.File.stderr())) .stderr_seek else null;
             if (service) |op| {
                 if (ctx.environment.provides(op)) {
                     const result = try ctx.environment.service(op, &.{ .{ .integer = origin }, .{ .integer = offset } });
@@ -513,7 +513,7 @@ pub fn Library(comptime Core: type) type {
                 return one(ctx, .{ .boolean = true });
             }
             if (userdata.closer == null) {
-                const op: ?@import("../host_services.zig").Service = if (userdata.file.?.handle == std.Io.File.stdout().handle) .stdout_flush else if (userdata.file.?.handle == std.Io.File.stderr().handle) .stderr_flush else null;
+                const op: ?@import("../host_services.zig").Service = if (userdata.file.? == platform.fileIdentity(std.Io.File.stdout())) .stdout_flush else if (userdata.file.? == platform.fileIdentity(std.Io.File.stderr())) .stderr_flush else null;
                 if (op) |service| {
                     if (ctx.environment.provides(service)) {
                         const result = try ctx.environment.service(service, &.{});
@@ -648,9 +648,9 @@ pub fn Library(comptime Core: type) type {
             try meta.set(.{ .string = "__close" }, .{ .native = scopeClose });
             try meta.set(.{ .string = "__tostring" }, .{ .native = fileString });
             env.file_metatable = meta;
-            const stdin = try env.newFileUserdata(std.Io.File.stdin());
-            const stdout = try env.newFileUserdata(std.Io.File.stdout());
-            const stderr = try env.newFileUserdata(std.Io.File.stderr());
+            const stdin = try env.newFileUserdata(platform.fileIdentity(std.Io.File.stdin()));
+            const stdout = try env.newFileUserdata(platform.fileIdentity(std.Io.File.stdout()));
+            const stderr = try env.newFileUserdata(platform.fileIdentity(std.Io.File.stderr()));
             env.io_input = stdin;
             env.io_output = stdout;
             try table.set(.{ .string = "stdin" }, .{ .userdata = stdin });
@@ -681,7 +681,7 @@ test "io exposes process streams as stable userdata identity" {
     try std.testing.expect(io == .table);
     const first = io.table.get(.{ .string = "stdin" });
     try std.testing.expect(first == .userdata);
-    try std.testing.expect(first.userdata.file.?.handle == std.Io.File.stdin().handle);
+    try std.testing.expect(first.userdata.file.? == platform.fileIdentity(std.Io.File.stdin()));
     try std.testing.expect(first.userdata == io.table.get(.{ .string = "stdin" }).userdata);
     var results: std.ArrayList(Vm.Constant) = .empty;
     defer results.deinit(env.heap());
@@ -983,7 +983,7 @@ test "host open survives provider collection and returns failed wrapper budgets"
 
         fn call(raw: *anyopaque, _: Vm.Environment.Service, _: []const Vm.Constant) anyerror!Vm.Constant {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.nested == null) self.nested = try self.env.newFileUserdata(std.Io.File.stdin());
+            if (self.nested == null) self.nested = try self.env.newFileUserdata(platform.fileIdentity(std.Io.File.stdin()));
             try self.env.collect(&.{.{ .userdata = self.nested.? }}, &.{});
             try wire.check(.after_collection);
             return self.reply;

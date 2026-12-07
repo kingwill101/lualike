@@ -86,6 +86,8 @@ pub const get_vararg = 81;
 pub const err_nnil = 82;
 pub const vararg_prep = 83;
 pub const extra_arg = 84;
+// Lualike extension: check for an existing binding before a global declaration.
+pub const check_global = 85;
 
 /// Instruction names emitted by the native source compiler.
 pub const Opcode = enum(u7) {

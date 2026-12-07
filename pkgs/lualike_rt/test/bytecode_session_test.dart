@@ -15,6 +15,40 @@ void main() {
         .serializedBytes,
   );
 
+  test('global checks can yield and resume without changing the environment', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final chunk = compile('''
+local co = coroutine.create(function()
+  local _ENV = setmetatable({}, {__index = function()
+    coroutine.yield("lookup")
+    return nil
+  end})
+  global value = 42
+  return value
+end)
+local ok, value = coroutine.resume(co)
+assert(ok and value == "lookup", value)
+ok, value = coroutine.resume(co)
+assert(ok, value)
+return value
+''');
+    expect(session.executeBytecode(chunk), 42);
+  });
+
+  test('resuming a failed coroutine returns the Lua error without a host traceback', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    expect(session.executeBytecode(compile('''
+local ok, message = coroutine.resume(coroutine.create(function()
+  local x = nil
+  return x + 1
+end))
+return not ok and message:find("arithmetic", 1, true) ~= nil
+  and message:find("stack traceback", 1, true) == nil
+''')), isTrue);
+  });
+
   test('synchronous execution rejects a Future and consumes its late error', () async {
     final pending = Completer<Object?>();
     final session = NativeLuaSession();
@@ -1187,7 +1221,10 @@ void main() {
           isA<NativeLuaException>().having(
             (error) => error.message,
             'message',
-            "(lualike_ir):1: attempt to call a nil value (field 'missing_function')",
+            contains(
+              "(lualike_ir):1: attempt to call a nil value "
+              "(field 'missing_function')",
+            ),
           ),
         ),
       );

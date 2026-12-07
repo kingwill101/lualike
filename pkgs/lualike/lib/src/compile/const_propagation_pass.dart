@@ -126,11 +126,7 @@ class ConstPropagationPass extends CompilerPass {
         ctx,
         (node).implicitSelf,
       ),
-      LocalFunctionDef(:final name, :final funcBody) => _wrapLocalFunc(
-        name,
-        funcBody,
-        ctx,
-      ),
+      LocalFunctionDef() => _wrapLocalFunc(node, ctx),
       ReturnStatement(:final expr) => _wrapReturn(expr, ctx),
       Assignment(:final targets, :final exprs) => _wrapAssign(
         targets,
@@ -230,18 +226,21 @@ class ConstPropagationPass extends CompilerPass {
           );
   }
 
-  AstNode? _wrapLocalFunc(Identifier name, FunctionBody body, _Context ctx) {
+  AstNode? _wrapLocalFunc(LocalFunctionDef node, _Context ctx) {
+    final body = node.funcBody;
     final r = _rewrite(body.body, ctx);
     return identical(r, body.body)
         ? null
         : LocalFunctionDef(
-            name,
+            node.name,
             FunctionBody(
               body.parameters,
               r,
               body.isVararg,
               varargName: body.varargName,
+              closingLine: body.closingLine,
             ),
+            functionLine: node.functionLine,
           );
   }
 

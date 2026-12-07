@@ -229,6 +229,18 @@ the calling thread returns to the embedder between requests. Both implementation
 invoke embedder callbacks on the thread driving the session. The browser/Wasm
 backend and adaptation of process operations remain open. Standalone native execution uses the native filesystem and stream implementations.
 
+The portable bytecode Wasm root is built separately:
+
+```sh
+zig build wasm -Dllvm=true
+```
+
+This emits `zig-out/bin/lualike_rt_wasm.wasm` from `src/wasm.zig`. It excludes
+the source engine and native libc/platform providers. The Wasm ABI currently
+supports persistent source/chunk execution, browser output, and an in-memory
+filesystem. Dart Web session loading is provided by `lib/web.dart`; native
+filesystem and process providers remain excluded from the browser target.
+
 Zig applications can import the `lualike_bytecode` module from the
 `lualike_rt` build dependency. It exposes the register VM, compiler and host
 service types. Run `zig build test-embedding -Dllvm=true` to exercise that

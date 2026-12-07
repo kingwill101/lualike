@@ -17,6 +17,7 @@
 /// stay correct.
 library;
 
+import 'package:lualike/src/ir/control_flow.dart';
 import 'package:lualike/src/ir/instruction.dart';
 import 'package:lualike/src/ir/instruction_compact.dart';
 import 'package:lualike/src/ir/opcode.dart';
@@ -38,6 +39,8 @@ class PeepholePass {
       proto.instructions,
       removePcs,
       proto.constants,
+      LualikeIrControlFlowGraph.fromPrototype(proto).blockIndexByPc,
+      preserveCallNames: proto.debugInfo != null,
     );
     final optimizedProtos = proto.prototypes.map(_optimizePrototype).toList();
     final debugInfo = removePcs.isEmpty
@@ -64,7 +67,9 @@ class PeepholePass {
     List<LualikeIrInstruction> code,
     Set<int> removePcsOut,
     List<LualikeIrConstant> constants,
-  ) {
+    Map<int, int> blocks, {
+    required bool preserveCallNames,
+  }) {
     if (code.length < 2) {
       return code;
     }
@@ -90,7 +95,9 @@ class PeepholePass {
       }
       final inst = result[i];
       final nextIndex = nextKept(i + 1);
-      final next = nextIndex != null ? result[nextIndex] : null;
+      final next = nextIndex != null && blocks[nextIndex] == blocks[i]
+          ? result[nextIndex]
+          : null;
 
       // JMP 0 is a no-op only when the previous op does not use skip-next
       // control (TEST/comparisons). Those pairs must keep the JMP even at
@@ -109,6 +116,20 @@ class PeepholePass {
         if (prev == null || !_isConditionalSkipNext(prev.opcode)) {
           removePcs.add(i);
         }
+        i++;
+        continue;
+      }
+
+      // A reverse MOVE can carry a local's name into a subsequent CALL.
+      if (!preserveCallNames &&
+          nextIndex != null &&
+          inst is ABCInstruction &&
+          inst.opcode == LualikeIrOpcode.move &&
+          next is ABCInstruction &&
+          next.opcode == LualikeIrOpcode.move &&
+          inst.a == next.b &&
+          inst.b == next.a) {
+        removePcs.add(nextIndex);
         i++;
         continue;
       }
@@ -149,23 +170,11 @@ class PeepholePass {
       // LOADNIL r; LOADK r, v → remove LOADNIL (dead store)
       if (inst is ABCInstruction &&
           inst.opcode == LualikeIrOpcode.loadNil &&
+          inst.b == 0 &&
           next != null &&
           _isLoad(next) &&
           _loadReg(next) == inst.a) {
         removePcs.add(i);
-        i++;
-        continue;
-      }
-
-      // MOVE r1, r2; MOVE r2, r1 → only keep first
-      if (nextIndex != null &&
-          inst is ABCInstruction &&
-          inst.opcode == LualikeIrOpcode.move &&
-          next is ABCInstruction &&
-          next.opcode == LualikeIrOpcode.move &&
-          inst.a == next.b &&
-          inst.b == next.a) {
-        removePcs.add(nextIndex);
         i++;
         continue;
       }
@@ -253,74 +262,24 @@ class PeepholePass {
     // Integer fast path: ADD with LOADI operand -> ADDI. Lua bytecode stores
     // ADDI's immediate as signed C, so larger LOADI values must remain in a
     // register instead of overflowing the encoded bytecode field.
-    final loadiValues = <int, int>{};
-    for (var j = 0; j < result.length; j++) {
-      if (removePcs.contains(j)) {
-        continue;
-      }
+    for (var j = 1; j < result.length; j++) {
+      if (removePcs.contains(j - 1) || blocks[j] != blocks[j - 1]) continue;
       final inst = result[j];
-      if (inst is AsBxInstruction && inst.opcode == LualikeIrOpcode.loadI) {
-        loadiValues[inst.a] = inst.sBx;
-        continue;
-      }
-      if (inst is ABCInstruction) {
-        if (inst.opcode == LualikeIrOpcode.add &&
-            loadiValues.containsKey(inst.c)) {
-          final val = loadiValues[inst.c]!;
-          if (!LuaBytecodeInstructionLayout.fitsSignedArgC(val)) {
-            loadiValues.remove(inst.a);
-            continue;
-          }
-          result[j] = ABCInstruction(
-            opcode: LualikeIrOpcode.addI,
-            a: inst.a,
-            b: inst.b,
-            c: val,
-          );
-          rewritten = true;
-          loadiValues[inst.a] = val;
-          continue;
-        }
-        loadiValues.remove(inst.a);
-      }
-    }
-
-    // Load-store forwarding: SETFIELD then GETFIELD same key → MOVE
-    for (var j = 0; j < result.length; j++) {
-      if (removePcs.contains(j)) {
-        continue;
-      }
-      final inst = result[j];
-      if (inst is! ABCInstruction || inst.opcode != LualikeIrOpcode.setField) {
-        continue;
-      }
-      final tableReg = inst.a;
-      final fieldConst = inst.b;
-
-      for (var k = j + 1; k < result.length; k++) {
-        if (removePcs.contains(k)) {
-          continue;
-        }
-        final later = result[k];
-        if (later is ABCInstruction &&
-            later.a == tableReg &&
-            later.opcode != LualikeIrOpcode.getField) {
-          break;
-        }
-
-        if (later is ABCInstruction &&
-            later.opcode == LualikeIrOpcode.getField &&
-            later.b == tableReg &&
-            later.c == fieldConst) {
-          result[k] = ABCInstruction(
-            opcode: LualikeIrOpcode.move,
-            a: later.a,
-            b: inst.c,
-            c: 0,
-          );
-          rewritten = true;
-          break;
-        }
+      final load = result[j - 1];
+      if (inst is ABCInstruction &&
+          inst.opcode == LualikeIrOpcode.add &&
+          load is AsBxInstruction &&
+          load.opcode == LualikeIrOpcode.loadI &&
+          load.a == inst.c &&
+          LuaBytecodeInstructionLayout.fitsSignedArgC(load.sBx)) {
+        result[j] = ABCInstruction(
+          opcode: LualikeIrOpcode.addI,
+          a: inst.a,
+          b: inst.b,
+          c: load.sBx,
+          k: inst.k,
+        );
+        rewritten = true;
       }
     }
 

@@ -16,6 +16,8 @@
 ///   - `<const>` local variable tracking
 library;
 
+import 'dart:math' as math;
+
 import 'package:lualike/src/ast.dart';
 import 'package:lualike/src/compile/compiler_pass.dart';
 import 'package:lualike/src/builtin_function.dart' show BuiltinFunction;
@@ -74,6 +76,11 @@ final class _KnownFunction {
 /// - Upvalue / global variable references
 /// - Table constructors with non-const entries
 class ConstantFoldingPass extends CompilerPass {
+  ConstantFoldingPass({this.preserveStringIdentity = false});
+
+  /// Keeps concatenation in the runtime when pointer identity is observable.
+  final bool preserveStringIdentity;
+
   @override
   String get name => 'constant_folding';
 
@@ -400,6 +407,7 @@ class ConstantFoldingPass extends CompilerPass {
 
     // String concatenation
     if (op == '..') {
+      if (preserveStringIdentity) return;
       final lBytes = _stringBytes(lv);
       final rBytes = _stringBytes(rv);
       if (lBytes != null && rBytes != null) {
@@ -471,12 +479,19 @@ class ConstantFoldingPass extends CompilerPass {
         result.setValue(node, l / r);
       case '//':
         if (r == 0) return;
-        result.setValue(node, l ~/ r);
+        if (l is int && r is int) {
+          final quotient = l ~/ r;
+          final roundDown = (l < 0) != (r < 0) && l.remainder(r) != 0;
+          result.setValue(node, roundDown ? quotient - 1 : quotient);
+        } else {
+          result.setValue(node, (l / r).floorToDouble());
+        }
       case '%':
         if (r == 0) return;
-        result.setValue(node, l % r);
+        final rem = l.remainder(r);
+        result.setValue(node, rem != 0 && (rem < 0) != (r < 0) ? rem + r : rem);
       case '^':
-        result.setValue(node, _intPow(l, r));
+        result.setValue(node, math.pow(l.toDouble(), r.toDouble()));
       case '==':
         result.setValue(node, l == r);
       case '~=':
@@ -496,9 +511,14 @@ class ConstantFoldingPass extends CompilerPass {
       case '~':
         result.setValue(node, _intBitXor(l, r));
       case '<<':
-        result.setValue(node, _intShiftLeft(l, r));
       case '>>':
-        result.setValue(node, _intShiftRight(l, r));
+        if (l is! int || r is! int) return;
+        if (r <= -64 || r >= 64) {
+          result.setValue(node, 0);
+        } else {
+          final left = (op == '<<') == (r >= 0);
+          result.setValue(node, left ? l << r.abs() : l >>> r.abs());
+        }
       default:
         break;
     }
@@ -786,7 +806,12 @@ class ConstantFoldingPass extends CompilerPass {
   ) {
     final known = _lookupKnownFunction(fnName);
     if (known == null) return false;
-    if (known.body.body.isEmpty) return false;
+    // A constant return value is insufficient to fold a call that may assign,
+    // jump, or return through another path first.
+    if (known.body.body.length != 1 ||
+        known.body.body.single is! ReturnStatement) {
+      return false;
+    }
     if (_inlineDepth >= _maxInlineDepth) return false;
 
     _inlineDepth++;
@@ -1029,45 +1054,23 @@ class ConstantFoldingPass extends CompilerPass {
 
   List<int> _numToString(num value) {
     // Lua tostring for numbers uses specific formatting.
-    if (value == (value.toInt()).toDouble() && value.isFinite) {
+    if (!value.isFinite) return _nonFiniteText(value).codeUnits;
+    if (value == (value.toInt()).toDouble()) {
       return (value.toInt()).toString().codeUnits;
     }
     return value.toString().codeUnits;
   }
 
+  String _nonFiniteText(num value) =>
+      value.isNaN ? 'nan' : (value.isNegative ? '-inf' : 'inf');
+
   List<int> _bigIntToString(BigInt value) {
     return value.toString().codeUnits;
-  }
-
-  num _intPow(num base, num exp) {
-    if (exp == 0) return 1;
-    if (exp is int && exp > 0) {
-      num result = 1;
-      for (var i = 0; i < exp; i++) {
-        result *= base;
-      }
-      return result;
-    }
-    // Fall back to double pow for non-integer exponents.
-    return _doublePow(base.toDouble(), exp.toDouble());
-  }
-
-  double _doublePow(double base, double exp) {
-    if (exp == 0.0) return 1.0;
-    if (exp == 1.0) return base;
-    // Simple fallback — uses double pow.
-    return exp == exp.truncate().toDouble()
-        ? _intPow(base, exp.toInt()).toDouble()
-        : base == base.truncate().toDouble()
-        ? _intPow(base.toInt(), exp.toInt()).toDouble()
-        : base; // Can't really fold general pow at compile time.
   }
 
   int _intBitAnd(num l, num r) => (l.toInt() & r.toInt());
   int _intBitOr(num l, num r) => (l.toInt() | r.toInt());
   int _intBitXor(num l, num r) => (l.toInt() ^ r.toInt());
-  int _intShiftLeft(num l, num r) => (l.toInt() << r.toInt());
-  int _intShiftRight(num l, num r) => (l.toInt() >> r.toInt());
 
   // ---- Helper methods for built-in function folding ----
   //
@@ -1100,6 +1103,7 @@ class ConstantFoldingPass extends CompilerPass {
     if (value is bool) return value ? 'true'.codeUnits : 'false'.codeUnits;
     if (value is int) return value.toString().codeUnits;
     if (value is double) {
+      if (!value.isFinite) return _nonFiniteText(value).codeUnits;
       // Lua formats using %g-like rules — Dart's toString is close enough.
       final s = value == value.toInt().toDouble()
           ? '${value.toInt()}.0'

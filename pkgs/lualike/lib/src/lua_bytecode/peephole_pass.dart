@@ -48,9 +48,18 @@ class LuaBytecodePeepholePass {
   }
 
   LuaBytecodePrototype _optimizeProto(LuaBytecodePrototype proto) {
-    final peepholed = _peephole(proto.code);
+    final peepholed = _peephole(
+      proto.code,
+      preserveCallNames: proto.hasDebugInfo,
+    );
     final optimizedProtos = proto.prototypes.map(_optimizeProto).toList();
     final code = peepholed.code;
+    final debugLines = peepholed.removePcs.isEmpty || proto.lineInfo.isEmpty
+        ? (lineInfo: proto.lineInfo, absoluteLineInfo: proto.absoluteLineInfo)
+        : LuaBytecodeDebugLayout.encodeLines([
+            for (var pc = 0; pc < proto.code.length; pc++)
+              if (!peepholed.removePcs.contains(pc)) proto.lineForPc(pc)!,
+          ]);
     return LuaBytecodePrototype(
       lineDefined: proto.lineDefined,
       lastLineDefined: proto.lastLineDefined,
@@ -67,14 +76,17 @@ class LuaBytecodePeepholePass {
       upvalues: proto.upvalues,
       prototypes: optimizedProtos,
       source: proto.source,
-      lineInfo: _remapLineInfo(proto.lineInfo, peepholed.removePcs),
-      absoluteLineInfo: proto.absoluteLineInfo,
+      lineInfo: debugLines.lineInfo,
+      absoluteLineInfo: debugLines.absoluteLineInfo,
       localVariables: _remapLocals(proto.localVariables, peepholed.oldToNewPc),
       upvalueNames: proto.upvalueNames,
     );
   }
 
-  _PeepholeResult _peephole(List<LuaBytecodeInstructionWord> code) {
+  _PeepholeResult _peephole(
+    List<LuaBytecodeInstructionWord> code, {
+    required bool preserveCallNames,
+  }) {
     if (code.length < 2) {
       return (code: code, removePcs: const <int>{}, oldToNewPc: const <int>[]);
     }
@@ -113,6 +125,7 @@ class LuaBytecodePeepholePass {
         // Merge consecutive LOADNILs.
         if (inst.opcode == Opcode.loadNil &&
             next.opcode == Opcode.loadNil &&
+            !branchTargets.contains(nextIndex) &&
             next.a == inst.a + inst.b + 1) {
           result[i] = LuaBytecodeInstructionWord.abc(
             opcode: Opcode.loadNil.code,
@@ -166,9 +179,12 @@ class LuaBytecodePeepholePass {
           continue;
         }
 
-        // MOVE r1, r2; MOVE r2, r1 → keep first only
-        if (_isMove(inst) &&
+        // Keep the reverse MOVE after assignment to a local. It carries the
+        // source of a following call for debug.getinfo's name lookup.
+        if (!preserveCallNames &&
+            _isMove(inst) &&
             _isMove(next) &&
+            !branchTargets.contains(nextIndex) &&
             inst.a == next.b &&
             inst.b == next.a) {
           removePcs.add(nextIndex);
@@ -731,15 +747,5 @@ List<LuaBytecodeLocalVariableDebugInfo> _remapLocals(
         endPc: mapPc(local.endPc),
         register: local.register,
       ),
-  ];
-}
-
-List<int> _remapLineInfo(List<int> lineInfo, Set<int> removePcs) {
-  if (removePcs.isEmpty || lineInfo.isEmpty) {
-    return lineInfo;
-  }
-  return [
-    for (var oldPc = 0; oldPc < lineInfo.length; oldPc++)
-      if (!removePcs.contains(oldPc)) lineInfo[oldPc],
   ];
 }

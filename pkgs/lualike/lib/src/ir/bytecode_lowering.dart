@@ -75,7 +75,8 @@ LuaBytecodePrototype lowerIrPrototypeToLuaBytecodePrototype(
     prototype.instructions,
     tempBase: tempBase,
   );
-  final hiddenVarargCount = isMainPrototype || prototype.isVararg
+  final flags = _prototypeFlags(prototype, isMainPrototype: isMainPrototype);
+  final hiddenVarargCount = flags == LuaBytecodePrototypeFlags.hasHiddenVarargs
       ? prototype.paramCount + 1
       : 0;
   final closeUpvalues =
@@ -85,9 +86,10 @@ LuaBytecodePrototype lowerIrPrototypeToLuaBytecodePrototype(
       prototype.instructions.any(
         (instruction) => instruction.opcode == LualikeIrOpcode.tbc,
       );
-  final instructions = _lowerReturnFrames(
+  final instructions = _lowerFrameInstructions(
     loweredInstructions.instructions,
     varargCount: hiddenVarargCount,
+    namedVarargRegister: prototype.namedVarargRegister,
     closeUpvalues: closeUpvalues,
   );
   final pcMap = loweredInstructions.pcMap;
@@ -128,8 +130,17 @@ LuaBytecodePrototype lowerIrPrototypeToLuaBytecodePrototype(
     pcMap,
   );
   // Keep register + remapped PCs. Serialize drops register; parse re-infers.
+  // The wire format omits register numbers: the ordinal of each active
+  // local is its register. Scope finalization order is not declaration order.
+  final orderedLocals = [...?debugInfo?.localNames]
+    ..sort((a, b) {
+      final byStart = a.startPc.compareTo(b.startPc);
+      return byStart != 0
+          ? byStart
+          : (a.register ?? 0).compareTo(b.register ?? 0);
+    });
   final locals = List<LuaBytecodeLocalVariableDebugInfo>.unmodifiable(
-    (debugInfo?.localNames ?? const <LocalDebugEntry>[]).map(
+    orderedLocals.map(
       (entry) => LuaBytecodeLocalVariableDebugInfo(
         name: entry.name,
         startPc: _remapPc(entry.startPc, pcMap),
@@ -147,7 +158,7 @@ LuaBytecodePrototype lowerIrPrototypeToLuaBytecodePrototype(
     lineDefined: isMainPrototype ? 0 : prototype.lineDefined,
     lastLineDefined: prototype.lastLineDefined,
     parameterCount: prototype.paramCount,
-    flags: _prototypeFlags(prototype, isMainPrototype: isMainPrototype),
+    flags: flags,
     // Reserve only scratch slots actually used by mechanical expansions.
     // Do not scan raw ABC fields as registers: immediate and constant fields
     // can contain values that look like register indices.
@@ -159,7 +170,9 @@ LuaBytecodePrototype lowerIrPrototypeToLuaBytecodePrototype(
     constants: constants,
     upvalues: upvalues,
     prototypes: children,
-    source: debugInfo?.absoluteSourcePath ?? sourceName,
+    source: debugInfo?.absoluteSourcePath == null
+        ? sourceName
+        : '@${debugInfo!.absoluteSourcePath}',
     lineInfo: debugLines.lineInfo,
     absoluteLineInfo: debugLines.absoluteLineInfo,
     localVariables: locals,
@@ -188,14 +201,13 @@ int _prototypeFlags(
   LualikeIrPrototype prototype, {
   required bool isMainPrototype,
 }) {
-  var flags = 0;
-  if (prototype.isVararg || isMainPrototype) {
-    flags |= LuaBytecodePrototypeFlags.hasHiddenVarargs;
-  }
   if (prototype.namedVarargRegister != null) {
-    flags |= LuaBytecodePrototypeFlags.hasVarargTable;
+    return LuaBytecodePrototypeFlags.hasVarargTable;
   }
-  return flags;
+  if (prototype.isVararg || isMainPrototype) {
+    return LuaBytecodePrototypeFlags.hasHiddenVarargs;
+  }
+  return 0;
 }
 
 LuaBytecodeConstant _lowerConstant(LualikeIrConstant constant) {
@@ -268,9 +280,10 @@ LuaBytecodeInstructionWord _lowerInstruction(LualikeIrInstruction instruction) {
   );
 }
 
-List<LuaBytecodeInstructionWord> _lowerReturnFrames(
+List<LuaBytecodeInstructionWord> _lowerFrameInstructions(
   List<LuaBytecodeInstructionWord> words, {
   required int varargCount,
+  required int? namedVarargRegister,
   required bool closeUpvalues,
 }) {
   final returnOpcode = LuaBytecodeOpcodes.byName('RETURN').code;
@@ -278,6 +291,14 @@ List<LuaBytecodeInstructionWord> _lowerReturnFrames(
   return List<LuaBytecodeInstructionWord>.unmodifiable([
     for (final word in words)
       switch (word.opcode.luaName) {
+        'VARARG' when namedVarargRegister != null =>
+          LuaBytecodeInstructionWord.abc(
+            opcode: word.opcode.code,
+            a: word.a,
+            b: namedVarargRegister,
+            c: word.c,
+            k: true,
+          ),
         'RETURN0' => LuaBytecodeInstructionWord.abc(
           opcode: varargCount != 0 || closeUpvalues || word.kFlag
               ? returnOpcode
@@ -1346,26 +1367,5 @@ _lowerDebugLines(List<int>? lines, int instructionCount, List<int> pcMap) {
     }
   }
 
-  final lineInfo = List<int>.filled(instructionCount, 0, growable: false);
-  final absoluteLineInfo = <LuaBytecodeAbsLineInfo>[
-    LuaBytecodeAbsLineInfo(pc: 0, line: normalized.first),
-  ];
-
-  for (var index = 1; index < normalized.length; index++) {
-    if (index % LuaBytecodeDebugLayout.maxInstructionsWithoutAbsoluteLineInfo ==
-        0) {
-      absoluteLineInfo.add(
-        LuaBytecodeAbsLineInfo(pc: index, line: normalized[index]),
-      );
-      continue;
-    }
-    lineInfo[index] = normalized[index] - normalized[index - 1];
-  }
-
-  return (
-    lineInfo: List<int>.unmodifiable(lineInfo),
-    absoluteLineInfo: List<LuaBytecodeAbsLineInfo>.unmodifiable(
-      absoluteLineInfo,
-    ),
-  );
+  return LuaBytecodeDebugLayout.encodeLines(normalized);
 }

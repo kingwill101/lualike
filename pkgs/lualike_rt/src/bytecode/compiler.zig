@@ -17,9 +17,10 @@ const readonly = @import("../frontend/readonly.zig");
 const jumps = @import("../frontend/goto.zig");
 pub const Diagnostic = readonly.Diagnostic;
 
-/// Bound parser recursion and work while allowing medium constructors (including
-/// the 257-element regression case).
-pub const max_source_tokens = 4096;
+/// Bound parser recursion and work while allowing the checked-in suite files.
+/// The compiler still enforces tighter register, constant, function, and chunk
+/// limits below; this is only the lexer token budget.
+pub const max_source_tokens = 65536;
 
 /// Compiles source and returns an allocator-owned bytecode prototype.
 ///
@@ -73,7 +74,15 @@ pub fn compileDiagnosed(allocator: std.mem.Allocator, source: []const u8, diagno
         return err;
     };
     try readonly.validate(p.arena.allocator(), allocator, source, chunk.stats, diagnostic);
-    var emitter: Emitter = .{ .allocator = allocator, .source = source, .diagnostic = diagnostic, .statement_lines = &p.statement_lines };
+    // Only the lookup table is scratch; its keys back the emitted constants.
+    var literal_strings = std.StringHashMap(void).init(p.arena.allocator());
+    var emitter: Emitter = .{
+        .allocator = allocator,
+        .literal_strings = &literal_strings,
+        .source = source,
+        .diagnostic = diagnostic,
+        .statement_lines = &p.statement_lines,
+    };
     defer emitter.deinit();
     const prototype = try allocator.create(vm.Prototype);
     prototype.* = try emitter.finish(chunk.stats, p.last_token_line);
@@ -86,6 +95,7 @@ pub fn compileDiagnosed(allocator: std.mem.Allocator, source: []const u8, diagno
 /// Lists are scratch state until `finish` transfers them into a prototype.
 const Emitter = struct {
     allocator: std.mem.Allocator,
+    literal_strings: *std.StringHashMap(void),
     source: []const u8,
     diagnostic: *Diagnostic,
     jump_plan: ?jumps.Plan = null,
@@ -641,10 +651,12 @@ const Emitter = struct {
     fn constant(self: *Emitter, value: vm.Constant) !u32 {
         if (self.constants.items.len >= 0x20000) return error.SourceCompileLimit;
         const index: u32 = @intCast(self.constants.items.len);
-        const owned = if (value == .string)
-            vm.Constant{ .string = try self.allocator.dupe(u8, value.string) }
-        else
-            value;
+        var owned = value;
+        if (value == .string) {
+            const entry = try self.literal_strings.getOrPut(value.string);
+            if (!entry.found_existing) entry.key_ptr.* = try self.allocator.dupe(u8, value.string);
+            owned.string = entry.key_ptr.*;
+        }
         try self.constants.append(self.allocator, owned);
         return index;
     }
@@ -730,6 +742,7 @@ const Emitter = struct {
             return error.UnsupportedSourceFunction;
         var child: Emitter = .{
             .allocator = self.allocator,
+            .literal_strings = self.literal_strings,
             .source = self.source,
             .diagnostic = self.diagnostic,
             .parent = self,

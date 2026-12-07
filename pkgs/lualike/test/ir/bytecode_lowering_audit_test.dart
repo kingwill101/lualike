@@ -165,6 +165,25 @@ void main() {
       expect(returned.c, equals(2));
     });
 
+    test('named varargs use the fixed-parameter slot for GETVARG', () {
+      final artifact =
+          CompilePipeline(
+            config: CompilePipelineConfig.luaBytecodeOptimized(),
+          ).compileSource('''
+return function(i, ...args) return args[i] end,
+       function(...args) return function(i) return args[i] end end
+''');
+      final children = const LuaBytecodeParser()
+          .parse(artifact.serializedBytes)
+          .mainPrototype
+          .prototypes;
+      final lookup = children.first;
+      expect(lookup.needsVarargTable, isFalse);
+      expect(lookup.hasHiddenVarargs, isTrue);
+      expect(lookup.code.singleWhere((w) => w.opcode == Opcode.getVarArg).b, 1);
+      expect(children.last.needsVarargTable, isTrue);
+    });
+
     test('vararg child open returns carry their hidden-frame count', () {
       final artifact = CompilePipeline(
         config: CompilePipelineConfig.luaBytecodeOptimized(),

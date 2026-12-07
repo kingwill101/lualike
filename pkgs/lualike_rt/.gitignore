@@ -2,6 +2,8 @@
 zig-out/
 lualike_rt*.a
 liblualike_rt.a
+playground/build/
+playground/web/lualike_rt_wasm.wasm
 *.o
 *.a
 test_runner

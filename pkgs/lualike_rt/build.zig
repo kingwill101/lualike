@@ -95,4 +95,46 @@ pub fn build(b: *std.Build) void {
     const runner_step = b.step("test-runner", "Run exported C ABI regression tests");
     runner_step.dependOn(&runner_run.step);
     test_step.dependOn(&runner_run.step);
+
+    // Portable bytecode VM asset. This root intentionally excludes the source
+    // engine and native libc/platform providers; browser hosts install files,
+    // streams, and callbacks through HostServices.
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm_module = b.createModule(.{
+        .root_source_file = b.path("src/wasm.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+        .single_threaded = true,
+    });
+    const wasm = b.addExecutable(.{
+        .name = "lualike_rt_wasm",
+        .root_module = wasm_module,
+        .use_llvm = llvm,
+        .use_lld = lld,
+    });
+    wasm.entry = .disabled;
+    wasm.rdynamic = true;
+    wasm.export_memory = true;
+    const wasm_step = b.step("wasm", "Build the portable bytecode Wasm asset");
+    wasm_step.dependOn(&b.addInstallArtifact(wasm, .{}).step);
+
+    // Diagnostic source-to-bytecode round-trip CLI. This intentionally stays
+    // separate from NativeLuaSession, whose source entrypoint is a tree-walk
+    // interpreter.
+    const source_bytecode_module = b.createModule(.{
+        .root_source_file = b.path("src/source_bytecode_cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const source_bytecode = b.addExecutable(.{
+        .name = "lualike_rt_source_bytecode",
+        .root_module = source_bytecode_module,
+        .use_llvm = llvm,
+        .use_lld = lld,
+    });
+    b.installArtifact(source_bytecode);
 }

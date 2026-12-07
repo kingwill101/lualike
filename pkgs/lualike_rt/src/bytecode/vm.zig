@@ -1203,6 +1203,17 @@ const Execution = struct {
                         return error.LuaError;
                     }
                 },
+                opcodes.check_global => {
+                    const key = proto.constants[word >> 15];
+                    const receiver = try readRegister(registers, a);
+                    const scope: Constant = if (receiver == .nil or std.mem.eql(u8, key.string, "_ENV"))
+                        .{ .table = try env.globalTable() }
+                    else
+                        receiver;
+                    const result = try self.getIndexAt(frame, pc, proto.max_stack, scope, key) orelse continue;
+                    if (result != .nil)
+                        return self.typeFailure("global '{s}' already defined", .{key.string});
+                },
                 opcodes.call, opcodes.tail_call => {
                     switch (try self.call(frame, pc, a, b, c, previous_top, op == opcodes.tail_call)) {
                         .root => |value| return execution_result.root(value, environment),
@@ -1490,8 +1501,26 @@ const Execution = struct {
                         .resumed => continue,
                     }
                 },
-                opcodes.mm_bin, opcodes.mm_bin_i, opcodes.mm_bin_k => return error.UnsupportedMetamethodOpcode,
-                else => return error.UnsupportedOpcode,
+                opcodes.mm_bin, opcodes.mm_bin_i, opcodes.mm_bin_k => {
+                    const name: opcodes.Opcode = @enumFromInt(op);
+                    const detail = try std.fmt.allocPrint(
+                        self.allocator,
+                        "unsupported opcode {s} ({d}) at pc {d} [0x{x}]",
+                        .{ @tagName(name), op, pc, proto.code[pc] },
+                    );
+                    defer self.allocator.free(detail);
+                    return self.locatedError(proto, pc, detail);
+                },
+                else => {
+                    const name: opcodes.Opcode = @enumFromInt(op);
+                    const detail = try std.fmt.allocPrint(
+                        self.allocator,
+                        "unsupported opcode {s} ({d}) at pc {d} [0x{x}]",
+                        .{ @tagName(name), op, pc, proto.code[pc] },
+                    );
+                    defer self.allocator.free(detail);
+                    return self.locatedError(proto, pc, detail);
+                },
             }
             frame.pc = pc + 1;
         }
@@ -1787,8 +1816,15 @@ const Execution = struct {
             },
             .index => |op| {
                 const value = try readRegister(frame.registers.items, op.a);
-                try frame.ensureRegisters(self.env.heap(), @as(usize, op.a) + 1);
-                frame.registers.items[op.a] = try self.env.ownValue(value);
+                const proto = frame.function.prototype;
+                const word = proto.code[op.pc];
+                if (field(word, 0, 7) == opcodes.check_global) {
+                    frame.registers.items[op.a] = null;
+                    if (value != .nil)
+                        return self.typeFailure("global '{s}' already defined", .{proto.constants[word >> 15].string});
+                } else {
+                    frame.registers.items[op.a] = try self.env.ownValue(value);
+                }
                 frame.pc = @as(usize, op.pc) + 1;
             },
             .newindex => |op| frame.pc = @as(usize, op.pc) + 1,
@@ -1849,10 +1885,56 @@ const Execution = struct {
         defer scratch.deinit();
         const allocator = scratch.allocator();
         const source = if (proto.source_name) |name| @import("../frontend/parser.zig").shortSource(allocator, name) catch |err| return err else "?";
-        const message = if (pc < proto.lines.len)
+        const location = if (pc < proto.lines.len)
             std.fmt.allocPrint(allocator, "{s}:{d}: {s}", .{ source, proto.lines[pc], detail }) catch |err| return err
         else
             std.fmt.allocPrint(allocator, "{s}:?: {s}", .{ source, detail }) catch |err| return err;
+        // A protected call returns the Lua error object itself. Keep the host
+        // diagnostic traceback out of errors observed by pcall or xpcall.
+        if (self.env.current_thread) |thread| {
+            if (!thread.is_main) {
+                self.env.setError(.{ .string = location }) catch |err| return err;
+                return error.LuaError;
+            }
+        }
+        var execution: ?*Execution = self;
+        while (execution) |active| : (execution = active.parent) {
+            for (active.stack.items) |frame| {
+                if (frame.protected_prefixes != 0) {
+                    self.env.setError(.{ .string = location }) catch |err| return err;
+                    return error.LuaError;
+                }
+            }
+        }
+        var trace: std.ArrayList(u8) = .empty;
+        defer trace.deinit(allocator);
+        try trace.appendSlice(allocator, location);
+        try trace.appendSlice(allocator, "\nstack traceback:");
+        var index = self.stack.items.len;
+        while (index > 0) {
+            index -= 1;
+            const frame = self.stack.items[index];
+            const frame_proto = frame.function.prototype;
+            const frame_source = if (frame_proto.source_name) |name|
+                @import("../frontend/parser.zig").shortSource(allocator, name) catch "?"
+            else
+                "?";
+            const line_pc = if (index + 1 < self.stack.items.len)
+                self.stack.items[index + 1].call_pc orelse frame.pc
+            else
+                pc;
+            const line = if (line_pc < frame_proto.lines.len)
+                frame_proto.lines[line_pc]
+            else
+                @as(i32, -1);
+            const frame_text = try std.fmt.allocPrint(
+                allocator,
+                "\n\t{s}:{d}: in function",
+                .{ frame_source, line },
+            );
+            try trace.appendSlice(allocator, frame_text);
+        }
+        const message = trace.items;
         self.env.setError(.{ .string = message }) catch |err| return err;
         return error.LuaError;
     }
@@ -2296,6 +2378,21 @@ const Execution = struct {
                 value = self.invokeOne(handler, &.{value}) catch |handler_error| {
                     self.handler_trace = null;
                     value = try self.errorValue(handler_error);
+                    // A failing handler can create a fresh chain of long error
+                    // strings on every retry, without returning to the main
+                    // dispatch loop. Collect between invocations while the
+                    // error and all protected handlers are still rooted.
+                    if (self.parent == null and self.env.gc_running and !self.env.finalizing) {
+                        if (self.env.string_store) |store| {
+                            if (store.bytes_used > store.byte_limit / 2 and store.collectible.count() != 0) {
+                                const start = self.native_roots.items.len;
+                                defer self.native_roots.shrinkRetainingCapacity(start);
+                                for (handlers) |slot| if (slot) |h| try self.native_roots.append(self.env.heap(), h);
+                                try self.native_roots.append(self.env.heap(), value);
+                                _ = try self.collect(null);
+                            }
+                        }
+                    }
                     continue;
                 };
                 break;

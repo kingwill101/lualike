@@ -257,7 +257,7 @@ const Reader = struct {
 pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Prototype {
     if (bytes.len > max_chunk_bytes) return error.ChunkLimitExceeded;
     const string_capacity = @min(bytes.len / 2, max_saved_strings);
-    const string_budget = string_capacity * @sizeOf(?[]const u8);
+    const string_budget = string_capacity *% @sizeOf(?[]const u8);
     var reader = Reader{
         .bytes = bytes,
         .allocation_remaining = max_chunk_bytes - string_budget,

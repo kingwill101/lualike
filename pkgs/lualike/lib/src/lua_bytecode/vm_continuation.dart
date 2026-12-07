@@ -343,7 +343,9 @@ List<MapEntry<String, Value>> _bytecodeFrameLocals(CallFrame frame) {
   final closure = rawLuaSlot(frame.callable);
   final isMainChunkFrame =
       closure is LuaBytecodeClosure && closure.debugInfo.what == 'main';
-  if (!isMainChunkFrame && _frameDebugVarargs(frame) != null) {
+  if (!isMainChunkFrame &&
+      _frameDebugVarargs(frame) != null &&
+      !frame.debugLocals.any((entry) => entry.key == '(vararg table)')) {
     locals.add(MapEntry('(vararg table)', nilValue));
   }
   locals.addAll(frame.debugLocals);

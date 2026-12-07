@@ -26,6 +26,28 @@ abstract final class LuaBytecodePrototypeFlags {
 abstract final class LuaBytecodeDebugLayout {
   static const int absLineInfoMarker = -0x80;
   static const int maxInstructionsWithoutAbsoluteLineInfo = 128;
+
+  /// Encode absolute source lines into Lua's signed-byte deltas and checkpoints.
+  static ({List<int> lineInfo, List<LuaBytecodeAbsLineInfo> absoluteLineInfo})
+  encodeLines(List<int> lines) {
+    final deltas = <int>[];
+    final checkpoints = <LuaBytecodeAbsLineInfo>[];
+    for (var pc = 0; pc < lines.length; pc++) {
+      final delta = pc == 0 ? 0 : lines[pc] - lines[pc - 1];
+      if (pc % maxInstructionsWithoutAbsoluteLineInfo == 0 ||
+          delta <= absLineInfoMarker ||
+          delta > 127) {
+        checkpoints.add(LuaBytecodeAbsLineInfo(pc: pc, line: lines[pc]));
+        deltas.add(absLineInfoMarker);
+      } else {
+        deltas.add(delta);
+      }
+    }
+    return (
+      lineInfo: List.unmodifiable(deltas),
+      absoluteLineInfo: List.unmodifiable(checkpoints),
+    );
+  }
 }
 
 final class LuaBytecodeChunkHeader {

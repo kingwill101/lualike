@@ -128,12 +128,7 @@ class IrFrame {
        ),
        varargs = prototype.isVararg && args.length > prototype.paramCount
            ? List<dynamic>.from(args.sublist(prototype.paramCount))
-           : <dynamic>[],
-       _constFlags = List<bool>.from(prototype.registerConstFlags),
-       _constSealed = List<bool>.filled(
-         prototype.registerConstFlags.length,
-         false,
-       ) {
+           : <dynamic>[] {
     final paramCount = prototype.paramCount;
     for (var i = 0; i < paramCount; i++) {
       setRegister(i, i < args.length ? args[i] : null);
@@ -148,8 +143,8 @@ class IrFrame {
   final List<dynamic> registers;
   final List<LualikeIrUpvalueCell> upvalues;
   final List<dynamic> varargs;
-  final List<bool> _constFlags;
-  final List<bool> _constSealed;
+  // Prototypes without lexical metadata retain the old frame-wide seal.
+  final Map<int, LocalDebugEntry?> _sealedBindings = {};
   int lastExecutedPc = -1;
   int pc = 0;
   int returnBase;
@@ -170,20 +165,14 @@ class IrFrame {
     if (index >= registers.length) {
       registers.length = index + 1;
     }
-    if (index < _constFlags.length && _constFlags[index]) {
-      if (_constSealed[index]) {
-        final opcode =
-            lastExecutedPc >= 0 &&
-                lastExecutedPc < prototype.instructions.length
-            ? prototype.instructions[lastExecutedPc].opcode.name
-            : 'unknown';
-        // Temporary instrumentation
-        // ignore: avoid_print
-        print(
-          'Const write violation at register $index (pc=$lastExecutedPc, opcode=$opcode)',
-        );
+    if (_sealedBindings.containsKey(index)) {
+      final binding = _sealedBindings[index];
+      if (binding == null ||
+          (lastExecutedPc >= binding.startPc &&
+              lastExecutedPc < binding.endPc)) {
         throw LuaError('attempt to assign to const variable');
       }
+      _sealedBindings.remove(index);
     }
     registers[index] = value;
     if (index >= top) {
@@ -192,8 +181,18 @@ class IrFrame {
   }
 
   void sealConstRegister(int index) {
-    if (index >= 0 && index < _constSealed.length) {
-      _constSealed[index] = true;
+    final flags = prototype.registerConstFlags;
+    if (index < 0 || index >= flags.length || !flags[index]) return;
+    _sealedBindings[index] = null;
+    for (final binding
+        in prototype.debugInfo?.localNames ?? const <LocalDebugEntry>[]) {
+      if (binding.register == index &&
+          (binding.startPc == lastExecutedPc + 1 ||
+              (binding.startPc == lastExecutedPc &&
+                  binding.endPc > lastExecutedPc))) {
+        _sealedBindings[index] = binding;
+        break;
+      }
     }
   }
 
@@ -405,7 +404,9 @@ class LualikeIrVm {
       IrFrame(
         prototype: chunk.mainPrototype,
         args: const [],
-        capturedUpvalues: const <LualikeIrUpvalueCell>[],
+        capturedUpvalues: [
+          LualikeIrUpvalueCell.closed(environment.get('_ENV')),
+        ],
         returnBase: 0,
         expectedResults: _returnAll,
         runtime: runtime,
