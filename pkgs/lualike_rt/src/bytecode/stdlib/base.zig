@@ -1,5 +1,6 @@
 //! Base library for the typed bytecode VM.
 const std = @import("std");
+const stdin_wire = @import("../../testing/tripwire.zig").module(enum { reserve }, error{OutOfMemory});
 const files = @import("files.zig");
 const shared = @import("../../shared/base_operations.zig");
 
@@ -344,21 +345,44 @@ pub fn Library(comptime Core: type) type {
                 .failure => |message| loadFailure(ctx, message),
             };
         }
+        fn readStdin(ctx: *Core.NativeContext, limit: usize) ![]u8 {
+            var input: std.ArrayList(u8) = .empty;
+            defer input.deinit(ctx.allocator);
+            while (true) {
+                const count = @min(4096, (limit - input.items.len) +| 1);
+                try stdin_wire.check(.reserve);
+                try input.ensureUnusedCapacity(ctx.allocator, count);
+                const dest = input.unusedCapacitySlice()[0..count];
+                const n = if (ctx.environment.provides(.stdin_read)) blk: {
+                    const value = try ctx.environment.service(.stdin_read, &.{.{ .integer = @intCast(count) }});
+                    if (value == .nil) break :blk 0;
+                    if (value != .string or value.string.len > count) return error.InvalidHostResult;
+                    @memcpy(dest[0..value.string.len], value.string);
+                    break :blk value.string.len;
+                } else try @import("platform_io.zig").readStdin(dest);
+                if (n == 0) break;
+                if (n > limit - input.items.len) return error.FileTooLarge;
+                input.items.len += n;
+            }
+            return input.toOwnedSlice(ctx.allocator);
+        }
+
         fn loadFile(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
-            if (args.len == 0 or args[0] != .string)
+            const path: ?[]const u8 = if (args.len == 0 or args[0] == .nil) null else Adapter.text(args[0]) orelse
                 return Adapter.fail(ctx, null, "bad argument #1 to 'loadfile' (string expected)");
             const mode = try loadMode(ctx, args, 1, "loadfile");
-            const path = args[0].string;
-            const virtual = ctx.environment.readHostFile(ctx.allocator, path, Core.max_chunk_bytes) catch |err|
-                return loadFailure(ctx, @errorName(err));
-            const resolved = virtual orelse if (ctx.environment.provides(.module_file)) null else files.readFile(ctx.allocator, path, Core.max_chunk_bytes) catch |err| return loadFailure(ctx, @errorName(err));
-            const bytes = resolved orelse
-                return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "cannot open {s}", .{path}));
+            const bytes = if (path) |filename| blk: {
+                const virtual = ctx.environment.readHostFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err|
+                    return loadFailure(ctx, @errorName(err));
+                const resolved = virtual orelse if (ctx.environment.provides(.module_file)) null else files.readFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err| return loadFailure(ctx, @errorName(err));
+                break :blk resolved orelse return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "cannot open {s}", .{filename}));
+            } else readStdin(ctx, Core.max_chunk_bytes) catch |err| return loadFailure(ctx, @errorName(err));
             const source = files.chunkBody(bytes);
             const binary = source.len != 0 and source[0] == 0x1b;
             if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
                 return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "attempt to load a {s} chunk (mode is '{s}')", .{ if (binary) "binary" else "text", mode }));
-            const chunk = try compileChunk(ctx, source, try std.fmt.allocPrint(ctx.allocator, "@{s}", .{path}), if (args.len > 2) args[2] else null);
+            const name = if (path) |filename| try std.fmt.allocPrint(ctx.allocator, "@{s}", .{filename}) else "=stdin";
+            const chunk = try compileChunk(ctx, source, name, if (args.len > 2) args[2] else null);
             return switch (chunk) {
                 .function => |value| Adapter.one(ctx, value),
                 .failure => |message| loadFailure(ctx, message),
@@ -434,4 +458,41 @@ pub fn Library(comptime Core: type) type {
             try env.set("_VERSION", .{ .string = "Lua 5.5" });
         }
     };
+}
+
+test "loadfile stdin reads bounded provider chunks and retries before consuming input" {
+    const vm = @import("../vm.zig");
+    const Provider = struct {
+        offset: usize = 0,
+        fn call(raw: *anyopaque, op: vm.Environment.Service, args: []const vm.Constant) anyerror!vm.Constant {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(vm.Environment.Service.stdin_read, op);
+            const source = "return 42";
+            if (self.offset == source.len) return .nil;
+            const n = @min(source.len - self.offset, @as(usize, @intCast(args[0].integer)), 3);
+            const start = self.offset;
+            self.offset += n;
+            return .{ .string = source[start..self.offset] };
+        }
+    };
+    var host: Provider = .{};
+    var env: vm.Environment = .{ .allocator = std.testing.allocator, .host = .{ .context = &host }, .service_call = Provider.call, .service_mask = @as(u32, 1) << @intFromEnum(vm.Environment.Service.stdin_read) };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var output: std.ArrayList(vm.Constant) = .empty;
+    defer output.deinit(env.heap());
+    var ctx: vm.NativeContext = .{ .allocator = arena.allocator(), .environment = &env, .output = &output };
+    defer stdin_wire.reset();
+    stdin_wire.errorAlways(.reserve, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, Library(vm).readStdin(&ctx, 9));
+    try stdin_wire.end(.reset);
+    try std.testing.expectEqual(0, host.offset);
+    try std.testing.expectEqualStrings("return 42", try Library(vm).readStdin(&ctx, 9));
+    host.offset = 0;
+    try std.testing.expectError(error.FileTooLarge, Library(vm).readStdin(&ctx, 8));
+    host.offset = 0;
+    try vm.openLibraries(&env);
+    const chunk = try @import("../compiler.zig").compile(ctx.allocator, "return assert(loadfile(nil, 't'))()");
+    try std.testing.expectEqual(42, (try vm.executeWithEnvironment(ctx.allocator, chunk.*, &env)).?.integer);
 }

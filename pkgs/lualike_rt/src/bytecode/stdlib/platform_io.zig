@@ -32,6 +32,14 @@ pub fn writeStdout(bytes: []const u8) !void {
         return error.OutputFailed;
 }
 
+/// Read from the same buffered stdin used by io.read and numeric lookahead.
+pub fn readStdin(dest: []u8) !usize {
+    const stream: *c.FILE = @ptrCast(@alignCast(standardStream(0) orelse return error.ReadFailed));
+    const count = c.fread(dest.ptr, 1, dest.len, stream);
+    if (c.ferror(stream) != 0) return error.ReadFailed;
+    return count;
+}
+
 pub const OpenResult = union(enum) {
     stream: *anyopaque,
     errno: c_int,
