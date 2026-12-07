@@ -129,6 +129,13 @@ test "standalone file and Zig filesystem operations agree on Unicode paths" {
         \\local result = ""
         \\for line in io.lines(path .. ".txt") do result = result .. line end
         \\assert(os.remove(path .. ".txt"))
+        \\local missing = path .. ".txt"
+        \\local f, message, code = io.open(missing)
+        \\local _, _, removeCode = os.remove(missing)
+        \\assert(f == nil and code > 0 and code == removeCode)
+        \\assert(message:find(missing, 1, true))
+        \\local ok, err = pcall(io.lines, missing)
+        \\assert(not ok and err:find(message, 1, true))
         \\return result
     );
     const result = try lua.vm.executeWithEnvironment(allocator, chunk.*, &env);
