@@ -3,8 +3,10 @@ const platform = @import("../../bytecode/stdlib/platform_io.zig");
 
 pub const tripwire = @import("../../testing/tripwire.zig").module(enum { create_registry, reserve_handle }, error{OutOfMemory});
 const Input = @import("file_input.zig");
+const Output = @import("file_output.zig");
 const Stream = union(enum) {
     input: *Input,
+    output: *Output,
     stdio: *anyopaque,
 };
 
@@ -40,6 +42,7 @@ pub fn Library(comptime Core: type) type {
         fn closeStream(stream: Stream) bool {
             switch (stream) {
                 .input => |input| input.close(),
+                .output => |output| output.close() catch return false,
                 .stdio => |file| return c_fclose(file) == 0,
             }
             return true;
@@ -74,9 +77,13 @@ pub fn Library(comptime Core: type) type {
             if (files.next == std.math.maxInt(u32)) return null;
             tripwire.check(.reserve_handle) catch return null;
             files.streams.ensureUnusedCapacity(Core.Alloc, 1) catch return null;
-            const stream: Stream = if (std.mem.eql(u8, mode, "r")) .{ .input = Input.open(Core.Alloc, path) catch return null } else switch (platform.openPath(Core.Alloc, path, mode) catch return null) {
-                .stream => |stream| .{ .stdio = stream },
-                .errno => return null,
+            const stream: Stream = switch (mode[0]) {
+                'r' => .{ .input = Input.open(Core.Alloc, path) catch return null },
+                'w' => .{ .output = Output.create(Core.Alloc, path) catch return null },
+                else => switch (platform.openPath(Core.Alloc, path, mode) catch return null) {
+                    .stream => |stream| .{ .stdio = stream },
+                    .errno => return null,
+                },
             };
             const id = files.next;
             files.next += 1;
@@ -121,6 +128,7 @@ pub fn Library(comptime Core: type) type {
             const h = streamForHandle(state.io_context, if (n >= 1 and args[0].type == .number) handle(args[0].payload.n) orelse return nilResult(r, nr) else state.default_input) orelse return nilResult(r, nr);
             const line = switch (h) {
                 .input => |input| input.readLine(),
+                .output => return nilResult(r, nr),
                 .stdio => |stream| platform.readLine(Core.Alloc, stream, false),
             } catch return nilResult(r, nr);
             if (line) |bytes| {
@@ -136,28 +144,32 @@ pub fn Library(comptime Core: type) type {
                 arg_start = 1;
                 break :blk handle(args[0].payload.n) orelse return nilResult(r, nr);
             } else state.default_output) orelse return nilResult(r, nr);
-            if (dest == .input) {
-                Core.lualike_pushnumber(&r[0], 0);
-                nr.* = 1;
-                return;
-            }
-            const h = dest.stdio;
             var written: usize = 0;
-            for (arg_start..@as(usize, @intCast(n))) |i| {
-                if (args[i].type == .string) {
-                    if (args[i].payload.s) |s| written += c_fwrite(s.data, 1, s.len, h);
-                } else if (args[i].type == .number) {
-                    var fmt_buf: [64]u8 = undefined;
-                    const fmt_s = std.fmt.bufPrint(&fmt_buf, "{d}", .{args[i].payload.n}) catch "";
-                    written += c_fwrite(fmt_s.ptr, 1, fmt_s.len, h);
-                }
+            for (args[arg_start..@intCast(n)]) |value| {
+                var buffer: [64]u8 = undefined;
+                const bytes = switch (value.type) {
+                    .string => if (value.payload.s) |str| str.data[0..str.len] else continue,
+                    .number => std.fmt.bufPrint(&buffer, "{d}", .{value.payload.n}) catch continue,
+                    else => continue,
+                };
+                const count = switch (dest) {
+                    .output => |output| output.write(bytes),
+                    .stdio => |stream| c_fwrite(bytes.ptr, 1, bytes.len, stream),
+                    .input => 0,
+                };
+                written += count;
+                if (count != bytes.len) break;
             }
             Core.lualike_pushnumber(&r[0], @as(f64, @floatFromInt(written)));
             nr.* = 1;
         }
         pub fn stdIoFlush(state: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             const h = streamForHandle(state.io_context, if (n >= 1 and args[0].type == .number) handle(args[0].payload.n) orelse return nilResult(r, nr) else state.default_output) orelse return nilResult(r, nr);
-            if (h == .stdio and c_fflush(h.stdio) != 0) return nilResult(r, nr);
+            switch (h) {
+                .output => |output| output.flush() catch return nilResult(r, nr),
+                .stdio => |stream| if (c_fflush(stream) != 0) return nilResult(r, nr),
+                .input => {},
+            }
             Core.lualike_pushboolean(&r[0], true);
             nr.* = 1;
         }
