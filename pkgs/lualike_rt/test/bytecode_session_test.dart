@@ -1102,7 +1102,7 @@ void main() {
           isA<NativeLuaException>().having(
             (error) => error.message,
             'message',
-            'attempt to call a nil value',
+            "attempt to call a nil value (field 'missing_function')",
           ),
         ),
       );
