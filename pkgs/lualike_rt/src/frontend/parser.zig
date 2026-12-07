@@ -92,6 +92,7 @@ pub const Lexer = struct {
     pos: usize = 0,
     line: u32 = 1,
     start: usize = 0,
+    malformed_number: ?[]const u8 = null,
     unfinished_short: ?Token = null,
     long_start_line: u32 = 1,
     long_comment: bool = false,
@@ -271,7 +272,22 @@ pub const Lexer = struct {
         return .{ .kind = .string, .start = content_start, .end = content_end, .line = prev, .is_long_string = true };
     }
 
+    fn finishMalformedNumber(self: *Lexer) void {
+        while (self.pos < self.source.len and
+            (isHexDigit(self.source[self.pos]) or self.source[self.pos] == '.')) self.pos += 1;
+        if (self.pos < self.source.len and
+            (isAlpha(self.source[self.pos]) or self.source[self.pos] == '_')) self.pos += 1;
+        self.malformed_number = self.source[self.start..self.pos];
+    }
+
+    fn numberContinues(self: *Lexer) bool {
+        if (self.pos == self.source.len) return false;
+        const c = self.source[self.pos];
+        return isAlpha(c) or c == '_' or c == '.';
+    }
+
     fn readNumber(self: *Lexer) (error{UnexpectedChar}!Token) {
+        errdefer self.finishMalformedNumber();
         const prev = self.line;
         const hex = self.source[self.pos] == '0' and self.pos + 1 < self.source.len and (self.source[self.pos + 1] == 'x' or self.source[self.pos + 1] == 'X');
         if (hex) {
@@ -294,7 +310,7 @@ pub const Lexer = struct {
                 while (self.pos < self.source.len and isDigit(self.source[self.pos])) self.pos += 1;
                 if (exp_start == self.pos) return error.UnexpectedChar;
             }
-            if (self.pos + 1 < self.source.len and self.source[self.pos] == '.' and self.source[self.pos + 1] == '.') return error.UnexpectedChar;
+            if (self.numberContinues()) return error.UnexpectedChar;
             return .{ .kind = if (float) .number else .integer, .start = self.start, .end = self.pos, .line = prev };
         }
         var float = self.source[self.pos] == '.';
@@ -313,7 +329,7 @@ pub const Lexer = struct {
             while (self.pos < self.source.len and isDigit(self.source[self.pos])) self.pos += 1;
             if (exp_start == self.pos) return error.UnexpectedChar;
         }
-        if (self.pos + 1 < self.source.len and self.source[self.pos] == '.' and self.source[self.pos + 1] == '.') return error.UnexpectedChar;
+        if (self.numberContinues()) return error.UnexpectedChar;
         return .{ .kind = if (float) .number else .integer, .start = self.start, .end = self.pos, .line = prev };
     }
 
@@ -1353,6 +1369,9 @@ pub const Parser = struct {
         }
         if (t.kind == .lbrace) return self.parseTableConstructor();
         if (t.kind == .function_kw) return self.parseFuncExp();
+        if (t.kind == .eof) {
+            if (self.diagnostic) |diagnostic| diagnostic.* = .{ .line = t.line, .message = "unexpected symbol near <eof>" };
+        }
         return error.ParseError;
     }
 
@@ -1959,6 +1978,19 @@ test "parser — Lua decimal and hexadecimal numerals" {
     try testing.expectEqual(@as(f64, 0.01), vals[6].*.number_literal);
     try testing.expect(vals[7].* == .binop);
     try testing.expectEqual(BinOp.concat, vals[7].*.binop.op);
+}
+
+test "numeral errors preserve the Lua scanner prefix and distinguish a missing operand" {
+    for ([_][]const u8{ "1print()", "1.2.3", "0xep-p", "123_foo" }, [_][]const u8{ "1p", "1.2.3", "0xep-p", "123_" }) |input, expected| {
+        var lexer = Lexer.init(input);
+        try testing.expectError(error.UnexpectedChar, lexer.next());
+        try testing.expectEqualStrings(expected, lexer.malformed_number.?);
+    }
+    var diagnostic: Diagnostic = .{};
+    var parser = Parser.initDiagnosed("return 0xe-", &diagnostic);
+    defer parser.deinit();
+    try testing.expectError(error.ParseError, parser.parseCompleteChunk());
+    try testing.expectEqualStrings("unexpected symbol near <eof>", diagnostic.message.?);
 }
 
 test "lexer — malformed numeric exponents and hex prefixes" {

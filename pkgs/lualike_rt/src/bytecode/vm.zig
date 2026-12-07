@@ -4304,6 +4304,7 @@ fn runPinnedSuiteResult(
         try (try environment.preloadModules()).set(.{ .string = dependency.name }, loaded[0]);
     }
     const prototype = try parse(arena.allocator(), bytes);
+    try ownLiterals(&environment, prototype);
     const result = executeWithEnvironment(arena.allocator(), prototype, &environment) catch |err| {
         std.debug.print("Suite output before failure:\n{s}\n", .{output.bytes.items});
         if (environment.last_error) |value| {

@@ -22,7 +22,15 @@ pub fn compileDiagnosed(allocator: std.mem.Allocator, source: []const u8, diagno
     var lexer = parser.Lexer.init(source);
     var tokens: usize = 0;
     while (true) {
-        const token = lexer.next() catch break;
+        const token = lexer.next() catch |err| {
+            if (lexer.malformed_number) |number| {
+                diagnostic.line = lexer.line;
+                diagnostic.message = try std.fmt.allocPrint(allocator, ":{d}: malformed number near '{s}'", .{ lexer.line, number });
+                return err;
+            }
+            if (err == error.UnterminatedString) break;
+            return err;
+        };
         if (token.kind == .eof) break;
         tokens += 1;
         if (tokens > max_source_tokens) return error.SourceCompileLimit;
