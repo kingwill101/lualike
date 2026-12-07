@@ -144,7 +144,9 @@ final class CompilePipelineConfig {
       enablePeephole: true,
       enableBytecodePeephole: enableBytecodePeephole,
       enableSsaDeadCodeElimination: true,
-      enableSsaGlobalValueNumbering: true,
+      // GVN currently invalidates newly recorded results on their own write.
+      // Keep it opt-in until it eliminates redundant computations in practice.
+      enableSsaGlobalValueNumbering: false,
       enableSsaSccp: true,
       enableSsaLicm: true,
       enableSsaCoalesce: true,
