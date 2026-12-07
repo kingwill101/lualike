@@ -12,6 +12,7 @@ pub const StringStore = struct {
     bytes_used: usize = 0,
     allocations: std.ArrayList([]u8) = .empty,
     short_strings: std.StringHashMapUnmanaged([]const u8) = .empty,
+    collectible: std.AutoHashMapUnmanaged(usize, void) = .empty,
     owned_slices: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     pub const Checkpoint = struct { count: usize, bytes_used: usize };
 
@@ -24,6 +25,7 @@ pub const StringStore = struct {
             const allocation = self.allocations.pop().?;
             const bytes = allocation[0 .. allocation.len - 1];
             if (bytes.len <= short_string_limit) _ = self.short_strings.remove(bytes);
+            _ = self.collectible.remove(@intFromPtr(bytes.ptr));
             _ = self.owned_slices.remove(@intFromPtr(bytes.ptr));
             self.allocator.free(allocation);
         }
@@ -38,6 +40,7 @@ pub const StringStore = struct {
         for (self.allocations.items) |allocation| self.allocator.free(allocation);
         self.allocations.deinit(self.allocator);
         self.short_strings.deinit(self.allocator);
+        self.collectible.deinit(self.allocator);
         self.owned_slices.deinit(self.allocator);
         self.* = undefined;
     }
@@ -68,6 +71,31 @@ pub const StringStore = struct {
             return self.allocate(bytes, true);
         }
         return self.allocate(bytes, false);
+    }
+
+    /// Fresh long native results have Lua reachability rather than host lifetime.
+    pub fn ownResult(self: *StringStore, bytes: []const u8) ![]const u8 {
+        if (bytes.len <= short_string_limit or self.owns(bytes)) return self.own(bytes);
+        try self.collectible.ensureUnusedCapacity(self.allocator, 1);
+        const result = try self.allocate(bytes, false);
+        self.collectible.putAssumeCapacity(@intFromPtr(result.ptr), {});
+        return result;
+    }
+
+    pub fn sweepResults(self: *StringStore, live: std.AutoHashMap(usize, void)) void {
+        var kept: usize = 0;
+        for (self.allocations.items) |allocation| {
+            const address = @intFromPtr(allocation.ptr);
+            if (!live.contains(address) and self.collectible.remove(address)) {
+                _ = self.owned_slices.remove(address);
+                self.bytes_used -= allocationCost(allocation.len - 1) catch unreachable;
+                self.allocator.free(allocation);
+            } else {
+                self.allocations.items[kept] = allocation;
+                kept += 1;
+            }
+        }
+        self.allocations.shrinkRetainingCapacity(kept);
     }
 
     fn allocationCost(length: usize) !usize {

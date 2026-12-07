@@ -8,6 +8,7 @@ pub fn Table(comptime Value: type) type {
         budget: *usize,
         string_store: ?*@import("strings.zig").StringStore = null,
         metatable: ?*Self = null,
+        finalizer_registered: bool = false,
         entries: std.HashMapUnmanaged(Value, Value, KeyContext, 80) = .empty,
         // A removed key remains a valid `next` cursor until a new-key insertion.
         // Addresses identify positions in the unchanged entries allocation;
@@ -119,6 +120,20 @@ pub fn Table(comptime Value: type) type {
             self.clearRemoved();
             self.budget.* -= extra * entry_cost;
             self.reserved_slots += extra;
+        }
+
+        pub fn releaseEmptyStorage(self: *Self) void {
+            if (self.entries.count() == 0 and self.reserved_slots == 0) self.entries.clearAndFree(self.allocator);
+            if (self.removed.count() == 0) self.removed.clearAndFree(self.allocator);
+        }
+
+        pub fn forgetRemoved(self: *Self, key: Value) void {
+            if (self.removed.fetchRemove(key)) |entry| {
+                const cost = removed_cost + self.chargedStringSize(entry.key);
+                self.removed_bytes -= cost;
+                self.budget.* += cost;
+                self.free(entry.key);
+            }
         }
 
         fn clearRemoved(self: *Self) void {

@@ -70,8 +70,13 @@ pub fn Operations(comptime Adapter: type) type {
         pub fn assertValues(ctx: *Context, args: []const Value) anyerror![]const Value {
             if (args.len == 0)
                 return Adapter.fail(ctx, null, "bad argument #1 to 'assert' (value expected)");
-            if (!Adapter.truthy(args[0]))
+            if (!Adapter.truthy(args[0])) {
+                if (@hasDecl(Adapter, "raise")) {
+                    const message = if (args.len > 1) args[1] else Adapter.string(ctx, "assertion failed!");
+                    return Adapter.raise(ctx, message, 1);
+                }
                 return Adapter.fail(ctx, if (args.len > 1) args[1] else null, "assertion failed!");
+            }
             return args;
         }
 
@@ -82,8 +87,9 @@ pub fn Operations(comptime Adapter: type) type {
         }
 
         pub fn errorValues(ctx: *Context, args: []const Value) anyerror![]const Value {
+            var level: i64 = 1;
             if (args.len > 1 and Adapter.tag(args[1]) != .nil) {
-                _ = Adapter.integer(args[1]) catch |err| {
+                level = Adapter.integer(args[1]) catch |err| {
                     return Adapter.fail(ctx, null, if (err == error.NotInteger)
                         "bad argument #2 to 'error' (number has no integer representation)"
                     else
@@ -92,6 +98,7 @@ pub fn Operations(comptime Adapter: type) type {
             }
             // Error objects are values, including nil; never stringify them
             // here. The embedding adapter chooses how to display an uncaught one.
+            if (@hasDecl(Adapter, "raise") and args.len > 0 and level > 0) return Adapter.raise(ctx, args[0], level);
             return Adapter.fail(ctx, if (args.len != 0) args[0] else Adapter.nilValue(), "error");
         }
 

@@ -62,6 +62,59 @@ void main() {
       }
     },
   );
+  test('a coroutine can yield while closing after a protected error', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    expect(
+      session.executeBytecode(
+        compile('''
+      local co=coroutine.wrap(assert(load([[
+        return pcall(function()
+          local a <close> = setmetatable({}, {__close=function(_,err)
+            coroutine.yield(err)
+            error(43)
+          end})
+          error(42)
+        end)
+      ]])))
+      assert(co()==42)
+      local ok,msg=co()
+      return not ok and msg==43
+    '''),
+      ),
+      isTrue,
+    );
+  });
+
+  test('nested close callbacks report the native reentry limit', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    expect(
+      session.executeBytecode(
+        compile('''
+      return assert(load([[
+      local prev=nil
+      for i=1,40 do
+        local nextThread=prev
+        prev=coroutine.create(function()
+          local resource <close> = setmetatable({}, {__close=function()
+            if nextThread then assert(coroutine.close(nextThread)) end
+          end})
+          coroutine.yield()
+        end)
+        assert(coroutine.resume(prev))
+      end
+      local ok,msg=coroutine.close(prev)
+      assert(not ok,msg or "close returned success")
+      assert(string.find(msg,"C stack overflow",1,true),msg)
+      return true
+      ]]))()
+    '''),
+      ),
+      isTrue,
+    );
+  });
+
   test('failed resume-result delivery still unwinds closing values', () {
     final session = NativeLuaSession();
     addTearDown(session.close);

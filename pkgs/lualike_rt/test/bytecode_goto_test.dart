@@ -128,6 +128,29 @@ void main() {
       isNull,
     );
   });
+  test('close receives the error argument only during unwinding', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    expect(
+      session.executeBytecode(
+        compile('''
+        local body=assert(load([[
+          local value <close> = setmetatable({}, {__close=function(...)
+            closeCount=select("#",...)
+            if closeCount==2 then closeCaller=debug.getinfo(2) end
+          end})
+          if ... then error(12) end
+        ]]))
+        body(false)
+        assert(closeCount==1)
+        local ok,e=pcall(body,true)
+        return not ok and e==12 and closeCount==2 and closeCaller.what=="C" and closeCaller.name=="pcall"
+      '''),
+      ),
+      isTrue,
+    );
+  });
+
   test('returned calls finish before closing locals, including on error', () {
     final session = NativeLuaSession();
     addTearDown(session.close);
@@ -135,13 +158,13 @@ void main() {
       session.executeBytecode(
         compile('''
       reason=false
-      f=function() error("raised") end
+      f=assert(load('error("raised")',"=closer"))
       local body=assert(load([[
         local x <close> = setmetatable({}, {__close=function(_,e) reason=e end})
         return f()
       ]]))
       local ok,e=pcall(body)
-      return not ok and e=="raised" and reason=="raised"
+      return not ok and e=="closer:1: raised" and reason==e
     '''),
       ),
       isTrue,

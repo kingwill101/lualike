@@ -4,18 +4,29 @@ const numbers = @import("../../shared/base_operations.zig");
 
 pub fn Library(comptime Core: type) type {
     return struct {
-        fn getInfo(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+        fn getInfo(ctx: *Core.NativeContext, all: []const Core.Constant) anyerror![]const Core.Constant {
+            const thread = if (all.len > 0 and all[0] == .thread) all[0].thread else null;
+            const args = all[@intFromBool(thread != null)..];
+            const other = thread != null and thread != (ctx.environment.current_thread orelse try ctx.environment.mainThread());
             if (args.len == 0) return error.InvalidDebugLevel;
-            const options: []const u8 = if (args.len > 1 and args[1] == .string) args[1].string else "nSltfu";
+            const options: []const u8 = if (args.len > 1 and args[1] == .string) args[1].string else "nSltfur";
             for (options) |option| switch (option) {
-                'n', 'S', 'l', 't', 'f', 'L', 'u' => {},
+                'n', 'S', 'l', 't', 'f', 'L', 'u', 'r' => {},
                 else => return error.UnsupportedDebugOptions,
             };
-            const info = try ctx.debugInfo(args[0]);
+            const info = try ctx.debugInfo(args[0], if (other) thread else null);
             const value: Core.Constant = if (info) |details| blk: {
                 const table = try ctx.environment.newTable();
                 const function = details.target orelse if (args[0] == .integer and args[0].integer == 0) Core.Constant{ .native = getInfo } else Core.Constant.nil;
                 const proto = if (function == .function) function.function.prototype else null;
+                if (std.mem.indexOfScalar(u8, options, 'r') != null) {
+                    const level = integer(args[0]) catch 0;
+                    const location = if (!other and level > 0) ctx.debugLevel(@intCast(level)) else null;
+                    const active = if (location) |loc| if (loc.execution.dispatching_hook and
+                        (loc.native != null or (loc.execution.hook_native_target == null and loc.index + 1 == loc.execution.stack.items.len))) loc.execution else null else null;
+                    try table.set(.{ .string = "ftransfer" }, .{ .integer = if (active) |e| @intCast(e.hook_first_transfer) else 0 });
+                    try table.set(.{ .string = "ntransfer" }, .{ .integer = if (active) |e| @intCast(e.hook_transfer_count) else 0 });
+                }
                 if (std.mem.indexOfScalar(u8, options, 'f') != null)
                     try table.set(.{ .string = "func" }, function);
                 if (std.mem.indexOfScalar(u8, options, 'L') != null and proto != null) {
@@ -47,7 +58,7 @@ pub fn Library(comptime Core: type) type {
                     try table.set(.{ .string = "currentline" }, .{ .integer = details.currentline });
                 if (std.mem.indexOfScalar(u8, options, 'n') != null) {
                     try table.set(.{ .string = "namewhat" }, .{ .string = "" });
-                    const name: ?Core.CallName = switch (args[0]) {
+                    const name: ?Core.CallName = if (other) null else switch (args[0]) {
                         .integer => |level| ctx.callName(level) catch null,
                         .number => |level| ctx.callName(numbers.integerFromFloat(level) catch 0) catch null,
                         else => null,
@@ -150,7 +161,17 @@ pub fn Library(comptime Core: type) type {
                     else => 0,
                 };
             }
-            target.hook = if (hook) |value| try ctx.environment.ownValue(value) else null;
+            const registry = try ctx.environment.registryTable();
+            const key: Core.Constant = .{ .string = "_HOOKKEY" };
+            var hooks = registry.get(key);
+            if (hooks != .table) {
+                const table = try ctx.environment.newTable();
+                try table.set(.{ .string = "__mode" }, .{ .string = "k" });
+                table.metatable = table;
+                hooks = .{ .table = table };
+                try registry.set(key, hooks);
+            }
+            try hooks.table.set(.{ .thread = target }, hook orelse .nil);
             target.hook_mask = mask;
             target.hook_count = count;
             target.hook_countdown = count;
@@ -162,11 +183,11 @@ pub fn Library(comptime Core: type) type {
                 return error.InvalidDebugSetMetatableArguments;
             const metatable: ?*Core.Table = if (args[1] == .table) args[1].table else null;
             if (metatable) |table| {
-                if (table.get(.{ .string = "__gc" }) != .nil)
+                if (args[0] == .userdata and table.get(.{ .string = "__gc" }) != .nil)
                     return error.UnsupportedFinalizers;
             }
             switch (args[0]) {
-                .table => |table| table.metatable = metatable,
+                .table => |table| try ctx.environment.setTableMetatable(table, metatable),
                 .userdata => |value| value.metatable = metatable,
                 .string => ctx.environment.string_metatable = metatable,
                 .integer, .number => ctx.environment.number_metatable = metatable,
@@ -191,23 +212,40 @@ pub fn Library(comptime Core: type) type {
             try out.writer.writeAll("stack traceback:");
             const current = ctx.environment.current_thread orelse try ctx.environment.mainThread();
             const other = thread != null and thread.? != current;
-            const stack = if (other) blk: {
+            if (!other and level <= 1) {
+                if (ctx.execution) |execution| if (execution.parent) |parent| {
+                    if (parent.handler_trace) |trace| try out.writer.writeAll(trace);
+                };
+            }
+            const physical_stack = if (other) blk: {
                 const state = thread.?.state orelse return one(ctx, .{ .string = out.written() });
                 break :blk state.stack.items;
             } else (ctx.execution orelse return error.DebugRequiresVm).stack.items;
+            const hidden: usize = @intFromBool(physical_stack.len != 0 and physical_stack[0].hook_suppressed);
+            const stack = physical_stack[hidden..];
             if (level <= 0) {
                 if (!other) try out.writer.writeAll("\n\t[C]: in function 'traceback'") else if (thread.?.status == .suspended)
-                    try out.writer.writeAll("\n\t[C]: in function 'yield'");
+                    try out.writer.writeAll("\n\t[C]: in function 'yield'")
+                else if (thread.?.failed_native_name) |name|
+                    try out.writer.print("\n\t[C]: in function '{s}'", .{name});
             }
             const first: usize = @intCast(@max(1, level));
-            var depth = first;
+            const boundaries = if (other) 0 else ctx.protected_handlers.len;
+            var boundary = first;
+            while (boundary <= boundaries) : (boundary += 1) {
+                const handler = ctx.protected_handlers[boundaries - boundary];
+                try out.writer.print("\n\t[C]: in function '{s}'", .{if (handler == null) "pcall" else "xpcall"});
+            }
+            var depth = @max(1, first -| boundaries);
+            const first_frame = depth;
             while (depth <= stack.len) : (depth += 1) {
-                if (depth - first == 10 and stack.len - depth + 1 > 11) {
+                if (depth - first_frame == 10 and stack.len - depth + 1 > 11) {
                     const skip = stack.len - depth + 1 - 11;
                     try out.writer.print("\n\t...\t(skipping {d} levels)", .{skip});
                     depth += skip;
                 }
                 const frame = stack[stack.len - depth];
+                if (frame.hook_suppressed) continue;
                 if (frame.native_frame) {
                     try out.writer.writeAll("\n\t[C]: in ?");
                     continue;
@@ -218,9 +256,13 @@ pub fn Library(comptime Core: type) type {
                 const pc = if (!other and depth == 1 and ctx.call_site != null) ctx.call_site.?.pc else frame.pc -| 1;
                 try out.writer.print("\n\t{s}", .{source});
                 if (pc < proto.lines.len) try out.writer.print(":{d}", .{proto.lines[pc]});
-                const name = if (!other) ctx.callName(@intCast(depth)) catch null else null;
+                const name = if (!other) ctx.callName(@intCast(depth)) catch null else if (frame.call_pc != null and depth < stack.len and !stack[stack.len - depth - 1].hook_suppressed)
+                    Core.resolveCallName(stack[stack.len - depth - 1].function.prototype.*, frame.call_pc.?, frame.return_base)
+                else
+                    null;
                 if (name != null and name.?.name != null) {
-                    try out.writer.print(": in function '{s}'", .{name.?.name.?});
+                    const kind = if (std.mem.eql(u8, name.?.what, "hook")) "hook" else "function";
+                    try out.writer.print(": in {s} '{s}'", .{ kind, name.?.name.? });
                 } else if (proto.line_defined == 0) {
                     try out.writer.writeAll(": in main chunk");
                 } else try out.writer.print(": in function <{s}:{d}>", .{ source, proto.line_defined });
@@ -252,7 +294,7 @@ pub fn Library(comptime Core: type) type {
 
         fn gethook(ctx: *Context, args: []const Value) anyerror![]const Value {
             const thread = if (args.len > 0 and args[0] == .thread) args[0].thread else ctx.environment.current_thread orelse try ctx.environment.mainThread();
-            const hook = thread.hook orelse {
+            const hook = ctx.environment.threadHook(thread) orelse {
                 try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, .nil, .{ .integer = 0 } });
                 return ctx.output.items;
             };
@@ -262,16 +304,7 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn getregistry(ctx: *Context, _: []const Value) anyerror![]const Value {
-            const env = ctx.environment;
-            if (env.registry == null) {
-                const registry = try env.newTable();
-                try registry.set(.{ .integer = 1 }, .{ .thread = try env.mainThread() });
-                try registry.set(.{ .integer = 2 }, .{ .table = try env.globalTable() });
-                try registry.set(.{ .string = "_LOADED" }, .{ .table = try env.loadedModules() });
-                try registry.set(.{ .string = "_PRELOAD" }, .{ .table = try env.preloadModules() });
-                env.registry = registry;
-            }
-            return one(ctx, .{ .table = env.registry.? });
+            return one(ctx, .{ .table = try ctx.environment.registryTable() });
         }
 
         fn getmetatable(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -286,7 +319,12 @@ pub fn Library(comptime Core: type) type {
             return one(ctx, .nil);
         }
         fn setuservalue(ctx: *Context, args: []const Value) anyerror![]const Value {
-            if (args.len < 2 or args[0] != .userdata) return error.UserdataExpected;
+            if (args.len == 0 or args[0] != .userdata) {
+                const got = if (args.len == 0) "no value" else Core.diagnosticType(ctx.environment, args[0]);
+                try ctx.environment.setError(.{ .string = try std.fmt.allocPrint(ctx.allocator, "bad argument #1 to 'setuservalue' (userdata expected, got {s})", .{got}) });
+                return error.LuaError;
+            }
+            if (args.len < 2) return error.ArgumentLimitExceeded;
             if (args.len > 2 and args[2] != .nil) _ = try integer(args[2]);
             return one(ctx, .nil);
         }
@@ -312,11 +350,28 @@ pub fn Library(comptime Core: type) type {
             const current = ctx.environment.current_thread orelse try ctx.environment.mainThread();
             const execution = ctx.execution orelse return error.DebugRequiresVm;
             const other = explicit and all[0].thread != current;
-            const stack = if (other) (all[0].thread.state orelse return error.InvalidDebugLevel).stack.items else execution.stack.items;
-            const depth = if (other) level +| 1 else level;
-            if (depth < 0 or depth > stack.len) return error.InvalidDebugLevel;
-            if (depth == 0) return one(ctx, .nil);
-            const frame = stack[stack.len - @as(usize, @intCast(depth))];
+            var stack = if (other) (all[0].thread.state orelse return error.InvalidDebugLevel).stack.items else execution.stack.items;
+            const depth = level;
+            if (depth < 0 or (other and depth > stack.len)) return error.InvalidDebugLevel;
+            if (depth == 0) {
+                if (other or n <= 0 or n > all.len) return one(ctx, .nil);
+                _ = try one(ctx, .{ .string = "(C temporary)" });
+                return if (setting) ctx.output.items else one(ctx, all[@intCast(n - 1)]);
+            }
+            const frame_index = if (other) stack.len - @as(usize, @intCast(depth)) else blk: {
+                const location = ctx.debugLevel(@intCast(depth)) orelse return error.InvalidDebugLevel;
+                if (location.native != null) {
+                    const owner = location.execution;
+                    if (setting or n <= 0 or n < owner.hook_first_transfer) return one(ctx, .nil);
+                    const offset = @as(usize, @intCast(n)) - owner.hook_first_transfer;
+                    if (offset >= owner.hook_native_values.len) return one(ctx, .nil);
+                    _ = try one(ctx, .{ .string = "(C temporary)" });
+                    return one(ctx, owner.hook_native_values[offset]);
+                }
+                stack = location.execution.stack.items;
+                break :blk location.index;
+            };
+            const frame = stack[frame_index];
             if (n < 0) {
                 const i = @abs(n) - 1;
                 if (i >= frame.varargs.items.len) return one(ctx, .nil);
@@ -324,7 +379,7 @@ pub fn Library(comptime Core: type) type {
                 _ = try one(ctx, .{ .string = "(vararg)" });
                 return if (setting) ctx.output.items else one(ctx, frame.varargs.items[i]);
             }
-            const pc = if (!other and depth == 1 and ctx.call_site != null) ctx.call_site.?.pc else frame.pc -| 1;
+            const pc = if (!other and depth == 1 and ctx.call_site != null) ctx.call_site.?.pc else if (frame_index + 1 == stack.len and !other) frame.pc else frame.pc -| 1;
             var index: usize = 0;
             for (frame.function.prototype.local_variables) |v| {
                 if (pc < v.start_pc or pc >= v.end_pc) continue;
@@ -334,6 +389,20 @@ pub fn Library(comptime Core: type) type {
                 if (setting) frame.registers.items[reg] = try ctx.environment.ownValue(args[2]);
                 _ = try one(ctx, .{ .string = v.name });
                 return if (setting) ctx.output.items else one(ctx, frame.registers.items[reg] orelse .nil);
+            }
+            if (!other and n > 0) {
+                const limit = if (depth == 1)
+                    (ctx.call_site orelse return one(ctx, .nil)).base
+                else if (frame_index + 1 < stack.len) stack[frame_index + 1].return_base else blk: {
+                    const owner = ctx.debugLevel(@intCast(depth)).?.execution;
+                    break :blk if (owner.dispatching_hook) frame.registers.items.len else 0;
+                };
+                const reg: usize = @intCast(n - 1);
+                if (reg < limit and reg < frame.registers.items.len) {
+                    if (setting) frame.registers.items[reg] = try ctx.environment.ownValue(args[2]);
+                    _ = try one(ctx, .{ .string = "(temporary)" });
+                    return if (setting) ctx.output.items else one(ctx, frame.registers.items[reg] orelse .nil);
+                }
             }
             return one(ctx, .nil);
         }

@@ -20,7 +20,7 @@ void main() {
       'local a=string.rep("a",300); local b=string.rep("a",300); return a==b and string.format("%p",a)~=string.format("%p",b)',
       'local s=string.rep("a",300); local p=string.format("%p",s); local t=table.pack(s); collectgarbage(); return p==string.format("%p",t[1]) and p==string.format("%p",table.remove(t))',
       'local s=string.rep("a",300); return string.format("%p",s)==string.format("%p",(string.gsub(s,"b","c")))',
-      'local ok,e=pcall(function(x) return 1//x end,0); return not ok and string.format("%p",e)==string.format("%p","attempt to divide by zero")',
+      'local ok,e=pcall(assert(load("local x=0;return 1//x","=z"))); return not ok and string.format("%p",e)==string.format("%p","z:1: attempt to divide by zero")',
     ]) {
       expect(session.executeBytecode(compile(source)), isTrue, reason: source);
     }

@@ -79,7 +79,13 @@ pub fn Library(comptime Core: type) type {
         }
         fn wrapped(ctx: *Context, args: []const Value) anyerror![]const Value {
             const thread = try threadArgument(ctx, args);
-            try ctx.resumeThread(thread, args[1..]);
+            ctx.resumeThread(thread, args[1..]) catch |err| {
+                if (thread.status == .dead and thread.state != null) {
+                    _ = try ctx.closeThread(thread);
+                    return error.LuaError;
+                }
+                return err;
+            };
             return ctx.output.items;
         }
         fn instruction(op: Core.Opcode, a: u8, b: u8, c: u8) u32 {

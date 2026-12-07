@@ -19,10 +19,13 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
         pending: std.ArrayList(Task) = .empty,
         ephemerons: std.ArrayList(*Table) = .empty,
         cursor: usize = 0,
+        trace_strings: bool = false,
+        live_strings: std.AutoHashMap(usize, void),
 
         pub fn init(allocator: std.mem.Allocator) Self {
             return .{
                 .allocator = allocator,
+                .live_strings = std.AutoHashMap(usize, void).init(allocator),
                 .functions = std.AutoHashMap(*Function, void).init(allocator),
                 .cells = std.AutoHashMap(*Cell, void).init(allocator),
                 .tables = std.AutoHashMap(*Table, void).init(allocator),
@@ -36,6 +39,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
             self.ephemerons.deinit(self.allocator);
             self.functions.deinit();
             self.cells.deinit();
+            self.live_strings.deinit();
             self.tables.deinit();
             self.userdatas.deinit();
             self.threads.deinit();
@@ -43,6 +47,10 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
         }
         pub fn value(self: *Self, item: Value) !void {
             const known = switch (item) {
+                .string => |bytes| {
+                    if (self.trace_strings) try self.live_strings.put(@intFromPtr(bytes.ptr), {});
+                    return;
+                },
                 .table => |ptr| (try self.tables.getOrPut(ptr)).found_existing,
                 .function => |ptr| (try self.functions.getOrPut(ptr)).found_existing,
                 .userdata => |ptr| (try self.userdatas.getOrPut(ptr)).found_existing,

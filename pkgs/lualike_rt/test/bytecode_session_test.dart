@@ -89,7 +89,7 @@ void main() {
     );
   });
 
-  test('native heap count measures growth and rejects collection modes', () {
+  test('native heap count measures growth and steps preserve collector state', () {
     final session = NativeLuaSession();
     addTearDown(session.close);
     expect(
@@ -108,17 +108,32 @@ void main() {
       ),
       isTrue,
     );
-    for (final mode in ['step', 'stop', 'restart']) {
-      expect(
-        session.executeBytecode(
-          compile(
-            'local ok,e=pcall(collectgarbage,"$mode"); return not ok and e=="UnsupportedGarbageCollectionMode"',
-          ),
+    expect(
+      session.executeBytecode(
+        compile('''
+        assert(collectgarbage("isrunning") and collectgarbage("stop")==0)
+        local weak=setmetatable({}, {__mode="v"})
+        local function fill()
+          weak[1]={}
+          for i=1,12000 do local garbage={} end
+          assert(weak[1] and not collectgarbage("isrunning"), "automatic collection ran while stopped")
+        end
+        fill()
+        collectgarbage()
+        assert(not weak[1] and not collectgarbage("isrunning"), "explicit collection while stopped")
+        return collectgarbage("restart")==0 and collectgarbage("isrunning")
+      '''),
+      ),
+      isTrue,
+    );
+    expect(
+      session.executeBytecode(
+        compile(
+          'collectgarbage("stop"); local done=collectgarbage("step"); return type(done)=="boolean" and not collectgarbage("isrunning")',
         ),
-        isTrue,
-        reason: mode,
-      );
-    }
+      ),
+      isTrue,
+    );
   });
 
   test(
@@ -156,12 +171,23 @@ void main() {
       'return function (...t) local t=1; t=2 end',
       'return function (...t) return function (t) t=1 end end',
       'return function (...t) global function t() end; t=10 end',
-      'local self<const> = {}; return function () function x:m() self=1 end end',
     ]) {
       final source =
           'local f,e=load("$body"); return f==nil and string.find(e,"const variable",1,true)==nil';
       expect(session.executeBytecode(compile(source)), isTrue, reason: body);
     }
+    expect(
+      session.executeBytecode(
+        compile('''
+      local x={}
+      local f=assert(load("local self<const> = {}; return function () function x:m() self=1 end end",nil,"t",{x=x}))
+      f()()
+      x:m()
+      return type(x.m)=="function"
+    '''),
+      ),
+      isTrue,
+    );
   });
 
   test('native load preserves call windows global stores and open results', () {
@@ -176,7 +202,7 @@ void main() {
       'return assert(load("return select(\'#\',(supply()))"))()==1',
       'return select("#",assert(load("return (supply())"))())==1',
       'replacement={value=42}; return assert(load("_ENV=replacement; return value"))()==42',
-      'local f,e=load("a,b=1,2"); return f==nil and e=="UnsupportedSourceStatement"',
+      'assert(load("a,b=1,2"))(); return a==1 and b==2',
       'local function recurse(n) if n==0 then return 0 end; return 1+recurse(n-1) end; return recurse(300)==300',
     ]) {
       expect(session.executeBytecode(compile(source)), isTrue, reason: source);
@@ -318,7 +344,7 @@ void main() {
       'local n=0; package.preload.falsevalue=function() n=n+1; return false end; local m=require("falsevalue"); require("falsevalue"); return m==false and package.loaded.falsevalue==false and n==2',
       'package.preload.text=function() return "persistent" end; require("text"); local s=require("text"); package.loaded.text=nil; return s=="persistent"',
       'local marker={}; package.preload.broken=function() error(marker) end; local ok,e=pcall(require,"broken"); return not ok and e==marker and package.loaded.broken==nil',
-      'package.preload.recursive=function() return require("recursive") end; local ok,e=pcall(require,"recursive"); return not ok and e=="stack overflow"',
+      'package.preload.recursive=function() return require("recursive") end; local ok,e=pcall(require,"recursive"); return not ok and e=="C stack overflow"',
     ]) {
       expect(session.executeBytecode(compile(source)), isTrue, reason: source);
     }
@@ -401,7 +427,7 @@ void main() {
       'local s,c=string.gsub("abc",".", {a="A",b=false}); return s=="Abc" and c==3',
       'local s,c=string.gsub("a1b2","(%d)","[%1]",1); return s=="a[1]b2" and c==1',
       'local marker={}; local get; local ok,e=pcall(string.gsub,"a",".",function() local x=42; get=function() return x end; error(marker) end); return not ok and e==marker and get()==42',
-      'local function f() return string.gsub("a",".",f) end; local ok,e=pcall(f); return not ok and e=="stack overflow"',
+      'local function f() return string.gsub("a",".",f) end; local ok,e=pcall(f); return not ok and e=="C stack overflow"',
     ]) {
       expect(session.executeBytecode(compile(source)), isTrue, reason: source);
     }
@@ -1102,7 +1128,7 @@ void main() {
           isA<NativeLuaException>().having(
             (error) => error.message,
             'message',
-            "attempt to call a nil value (field 'missing_function')",
+            "(lualike_ir):1: attempt to call a nil value (field 'missing_function')",
           ),
         ),
       );

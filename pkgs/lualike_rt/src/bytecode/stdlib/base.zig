@@ -39,6 +39,15 @@ pub fn Library(comptime Core: type) type {
             pub fn tag(value: Value) std.meta.Tag(Value) {
                 return std.meta.activeTag(value);
             }
+            pub fn raise(ctx: *Context, value: Value, level: i64) anyerror {
+                if (value != .string) return fail(ctx, value, "error");
+                const location = ctx.errorLocation(level) catch |err| return err;
+                if (location) |prefix| {
+                    const message = std.mem.concat(ctx.allocator, u8, &.{ prefix, value.string }) catch |err| return err;
+                    return fail(ctx, .{ .string = message }, "error");
+                }
+                return fail(ctx, value, "error");
+            }
             pub fn fail(ctx: *Context, value: ?Value, fallback: []const u8) anyerror {
                 ctx.environment.setError(value orelse .{ .string = fallback }) catch |err| return err;
                 return error.LuaError;
@@ -59,12 +68,52 @@ pub fn Library(comptime Core: type) type {
             return &.{};
         }
         fn collectGarbage(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
-            const mode = if (args.len == 0 or args[0] == .nil) "collect" else Adapter.text(args[0]) orelse return error.ExpectedString;
+            if (ctx.environment.finalizing) return Adapter.one(ctx, .nil);
+            const mode = if (args.len == 0 or args[0] == .nil) "collect" else Adapter.text(args[0]) orelse return Adapter.fail(ctx, null, try std.fmt.allocPrint(ctx.allocator, "bad argument #1 to 'collectgarbage' (string expected, got {s})", .{Core.diagnosticType(ctx.environment, args[0])}));
+            if (std.mem.eql(u8, mode, "isrunning")) return Adapter.one(ctx, .{ .boolean = ctx.environment.gc_running });
+            if (std.mem.eql(u8, mode, "stop") or std.mem.eql(u8, mode, "restart")) {
+                ctx.environment.gc_running = std.mem.eql(u8, mode, "restart");
+                return Adapter.one(ctx, .{ .integer = 0 });
+            }
             if (std.mem.eql(u8, mode, "collect")) {
                 try ctx.collect();
                 return Adapter.one(ctx, .{ .integer = 0 });
             }
-            if (!std.mem.eql(u8, mode, "count")) return error.UnsupportedGarbageCollectionMode;
+            const env = ctx.environment;
+            if (std.meta.stringToEnum(Core.Environment.GcMode, mode)) |next| {
+                const previous = env.gc_mode;
+                if (next != previous) {
+                    try ctx.collect();
+                    env.gc_mode = next;
+                }
+                return Adapter.one(ctx, .{ .string = @tagName(previous) });
+            }
+            if (std.mem.eql(u8, mode, "step")) {
+                const amount = if (args.len > 1 and args[1] != .nil) try Adapter.integer(args[1]) else 0;
+                return Adapter.one(ctx, .{ .boolean = try ctx.collectStep(@intCast(@max(0, amount))) });
+            }
+            if (std.mem.eql(u8, mode, "param")) {
+                if (args.len < 2 or args[1] != .string) return ctx.argumentTypeError("collectgarbage", args, 1, "string");
+                inline for (@typeInfo(Core.Environment.GcParams).@"struct".fields) |field| {
+                    if (std.mem.eql(u8, args[1].string, field.name)) {
+                        const slot = &@field(env.gc_params, field.name);
+                        const old = slot.*;
+                        if (args.len > 2 and args[2] != .nil) {
+                            const requested = try Adapter.integer(args[2]);
+                            if (requested >= 0) {
+                                const scaled: usize = (@as(usize, @intCast(@min(requested, 396800))) * 128 + 99) / 100;
+                                const shift: std.math.Log2Int(usize) = if (scaled < 32) 0 else @intCast(std.math.log2_int(usize, scaled) - 4);
+                                slot.* = ((scaled >> shift) << shift) * 100 / 128;
+                            }
+                        }
+                        return Adapter.one(ctx, .{ .integer = @intCast(old) });
+                    }
+                }
+                return ctx.argumentError("collectgarbage", 1, "invalid option");
+            }
+            if (!std.mem.eql(u8, mode, "count")) {
+                return Adapter.fail(ctx, null, try std.fmt.allocPrint(ctx.allocator, "bad argument #1 to 'collectgarbage' (invalid option '{s}')", .{mode}));
+            }
             try ctx.output.append(ctx.environment.heap(), .nil);
             const bytes = ctx.environment.tracked.bytes;
             ctx.output.items[ctx.output.items.len - 1] = .{ .number = @as(f64, @floatFromInt(bytes)) / 1024.0 };
@@ -159,16 +208,14 @@ pub fn Library(comptime Core: type) type {
             return Adapter.one(ctx, try ctx.environment.ownValue(value));
         }
         fn setMetatable(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
-            if (args.len < 2 or args[0] != .table or (args[1] != .table and args[1] != .nil))
-                return Adapter.fail(ctx, null, "table and metatable expected");
+            if (args.len == 0 or args[0] != .table) return ctx.argumentTypeError("setmetatable", args, 0, "table");
+            if (args.len < 2 or (args[1] != .table and args[1] != .nil)) return ctx.argumentTypeError("setmetatable", args, 1, "nil or table");
             const table = args[0].table;
             if (table.metatable) |old| {
                 if (old.get(.{ .string = "__metatable" }) != .nil)
                     return Adapter.fail(ctx, null, "cannot change a protected metatable");
             }
-            if (args[1] == .table and args[1].table.get(.{ .string = "__gc" }) != .nil)
-                return error.UnsupportedFinalizers;
-            table.metatable = if (args[1] == .table) args[1].table else null;
+            try ctx.environment.setTableMetatable(table, if (args[1] == .table) args[1].table else null);
             return Adapter.one(ctx, args[0]);
         }
         fn loadFailure(ctx: *Core.NativeContext, message: []const u8) ![]const Core.Constant {
@@ -232,7 +279,7 @@ pub fn Library(comptime Core: type) type {
                 strings.rollback(checkpoint);
                 return .{ .failure = try ctx.allocator.dupe(u8, @errorName(err)) };
             };
-            ctx.environment.retainCode(&arena) catch |err| {
+            ctx.environment.retainPrototype(&arena, prototype) catch |err| {
                 strings.rollback(checkpoint);
                 return .{ .failure = try ctx.allocator.dupe(u8, @errorName(err)) };
             };

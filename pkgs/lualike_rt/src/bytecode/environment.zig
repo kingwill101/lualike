@@ -4,7 +4,20 @@ const std = @import("std");
 pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell: type) type {
     return struct {
         const Self = @This();
+        const Prototype = @typeInfo(@FieldType(Function, "prototype")).pointer.child;
+        const RetainedCode = struct {
+            arena: std.heap.ArenaAllocator,
+            root: ?*const Prototype,
+        };
+
         allocator: std.mem.Allocator,
+        gc_mode: GcMode = .generational,
+        gc_params: GcParams = .{},
+        gc_major_bytes: usize = 0,
+        generations: std.enums.EnumArray(std.meta.Tag(Dead), Cohort) = .initFill(.{}),
+        sweep_queue: std.ArrayList(Dead) = .empty,
+        sweep_cursor: usize = 0,
+        gc_running: bool = true,
         tracked: @import("heap.zig").Heap = undefined,
         tracking_initialized: bool = false,
         globals: ?*TableType = null,
@@ -20,13 +33,16 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         threads: std.ArrayList(*ThreadType) = .empty,
         main_thread: ?*ThreadType = null,
         current_thread: ?*ThreadType = null,
+        finalizers: std.ArrayList(*TableType) = .empty,
+        pending_finalizers: std.ArrayList(*TableType) = .empty,
+        finalizing: bool = false,
         tables: std.ArrayList(*TableType) = .empty,
         userdatas: std.ArrayList(*UserdataType) = .empty,
         table_budget: usize = 16 * 1024 * 1024,
         functions: std.ArrayList(*Function) = .empty,
         cells: std.ArrayList(*Cell) = .empty,
         closure_budget: usize = 16 * 1024 * 1024,
-        code_arenas: std.ArrayList(std.heap.ArenaAllocator) = .empty,
+        code_arenas: std.ArrayList(RetainedCode) = .empty,
         code_budget: usize = 64 * 1024 * 1024,
         string_store: ?*@import("strings.zig").StringStore = null,
         string_budget: usize = 64 * 1024 * 1024,
@@ -46,6 +62,10 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             context: *anyopaque,
             write: *const fn (*anyopaque, []const u8) anyerror!void,
         } = null,
+        pub const GcMode = enum { incremental, generational };
+        pub const GcParams = struct { pause: usize = 250, stepmul: usize = 200, stepsize: usize = 9600, minormul: usize = 20, majorminor: usize = 50, minormajor: usize = 68 };
+        const Cohort = struct { old: usize = 0, survival: usize = 0 };
+        const Dead = union(enum) { thread: *ThreadType, table: *TableType, function: *Function, cell: *Cell, userdata: *UserdataType };
         const TableType = @import("table.zig").Table(Value);
         const UserdataType = @import("userdata.zig").FileUserdata(TableType);
         const ThreadType = @typeInfo(@FieldType(Value, "thread")).pointer.child;
@@ -71,6 +91,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
 
         pub fn deinit(self: *Self) void {
             self.clearError();
+            _ = self.sweep(std.math.maxInt(usize));
+            self.sweep_queue.deinit(self.allocator);
             for (self.threads.items) |thread| {
                 thread.deinit(self);
                 self.heap().destroy(thread);
@@ -83,6 +105,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 self.heap().destroy(table);
             }
             self.tables.deinit(self.heap());
+            self.finalizers.deinit(self.heap());
+            self.pending_finalizers.deinit(self.heap());
             for (self.userdatas.items) |userdata| {
                 _ = userdata.close();
                 self.heap().destroy(userdata);
@@ -98,7 +122,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 self.heap().destroy(cell);
             }
             self.cells.deinit(self.heap());
-            for (self.code_arenas.items) |*arena| arena.deinit();
+            for (self.code_arenas.items) |*code| code.arena.deinit();
             self.code_arenas.deinit(self.heap());
             if (self.string_store) |store| {
                 store.deinit();
@@ -136,6 +160,33 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             try self.tables.append(allocator, table);
             self.table_budget -= @sizeOf(TableType);
             return table;
+        }
+
+        pub fn setTableMetatable(self: *Self, table: *TableType, meta: ?*TableType) !void {
+            if (!table.finalizer_registered and meta != null and meta.?.get(.{ .string = "__gc" }) != .nil) {
+                try self.finalizers.append(self.heap(), table);
+                table.finalizer_registered = true;
+            }
+            table.metatable = meta;
+        }
+
+        pub fn registryTable(self: *Self) !*TableType {
+            if (self.registry) |registry| return registry;
+            const registry = try self.newTable();
+            try registry.set(.{ .integer = 1 }, .{ .thread = try self.mainThread() });
+            try registry.set(.{ .integer = 2 }, .{ .table = try self.globalTable() });
+            try registry.set(.{ .string = "_LOADED" }, .{ .table = try self.loadedModules() });
+            try registry.set(.{ .string = "_PRELOAD" }, .{ .table = try self.preloadModules() });
+            self.registry = registry;
+            return registry;
+        }
+
+        pub fn threadHook(self: *Self, thread: *ThreadType) ?Value {
+            const registry = self.registry orelse return null;
+            const hooks = registry.get(.{ .string = "_HOOKKEY" });
+            if (hooks != .table) return null;
+            const hook = hooks.table.get(.{ .thread = thread });
+            return if (hook == .function or hook == .native) hook else null;
         }
 
         pub fn globalTable(self: *Self) !*TableType {
@@ -253,12 +304,16 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         /// Transfer a code arena backed by this environment's heap. Its slabs
         /// were already counted when allocated, so transfer adds no second count.
         pub fn retainCode(self: *Self, arena: *std.heap.ArenaAllocator) !void {
+            return self.retainPrototype(arena, null);
+        }
+
+        pub fn retainPrototype(self: *Self, arena: *std.heap.ArenaAllocator, root: ?*const Prototype) !void {
             const allocator = self.heap();
             if (arena.child_allocator.ptr != allocator.ptr or arena.child_allocator.vtable != allocator.vtable)
                 return error.CodeAllocatorMismatch;
             const size = arena.queryCapacity();
             if (size > self.code_budget) return error.CodeMemoryLimit;
-            try self.code_arenas.append(self.heap(), arena.*);
+            try self.code_arenas.append(self.heap(), .{ .arena = arena.*, .root = root });
             self.code_budget -= size;
             arena.* = std.heap.ArenaAllocator.init(self.allocator);
         }
@@ -279,11 +334,112 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         /// The caller must pass every value/cell live outside the environment
         /// (VM registers, native arguments, and open captures).
         pub fn collect(self: *Self, extra_values: []const Value, extra_cells: []const *Cell) !void {
+            _ = self.sweep(std.math.maxInt(usize));
+            try self.markGarbage(extra_values, extra_cells, false, false);
+            _ = self.sweep(std.math.maxInt(usize));
+            self.gc_major_bytes = self.tracked.bytes;
+        }
+
+        pub fn collectLuaHeap(self: *Self, roots: []const Value, cells: []const *Cell) !void {
+            _ = self.sweep(std.math.maxInt(usize));
+            try self.markGarbage(roots, cells, false, true);
+            _ = self.sweep(std.math.maxInt(usize));
+            self.gc_major_bytes = self.tracked.bytes;
+        }
+
+        pub fn collectStep(self: *Self, roots: []const Value, cells: []const *Cell, bytes: usize) !bool {
+            if (self.sweep_queue.items.len == 0) {
+                const major_growth = self.gc_major_bytes *| self.gc_params.minormajor / 100;
+                const minor = self.gc_mode == .generational and self.gc_major_bytes != 0 and
+                    self.tracked.bytes < self.gc_major_bytes +| @max(64 * 1024, major_growth);
+                try self.markGarbage(roots, cells, minor, false);
+                if (!minor) self.gc_major_bytes = self.tracked.bytes;
+            }
+            const budget = if (self.gc_mode == .generational or self.gc_params.stepsize == 0)
+                std.math.maxInt(usize)
+            else
+                @max(1, (if (bytes == 0) self.gc_params.stepsize else bytes) *| self.gc_params.stepmul / 100);
+            return self.sweep(budget);
+        }
+
+        fn partition(self: *Self, comptime tag: std.meta.Tag(Dead), objects: anytype, marked: anytype, minor: bool) void {
+            const cohort = self.generations.getPtr(tag);
+            var kept: usize = 0;
+            var aged: usize = 0;
+            for (objects.items, 0..) |object, i| {
+                if (marked.contains(object)) {
+                    objects.items[kept] = object;
+                    kept += 1;
+                    if (i < cohort.survival) aged = kept;
+                } else self.sweep_queue.appendAssumeCapacity(@unionInit(Dead, @tagName(tag), object));
+            }
+            objects.shrinkRetainingCapacity(kept);
+            cohort.* = .{ .old = if (minor) aged else kept, .survival = kept };
+        }
+
+        fn sweep(self: *Self, budget: usize) bool {
+            var spent: usize = 0;
+            while (self.sweep_cursor < self.sweep_queue.items.len and spent < budget) {
+                const object = self.sweep_queue.items[self.sweep_cursor];
+                self.sweep_cursor += 1;
+                const before = self.tracked.bytes;
+                switch (object) {
+                    .thread => |thread| {
+                        thread.deinit(self);
+                        self.heap().destroy(thread);
+                        self.closure_budget += @sizeOf(ThreadType);
+                    },
+                    .table => |table| {
+                        table.deinit();
+                        self.heap().destroy(table);
+                        self.table_budget += @sizeOf(TableType);
+                    },
+                    .function => |function| {
+                        self.closure_budget += @sizeOf(Function) + function.upvalues.len * @sizeOf(*Cell);
+                        self.heap().free(function.upvalues);
+                        self.heap().destroy(function);
+                    },
+                    .cell => |cell| {
+                        self.freeCapture(cell.closed);
+                        self.heap().destroy(cell);
+                        self.closure_budget += @sizeOf(Cell);
+                    },
+                    .userdata => |userdata| {
+                        _ = userdata.close();
+                        self.heap().destroy(userdata);
+                        self.closure_budget += @sizeOf(UserdataType);
+                    },
+                }
+                spent +|= @max(1, before -| self.tracked.bytes);
+            }
+            if (self.sweep_cursor != self.sweep_queue.items.len) return false;
+            self.sweep_cursor = 0;
+            self.sweep_queue.clearRetainingCapacity();
+            return true;
+        }
+
+        fn containsLivePrototype(root: *const Prototype, marked: std.AutoHashMap(*const Prototype, void)) bool {
+            if (marked.contains(root)) return true;
+            for (root.children) |*child| if (containsLivePrototype(child, marked)) return true;
+            return false;
+        }
+
+        fn markGarbage(self: *Self, extra_values: []const Value, extra_cells: []const *Cell, minor: bool, trace_strings: bool) !void {
             _ = self.heap();
             const Collector = @import("collector.zig").Collector(Value, Function, Cell, TableType);
             const allocator = self.allocator;
             var marks = Collector.init(allocator);
             defer marks.deinit();
+            marks.trace_strings = trace_strings and self.string_store != null and self.string_store.?.collectible.count() != 0;
+            if (minor) {
+                // Trace old objects as roots. This includes all old-to-young
+                // edges, including writes made by native library functions.
+                inline for (.{ .thread, .table, .function, .userdata }, .{ self.threads, self.tables, self.functions, self.userdatas }) |tag, objects| {
+                    for (objects.items[0..self.generations.get(tag).old]) |object|
+                        try marks.value(@unionInit(Value, @tagName(tag), object));
+                }
+                for (self.cells.items[0..self.generations.get(.cell).old]) |cell| try marks.cell(cell);
+            }
             for (extra_values) |value| try marks.value(value);
             for (self.external_roots) |value| try marks.value(value);
             for (extra_cells) |cell| try marks.cell(cell);
@@ -306,11 +462,36 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             if (self.io_output) |userdata| try marks.value(.{ .userdata = userdata });
             if (self.last_error) |value| try marks.value(value);
 
+            for (self.pending_finalizers.items) |table| try marks.value(.{ .table = table });
             try marks.trace();
             // Preflight every removal before mutating anything. This also
             // handles reachable host-owned tables referencing owned objects.
             var removals: std.ArrayList(struct { table: *TableType, key: Value }) = .empty;
             defer removals.deinit(allocator);
+            var candidates: std.ArrayList(*TableType) = .empty;
+            defer candidates.deinit(allocator);
+            for (self.finalizers.items) |table| {
+                if (!marks.tables.contains(table)) try candidates.append(allocator, table);
+            }
+            try self.pending_finalizers.ensureUnusedCapacity(self.heap(), candidates.items.len);
+            // Weak values disappear before resurrection. Weak keys survive
+            // while their objects await finalization.
+            if (candidates.items.len != 0) {
+                var weak_tables = marks.tables.keyIterator();
+                while (weak_tables.next()) |pointer| {
+                    const table = pointer.*;
+                    if (!Collector.weakMode(table).values) continue;
+                    const before = removals.items.len;
+                    var entries = table.entries.iterator();
+                    while (entries.next()) |entry| {
+                        if (!marks.isMarked(entry.value_ptr.*))
+                            try removals.append(allocator, .{ .table = table, .key = entry.key_ptr.* });
+                    }
+                    try table.prepareRemovals(@intCast(removals.items.len - before));
+                }
+                for (candidates.items) |table| try marks.value(.{ .table = table });
+                try marks.trace();
+            }
             var tables = marks.tables.keyIterator();
             while (tables.next()) |pointer| {
                 const table = pointer.*;
@@ -325,69 +506,67 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 }
                 try table.prepareRemovals(@intCast(removals.items.len - before));
             }
+            const count = self.threads.items.len + self.tables.items.len + self.functions.items.len + self.cells.items.len + self.userdatas.items.len;
+            try self.sweep_queue.ensureUnusedCapacity(allocator, count);
             for (removals.items) |entry| try entry.table.set(entry.key, .nil);
 
-            // Sweep only after marking completed successfully.
-            var thi: usize = 0;
-            while (thi < self.threads.items.len) {
-                const thread = self.threads.items[thi];
-                if (marks.threads.contains(thread)) {
-                    thi += 1;
-                    continue;
+            if (candidates.items.len != 0) {
+                var kept: usize = 0;
+                var queued: usize = 0;
+                for (self.finalizers.items) |table| {
+                    if (queued < candidates.items.len and table == candidates.items[queued]) {
+                        self.pending_finalizers.appendAssumeCapacity(table);
+                        queued += 1;
+                    } else {
+                        self.finalizers.items[kept] = table;
+                        kept += 1;
+                    }
                 }
-                thread.deinit(self);
-                self.heap().destroy(thread);
-                self.closure_budget += @sizeOf(ThreadType);
-                _ = self.threads.swapRemove(thi);
+                self.finalizers.shrinkRetainingCapacity(kept);
             }
-            var ti: usize = 0;
-            while (ti < self.tables.items.len) {
-                const table = self.tables.items[ti];
-                if (marks.tables.contains(table)) {
-                    ti += 1;
-                    continue;
+
+            if (marks.trace_strings) {
+                var live_tables = marks.tables.keyIterator();
+                while (live_tables.next()) |ptr| {
+                    var it = ptr.*.entries.iterator();
+                    while (it.next()) |entry| {
+                        if (entry.key_ptr.* == .string) try marks.value(entry.key_ptr.*);
+                        if (entry.value_ptr.* == .string) try marks.value(entry.value_ptr.*);
+                    }
                 }
-                table.deinit();
-                self.heap().destroy(table);
-                self.table_budget += @sizeOf(TableType);
-                _ = self.tables.swapRemove(ti);
             }
-            var fi: usize = 0;
-            while (fi < self.functions.items.len) {
-                const function = self.functions.items[fi];
-                if (marks.functions.contains(function)) {
-                    fi += 1;
-                    continue;
+            var clean_tables = marks.tables.keyIterator();
+            while (clean_tables.next()) |ptr| {
+                const table = ptr.*;
+                var it = table.removed.keyIterator();
+                while (it.next()) |key| {
+                    const dead_string = marks.trace_strings and key.* == .string and
+                        self.string_store.?.collectible.contains(@intFromPtr(key.string.ptr)) and
+                        !marks.live_strings.contains(@intFromPtr(key.string.ptr));
+                    if (dead_string or !marks.isMarked(key.*)) table.forgetRemoved(key.*);
                 }
-                const cost = @sizeOf(Function) + function.upvalues.len * @sizeOf(*Cell);
-                self.heap().free(function.upvalues);
-                self.heap().destroy(function);
-                self.closure_budget += cost;
-                _ = self.functions.swapRemove(fi);
+                table.releaseEmptyStorage();
             }
-            var ci: usize = 0;
-            while (ci < self.cells.items.len) {
-                const cell = self.cells.items[ci];
-                if (marks.cells.contains(cell)) {
-                    ci += 1;
-                    continue;
-                }
-                self.freeCapture(cell.closed);
-                self.heap().destroy(cell);
-                self.closure_budget += @sizeOf(Cell);
-                _ = self.cells.swapRemove(ci);
+            self.partition(.thread, &self.threads, marks.threads, minor);
+            self.partition(.table, &self.tables, marks.tables, minor);
+            self.partition(.function, &self.functions, marks.functions, minor);
+            self.partition(.cell, &self.cells, marks.cells, minor);
+            self.partition(.userdata, &self.userdatas, marks.userdatas, minor);
+            if (marks.trace_strings) {
+                _ = self.sweep(std.math.maxInt(usize));
+                const store = self.string_store.?;
+                store.sweepResults(marks.live_strings);
             }
-            var ui: usize = 0;
-            while (ui < self.userdatas.items.len) {
-                const userdata = self.userdatas.items[ui];
-                if (marks.userdatas.contains(userdata)) {
-                    ui += 1;
-                    continue;
+            if (trace_strings) {
+                var i = self.code_arenas.items.len;
+                while (i != 0) {
+                    i -= 1;
+                    const root = self.code_arenas.items[i].root orelse continue;
+                    if (containsLivePrototype(root, marks.prototypes)) continue;
+                    var code = self.code_arenas.swapRemove(i);
+                    self.code_budget += code.arena.queryCapacity();
+                    code.arena.deinit();
                 }
-                _ = userdata.close();
-                self.heap().destroy(userdata);
-                self.closure_budget += @sizeOf(UserdataType);
-                _ = self.userdatas.swapRemove(ui);
             }
             self.tracked.allocation_debt = 0;
         }

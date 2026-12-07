@@ -58,11 +58,110 @@ void main() {
       'local t={a=1,b=2,c=3}; local n=0; for k in pairs(t) do t[k]=nil; n=n+1 end; return n==3 and next(t)==nil',
       'local t={10,20,30}; local k=next(t); local expected=next(t,k); t[k]=nil; return next(t,k)==expected',
       'return collectgarbage()==0 and collectgarbage("collect")==0 and type(collectgarbage("count"))=="number"',
-      'local ok,e=pcall(setmetatable,{}, {__gc=function() end}); return not ok and e=="UnsupportedFinalizers"',
+      'local order=""; local mt={__gc=function(t) order=order..t.id; saved=t end}; local function make() setmetatable({id="a"},mt); debug.setmetatable({id="b"},mt) end; make(); collectgarbage(); collectgarbage(); return order=="ba" and saved.id=="a"',
     ]) {
       expect(session.executeBytecode(compile(source)), isTrue, reason: source);
     }
   });
+
+  test('suspended coroutine retains a capture in a high register', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final locals = List.generate(80, (i) => 'v$i').join(',');
+    expect(
+      session.executeBytecode(
+        compile('''
+      local co=coroutine.create(assert(load([[
+        local $locals
+        v79={answer=42}
+        local function read() return v79.answer end
+        coroutine.yield(read)
+        return read
+      ]])))
+      local ok,read=coroutine.resume(co)
+      assert(ok)
+      collectgarbage()
+      assert(read()==42)
+      local outer,inner,again=pcall(coroutine.resume,co)
+      collectgarbage()
+      return outer and inner and again()==42
+    '''),
+      ),
+      isTrue,
+    );
+  });
+
+  test('collector steps sweep garbage and trace old-to-young references', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    expect(
+      session.executeBytecode(
+        compile('''
+      collectgarbage("stop")
+      local old={}
+      collectgarbage("generational")
+      collectgarbage()
+      local weak=setmetatable({}, {__mode="v"})
+      local function populate()
+        old.x={42}
+        weak[1]=old.x
+        weak[2]={}
+      end
+      populate()
+      assert(collectgarbage("step") and weak[1][1]==42 and weak[2]==nil)
+      assert(collectgarbage("incremental")=="generational")
+      assert(collectgarbage("param","stepsize",0)>0)
+      old.x=nil
+      return collectgarbage("step") and weak[1]==nil and not collectgarbage("isrunning")
+    '''),
+      ),
+      isTrue,
+    );
+  });
+
+  test('full collection releases discarded native strings and retains live results', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    expect(
+      session.executeBytecode(
+        compile('''
+      local live=string.rep("x",65536)
+      local t=setmetatable({}, {__mode="kv"})
+      local function fill()
+        local s=string.rep("y",1048576)
+        t[s]=1
+        t[s]=nil
+      end
+      fill()
+      local before=collectgarbage("count")
+      collectgarbage()
+      return #live==65536 and before-collectgarbage("count")>900 and next(t)==nil
+    '''),
+      ),
+      isTrue,
+    );
+  });
+
+  test(
+    'collection releases loaded chunks and keeps a live nested function',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      expect(
+        session.executeBytecode(
+          compile('''
+      local child=assert(load("return function() return 42 end"))()
+      collectgarbage("stop")
+      for i=1,100 do assert(load("return 1")) end
+      local before=collectgarbage("count")
+      collectgarbage()
+      return child()==42 and before-collectgarbage("count")>50
+    '''),
+        ),
+        isTrue,
+      );
+    },
+  );
 
   test('upvalue identities are opaque and joins share actual cells', () {
     final session = NativeLuaSession();

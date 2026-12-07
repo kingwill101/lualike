@@ -5,6 +5,7 @@ const std = @import("std");
 /// Results land in the caller's registers before `finishPendingOp` runs, so
 /// the saved state is only the small amount needed to finish the opcode.
 pub const PendingOp = union(enum) {
+    closing: struct { pc: usize, top: ?usize },
     /// One-result metamethod (arithmetic/unary/length); result in regs[a],
     /// execution continues at pc + 1.
     unary: struct { a: u16, pc: u32 },
@@ -26,7 +27,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         function: *const Function,
         registers: std.ArrayList(?Value) = .empty,
         varargs: std.ArrayList(Value) = .empty,
-        captures: [255]?*Cell = [_]?*Cell{null} ** 255,
+        captures: std.ArrayList(?*Cell) = .empty,
         loop_ready: [255]bool = [_]bool{false} ** 255,
         pc: usize = 0,
         open_top: ?usize = null,
@@ -39,14 +40,16 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         protected_prefixes: usize = 0,
         // Message handler for each protected prefix (outermost first); only
         // xpcall installs one. Consumed when the boundary recovers an error.
-        protected_handlers: [128]?Value = [_]?Value{null} ** 128,
+        protected_handlers: std.ArrayList(?Value) = .empty,
         // Escaping open cells keep the suspended execution that owns them alive.
         owner: ?@FieldType(Value, "thread") = null,
         to_be_closed: [255]bool = [_]bool{false} ** 255,
         // Debug hook bookkeeping: last source line executed by this frame and
         // whether this frame is VM scaffolding that must not emit events.
         last_line: i32 = -1,
+        last_hook_pc: usize = std.math.maxInt(usize),
         hook_suppressed: bool = false,
+        metamethod_name: ?[]const u8 = null,
         // Synthetic trampoline frames stand in for a native caller so debug
         // introspection reports them as C frames.
         native_frame: bool = false,
@@ -54,6 +57,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         extra_args: usize = 0,
         // Set while this frame waits for a metamethod frame it pushed.
         pending_op: ?PendingOp = null,
+        unwind_reason: ?Value = null,
 
         pub fn reset(self: *Self, allocator: std.mem.Allocator, function: *const Function, args: []const Value, base: usize, count: ?usize) !void {
             self.function = function;
@@ -63,11 +67,14 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.return_count = count;
             self.call_pc = null;
             self.last_line = -1;
+            self.last_hook_pc = std.math.maxInt(usize);
             self.hook_suppressed = false;
+            self.metamethod_name = null;
             self.native_frame = false;
             self.tail_called = false;
             self.pending_op = null;
-            @memset(&self.captures, null);
+            self.unwind_reason = null;
+            self.captures.clearRetainingCapacity();
             @memset(&self.loop_ready, false);
             @memset(&self.to_be_closed, false);
             const proto = function.prototype;
@@ -92,7 +99,8 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
 
         pub fn close(self: *Self, environment: anytype, base: usize) !void {
             var failure: ?anyerror = null;
-            for (self.captures[base..]) |*slot| {
+            if (base >= self.captures.items.len) return;
+            for (self.captures.items[base..]) |*slot| {
                 if (slot.*) |cell| {
                     cell.close(environment) catch |err| {
                         failure = err;
@@ -100,10 +108,13 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
                     slot.* = null;
                 }
             }
+            self.captures.shrinkRetainingCapacity(base);
             if (failure) |err| return err;
         }
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            self.captures.deinit(allocator);
+            self.protected_handlers.deinit(allocator);
             self.registers.deinit(allocator);
             self.varargs.deinit(allocator);
         }
