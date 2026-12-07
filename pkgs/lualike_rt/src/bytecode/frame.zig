@@ -45,7 +45,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         registers: std.ArrayList(?Value) = .empty,
         varargs: std.ArrayList(Value) = .empty,
         captures: std.ArrayList(?*Cell) = .empty,
-        loop_ready: [255]bool = [_]bool{false} ** 255,
+        loop_ready: std.StaticBitSet(255) = .empty,
         pc: usize = 0,
         open_top: ?usize = null,
         return_base: usize = 0,
@@ -109,7 +109,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.pending_op = null;
             self.unwind_reason = null;
             self.captures.clearRetainingCapacity();
-            @memset(&self.loop_ready, false);
+            self.loop_ready = .empty;
             self.to_be_closed = .empty;
             self.registers.items.len = proto.max_stack;
             @memset(self.registers.items, null);
@@ -174,6 +174,7 @@ test "frame reset allocation failure preserves the active invocation for unwindi
     try frame.reset(allocator, &old, &.{ .{ .integer = 4 }, .{ .integer = 9 } }, 2, 1);
     frame.pc = 7;
     frame.to_be_closed.set(0);
+    frame.loop_ready.set(1);
     const args = [_]vm.Constant{.{ .integer = 33 }} ** 100;
     inline for (std.meta.tags(reset_tripwire.FailPoint)) |point| {
         reset_tripwire.errorAlways(point, error.OutOfMemory);
@@ -183,6 +184,7 @@ test "frame reset allocation failure preserves the active invocation for unwindi
         try std.testing.expectEqual(&old, frame.function);
         try std.testing.expectEqual(7, frame.pc);
         try std.testing.expect(frame.to_be_closed.isSet(0));
+        try std.testing.expect(frame.loop_ready.isSet(1));
         try std.testing.expectEqual(2, frame.registers.items.len);
         try std.testing.expectEqual(4, frame.registers.items[0].?.integer);
         try std.testing.expectEqual(9, frame.varargs.items[0].integer);
@@ -190,5 +192,6 @@ test "frame reset allocation failure preserves the active invocation for unwindi
     try frame.reset(allocator, &new, &args, 1, null);
     try std.testing.expectEqual(&new, frame.function);
     try std.testing.expect(!frame.to_be_closed.isSet(0));
+    try std.testing.expect(frame.loop_ready.count() == 0);
     try std.testing.expectEqualSlices(vm.Constant, args[1..], frame.varargs.items);
 }

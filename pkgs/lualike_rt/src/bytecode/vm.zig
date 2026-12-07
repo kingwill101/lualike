@@ -1352,31 +1352,31 @@ const Execution = struct {
                         defer self.allocator.free(detail);
                         return self.locatedError(proto, pc, detail);
                     };
-                    frame.loop_ready[a] = !skip;
+                    frame.loop_ready.setValue(a, !skip);
                     if (skip) {
                         frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 15)) + 1, proto.code.len);
                         continue;
                     }
                 },
                 opcodes.for_loop => {
-                    if (!frame.loop_ready[a]) return error.InvalidForState;
+                    if (!frame.loop_ready.isSet(a)) return error.InvalidForState;
                     if (try numeric_for.advance(registers[a..][0..3])) {
                         frame.pc = try jumpTarget(pc, -@as(i64, @intCast(word >> 15)), proto.code.len);
                         continue;
                     }
-                    frame.loop_ready[a] = false;
+                    frame.loop_ready.unset(a);
                 },
                 opcodes.tfor_prep => {
                     const closing = try readRegister(registers, a + 3);
                     registers[a + 3] = try readRegister(registers, a + 2);
                     registers[a + 2] = closing;
                     try self.markClosing(frame, a + 2);
-                    frame.loop_ready[a] = true;
+                    frame.loop_ready.set(a);
                     frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 15)), proto.code.len);
                     continue;
                 },
                 opcodes.tfor_call => {
-                    if (!frame.loop_ready[a]) return error.InvalidForState;
+                    if (!frame.loop_ready.isSet(a)) return error.InvalidForState;
                     const iterator = try readRegister(registers, a);
                     const state = try readRegister(registers, a + 1);
                     const control = try readRegister(registers, a + 3);
@@ -1390,12 +1390,12 @@ const Execution = struct {
                     }
                 },
                 opcodes.tfor_loop => {
-                    if (!frame.loop_ready[a]) return error.InvalidForState;
+                    if (!frame.loop_ready.isSet(a)) return error.InvalidForState;
                     if (try readRegister(registers, a + 3) != .nil) {
                         frame.pc = try jumpTarget(pc, -@as(i64, @intCast(word >> 15)), proto.code.len);
                         continue;
                     }
-                    frame.loop_ready[a] = false;
+                    frame.loop_ready.unset(a);
                 },
                 opcodes.vararg_prep => {
                     if (proto.flags & 2 != 0) {
