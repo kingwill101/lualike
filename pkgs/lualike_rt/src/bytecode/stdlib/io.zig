@@ -520,13 +520,15 @@ pub fn Library(comptime Core: type) type {
                 return ctx.output.items;
             }
             const status = userdata.close();
-            if (status < 0) return fail(ctx, "close failed");
+            if (status == -1) return fail(ctx, "close failed");
             if (userdata.pipe) {
-                const signal = status & 127;
+                const windows = @import("builtin").os.tag == .windows;
+                const signal = if (windows) 0 else status & 127;
+                const code: i64 = if (windows) @as(u32, @bitCast(status)) else if (signal == 0) status >> 8 else signal;
                 try ctx.output.appendSlice(ctx.environment.heap(), &.{
                     if (status == 0) .{ .boolean = true } else .nil,
                     .{ .string = if (signal == 0) "exit" else "signal" },
-                    .{ .integer = if (signal == 0) status >> 8 else signal },
+                    .{ .integer = code },
                 });
                 return ctx.output.items;
             }
@@ -971,6 +973,18 @@ test "stream setup failures close owned files and preserve borrowed files" {
     try std.testing.expect(status[0].boolean);
     try std.testing.expectEqualStrings("exit", status[1].string);
     try std.testing.expectEqual(@as(i64, 0), status[2].integer);
+    results.clearRetainingCapacity();
+    const failing_pipe = (try Io.popen(&ctx, &.{.{ .string = "exit 7" }}))[0];
+    results.clearRetainingCapacity();
+    stream_tripwire.errorAlways(.operation_results, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, Io.methodClose(&ctx, &.{failing_pipe}));
+    try stream_tripwire.end(.reset);
+    try std.testing.expect(!failing_pipe.userdata.closed);
+    const exit_status = try Io.methodClose(&ctx, &.{failing_pipe});
+    try std.testing.expectEqual(@as(usize, 3), exit_status.len);
+    try std.testing.expect(exit_status[0] == .nil);
+    try std.testing.expectEqualStrings("exit", exit_status[1].string);
+    try std.testing.expectEqual(@as(i64, 7), exit_status[2].integer);
     results.clearRetainingCapacity();
     const borrowed = (try Io.tmpfile(&ctx, &.{}))[0];
     results.clearRetainingCapacity();
