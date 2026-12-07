@@ -77,6 +77,7 @@ export 'src/gc/gc.dart' show LuaGcPolicy;
 export 'src/interop.dart';
 export 'src/interpreter/interpreter.dart';
 export 'src/io/io_device_shared.dart';
+export 'src/io/io_device.dart' show StdinDevice, StdoutDevice;
 export 'src/io/filesystem_provider.dart';
 export 'src/io/lua_file.dart';
 export 'src/stdlib/library.dart' show Library;

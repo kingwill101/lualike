@@ -1,7 +1,8 @@
 import 'dart:io';
-import 'dart:typed_data';
+import 'dart:convert';
 
 import 'package:lualike/command/lualike_command_runner.dart';
+import 'package:lualike/lualike.dart';
 import 'package:lualike_rt/lualike_rt.dart';
 
 /// The normal lualike entrypoint with an opt-in native runtime branch.
@@ -59,13 +60,19 @@ Future<void> _runNative(List<String> args) async {
   if (execute.isEmpty && rest.isEmpty) {
     throw const FormatException('Provide -e CODE or a script file');
   }
-  final session = NativeLuaSession();
+  final lua = LuaLike(
+    runtime: ZigLuaRuntime(
+      input: StdinDevice(),
+      output: StdoutDevice(stdout),
+      errorOutput: StdoutDevice(stderr),
+    ),
+  );
   try {
     for (final source in execute) {
-      session.execute(source, discardResult: true);
+      await lua.execute(source);
     }
     if (rest.isNotEmpty) {
-      final bytes = Uint8List.fromList(await File(rest.single).readAsBytes());
+      final bytes = await File(rest.single).readAsBytes();
       final isChunk =
           bytes.length >= 4 &&
           bytes[0] == 0x1b &&
@@ -73,12 +80,18 @@ Future<void> _runNative(List<String> args) async {
           bytes[2] == 0x75 &&
           bytes[3] == 0x61;
       if (isChunk) {
-        session.executeBytecode(bytes, discardResult: true);
+        await lua.executeBytecode(bytes);
       } else {
-        session.executeBytes(bytes, discardResult: true);
+        String source;
+        try {
+          source = utf8.decode(bytes);
+        } on FormatException {
+          source = latin1.decode(bytes);
+        }
+        await lua.execute(source, scriptPath: rest.single);
       }
     }
   } finally {
-    session.close();
+    await lua.close();
   }
 }
