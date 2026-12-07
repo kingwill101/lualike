@@ -109,21 +109,7 @@ pub const DebugInfo = struct {
     tail_called: bool = false,
     extra_args: usize = 0,
 };
-/// LIFO roots for values held by a native operation across Lua callbacks.
-pub const NativeRoots = struct {
-    execution: *Execution,
-    start: usize,
-    count: usize,
-
-    pub fn set(self: NativeRoots, index: usize, value: Constant) void {
-        std.debug.assert(index < self.count);
-        self.execution.native_roots.items[self.start + index] = value;
-    }
-    pub fn deinit(self: NativeRoots) void {
-        std.debug.assert(self.execution.native_roots.items.len == self.start + self.count);
-        self.execution.native_roots.shrinkRetainingCapacity(self.start);
-    }
-};
+pub const NativeRoots = @import("native_roots.zig").NativeRoots;
 pub const NativeContext = struct {
     environment: *Environment,
     allocator: std.mem.Allocator,
@@ -580,10 +566,7 @@ pub const NativeContext = struct {
     }
     pub fn root(self: *NativeContext, values: []const Constant) !NativeRoots {
         const execution = self.execution orelse return error.CallbackRequiresVm;
-        const start = execution.native_roots.items.len;
-        if (values.len > max_values -| start) return error.ResultLimitExceeded;
-        try execution.native_roots.appendSlice(self.environment.heap(), values);
-        return .{ .execution = execution, .start = start, .count = values.len };
+        return NativeRoots.push(&execution.native_roots, self.environment.heap(), values);
     }
 
     pub fn collect(self: *NativeContext) !void {
