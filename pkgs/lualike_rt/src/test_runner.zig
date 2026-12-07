@@ -6,8 +6,9 @@
 const std = @import("std");
 const testing = std.testing;
 
+const c = @cImport(@cInclude("lualike_rt.h"));
+
 test "source C header exposes the live state callback and error fields" {
-    const c = @cImport(@cInclude("lualike_rt.h"));
     const Callback = struct {
         fn print(state: [*c]c.lua_State, message: [*c]const u8) callconv(.c) void {
             c.lualike_error(state, message);
@@ -21,6 +22,28 @@ test "source C header exposes the live state callback and error fields" {
     c.lualike_print(state, "from C callback");
     try testing.expectEqual(@as(i32, 1), state.*.error_code);
     try testing.expectEqualStrings("from C callback", std.mem.sliceTo(state.*.error_message[0..256], 0));
+}
+
+test "source C header passes a compiled closure its upvalues and constants" {
+    const Compiled = struct {
+        fn run(_: [*c]c.lua_State, regs: [*c]c.lua_Value, nregs: c_int, up: [*c]c.lua_Value, nup: c_int, _: [*c]c.lua_Value, nvarargs: c_int, constants: [*c]c.lua_Value, nconstants: c_int) callconv(.c) void {
+            if (nregs < 1 or nup != 1 or nvarargs != 0 or nconstants != 2) return;
+            c.lualike_pushnumber(&regs[0], up[0].payload.n + constants[1].payload.n);
+        }
+    };
+    const state = c.lualike_newstate() orelse return error.NoState;
+    defer c.lualike_freestate(state);
+    var captured = std.mem.zeroes(c.lua_Value);
+    c.lualike_pushnumber(&captured, 2);
+    var constants: [2]c.lua_Value = @splat(std.mem.zeroes(c.lua_Value));
+    c.lualike_pushnumber(&constants[1], 40);
+    var closure = std.mem.zeroes(c.lua_Value);
+    c.lualike_newclosure(&closure, Compiled.run, &captured, 1, "add", &constants, 2);
+    defer c.lualike_release(&closure);
+    var result = std.mem.zeroes(c.lua_Value);
+    c.lualike_call(state, &result, &closure, &captured, 0);
+    try testing.expectEqual(@as(c.lua_Type, c.LUA_TNUMBER), result.type);
+    try testing.expectEqual(@as(f64, 42), result.payload.n);
 }
 
 test "exported C ABI regressions" {

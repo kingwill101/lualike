@@ -146,7 +146,7 @@ fn releaseClosure(c: *Closure) void {
         const n_up = @as(usize, @intCast(c.nupvals));
         for (0..n_up) |i| release(c.upvals[i]);
         Alloc.free(c.upvals[0..n_up]);
-        if (c.name) |nm| Alloc.free(nm[0..std.mem.len(nm)]);
+        if (c.name) |nm| Alloc.free(mem.span(nm));
         Alloc.destroy(c);
         _gc_alloc_bytes -%= @sizeOf(Closure) + n_up * @sizeOf(Value);
         _gc_alloc_count -%= 1;
@@ -871,8 +871,8 @@ pub export fn lualike_newclosure(d: *Value, fn_ptr: ?CompiledFn, up: [*]Value, n
     }
     if (name) |n| {
         const sl = mem.sliceTo(n, 0);
-        if (Alloc.dupe(u8, sl)) |dup| {
-            c.name = @ptrCast(dup);
+        if (Alloc.dupeZ(u8, sl)) |dup| {
+            c.name = dup.ptr;
         } else |_| {}
     }
     lualike_pushfunction(d, c);

@@ -100,20 +100,14 @@ struct lua_Upvalue {
 // ---------------------------------------------------------------------------
 // Function / closure
 // ---------------------------------------------------------------------------
-// The compiled function pointer type. Each compiled Lua function has this
-// signature. The `closure` parameter is the lua_Value for the closure itself
-// (providing access to captured upvalues).
+// Compiled functions receive their register frame, upvalues, varargs and
+// constant pool as pointer/count pairs. Register zero holds the first result.
 typedef void (*lua_CompiledFn)(lua_State* L, lua_Value* r, int nregs,
                                lua_Value* upvals, int nupvals,
-                               lua_Value* varargs, int nvarargs);
+                               lua_Value* varargs, int nvarargs,
+                               lua_Value* constants, int nconstants);
 
-struct lua_Function {
-  uint32_t refcount;
-  lua_CompiledFn fn;           // compiled function pointer
-  lua_Value* upvals;           // captured upvalue cells
-  int nupvals;
-  char* name;                  // debug name (may be NULL)
-};
+// lua_Function is owned by the runtime and accessed through lua_Value.
 
 // ---------------------------------------------------------------------------
 // Runtime state
@@ -225,8 +219,10 @@ int  lualike_table_len(const lua_Value* tbl);
 // ---------------------------------------------------------------------------
 // Closure / upvalue operations
 // ---------------------------------------------------------------------------
+// Upvalues are retained. The caller keeps the constant pool alive for the closure.
 void lualike_newclosure(lua_Value* dst, lua_CompiledFn fn,
-                        lua_Value* upvals, int nupvals, const char* name);
+                        lua_Value* upvals, int nupvals, const char* name,
+                        lua_Value* constants, int nconstants);
 void lualike_getupval(lua_Value* dst, lua_Value* upvals, int index);
 void lualike_setupval(lua_Value* upvals, int index, const lua_Value* src);
 lua_Upvalue* lualike_newupvalue(const lua_Value* v);
