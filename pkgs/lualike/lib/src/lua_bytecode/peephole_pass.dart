@@ -77,6 +77,7 @@ class LuaBytecodePeepholePass {
 
     final result = List<LuaBytecodeInstructionWord>.of(code);
     final removePcs = <int>{};
+    late final branchTargets = _branchTargets(code);
     var i = 0;
 
     while (i < result.length) {
@@ -138,7 +139,7 @@ class LuaBytecodePeepholePass {
             _isMove(next) &&
             next.b == inst.a &&
             next.a != inst.a &&
-            !_hasIncomingControlFlow(nextIndex, result, removePcs) &&
+            !branchTargets.contains(nextIndex) &&
             !_registerUsedLaterAsSource(
               nextIndex + 1,
               inst.a,
@@ -185,7 +186,7 @@ class LuaBytecodePeepholePass {
             move.b == inst.a &&
             move.a != inst.a &&
             _mmBinMatchesArithmetic(inst, mm) &&
-            !_hasIncomingControlFlow(moveIndex, result, removePcs) &&
+            !branchTargets.contains(moveIndex) &&
             !_registerUsedLaterAsSource(
               moveIndex + 1,
               inst.a,
@@ -231,19 +232,12 @@ class LuaBytecodePeepholePass {
     return null;
   }
 
-  /// Whether a retained branch or loop instruction targets [targetPc].
-  ///
-  /// A targeted instruction cannot be folded away even when execution would
-  /// normally fall through the preceding instruction sequence.
-  bool _hasIncomingControlFlow(
-    int targetPc,
-    List<LuaBytecodeInstructionWord> code,
-    Set<int> removePcs,
-  ) {
+  /// Branches use original PCs until compaction. The only removable branch
+  /// is JMP 0: after visiting it, its target is already behind every later
+  /// fold candidate, so its entry can stay in the index.
+  Set<int> _branchTargets(List<LuaBytecodeInstructionWord> code) {
+    final targets = <int>{};
     for (var pc = 0; pc < code.length; pc++) {
-      if (removePcs.contains(pc)) {
-        continue;
-      }
       final instruction = code[pc];
       final target = switch (instruction.opcode) {
         Opcode.jmp => pc + 1 + instruction.sJ,
@@ -252,11 +246,9 @@ class LuaBytecodePeepholePass {
         Opcode.tForPrep => pc + instruction.bx + 1,
         _ => null,
       };
-      if (target == targetPc) {
-        return true;
-      }
+      if (target != null) targets.add(target);
     }
-    return false;
+    return targets;
   }
 
   bool _isJmp(LuaBytecodeInstructionWord inst) => inst.opcode == Opcode.jmp;
