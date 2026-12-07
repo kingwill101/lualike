@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -14,7 +15,8 @@ final class FileServices {
   FileSystemProvider get provider => currentFileSystemProviderFor(runtime);
   final _devices = <int, IODevice>{};
   int _nextId = 1;
-  bool _closed = false;
+  final _releasing = <Future<void>>{};
+  Completer<void>? _closed;
 
   Map<NativeHostService, Object? Function(List<Object?>)> get services => {
     NativeHostService.pathRemove: (args) {
@@ -98,7 +100,7 @@ final class FileServices {
 
   Future<Object> _open(Future<IODevice> pending) => _operation(() async {
     final device = await pending;
-    if (_closed) {
+    if (_closed != null) {
       await device.close();
       throw StateError('session closed while opening file');
     }
@@ -107,15 +109,26 @@ final class FileServices {
     return id;
   });
 
-  Future<void> release(int id) async {
+  Future<void> release(int id) {
     final device = _devices.remove(id);
-    if (device != null && !_devices.values.any((d) => identical(d, device))) {
-      await device.close();
+    if (device == null || _devices.values.any((d) => identical(d, device))) {
+      return Future.value();
     }
+    late final Future<void> pending;
+    pending = Future.microtask(device.close)
+        .whenComplete(() => _releasing.remove(pending));
+    _releasing.add(pending);
+    return pending;
   }
 
-  Future<void> close() async {
-    _closed = true;
-    await Future.wait(_devices.keys.toList().map(release));
+  Future<void> close() {
+    final previous = _closed;
+    if (previous != null) return previous.future;
+    final closing = _closed = Completer<void>();
+    closing.complete(
+      Future.wait([..._releasing, ..._devices.keys.toList().map(release)])
+          .then<void>((_) {}),
+    );
+    return closing.future;
   }
 }

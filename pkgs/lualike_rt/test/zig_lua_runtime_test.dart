@@ -95,6 +95,18 @@ class MemoryPaths implements FileSystemBackend {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class DelayedCloseDevice extends RecordingDevice {
+  final started = Completer<void>();
+  final finish = Completer<void>();
+
+  @override
+  Future<void> close() async {
+    await super.close();
+    started.complete();
+    await finish.future;
+  }
+}
+
 class LineDevice extends RecordingDevice {
   final lines = ['one', 'two'];
   @override
@@ -223,6 +235,34 @@ void main() {
       expect(first.closes, 1);
       expect(third.closes, 1);
       expect(replacement.closes, 1);
+    },
+  );
+
+  test(
+    'closing a suspended session waits for an in-flight device close',
+    () async {
+      final device = DelayedCloseDevice();
+      final lua = LuaLike(
+        runtime: ZigLuaRuntime(
+          filesystem: FileSystemProvider(
+            ioDeviceFactory: (_, _) async => device,
+          ),
+        ),
+      );
+      final execution = lua.execute(
+        'local f = assert(io.open("test")); f:close()',
+      );
+      await device.started.future;
+      final cancelled = expectLater(execution, throwsStateError);
+      var closed = false;
+      final first = Future<void>.sync(lua.close).then((_) => closed = true);
+      final second = Future<void>.sync(lua.close).then((_) => closed = true);
+      await Future<void>.delayed(Duration.zero);
+      expect(closed, isFalse);
+      device.finish.complete();
+      await Future.wait([first, second]);
+      await cancelled;
+      expect(device.closes, 1);
     },
   );
 
