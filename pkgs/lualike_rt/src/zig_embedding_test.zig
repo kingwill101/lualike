@@ -70,3 +70,24 @@ test "standalone streams seek and UTC dates use the target runtime types" {
     const result = try lua.vm.executeWithEnvironment(allocator, chunk.*, &env);
     try std.testing.expectEqualDeep(lua.vm.Constant{ .boolean = true }, result.?);
 }
+
+test "local calendar fields round-trip and locale categories use target constants" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: lua.vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try lua.vm.openLibraries(&env);
+    const allocator = arena.allocator();
+    const chunk = try lua.compiler.compile(allocator,
+        \\for _, name in ipairs({"all","collate","ctype","monetary","numeric","time"}) do
+        \\  assert(type(os.setlocale(nil, name)) == "string")
+        \\end
+        \\assert(not pcall(os.setlocale, nil, "unsupported"))
+        \\local stamp = 1700000000
+        \\local first = os.date("*t", stamp)
+        \\local second = os.date("*t", stamp + 86400)
+        \\return os.time(first) == stamp and os.time(second) == stamp + 86400
+    );
+    const result = try lua.vm.executeWithEnvironment(allocator, chunk.*, &env);
+    try std.testing.expectEqualDeep(lua.vm.Constant{ .boolean = true }, result.?);
+}

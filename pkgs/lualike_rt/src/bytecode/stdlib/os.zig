@@ -7,9 +7,11 @@ const files = @import("files.zig");
 
 const c = struct {
     extern fn system(command: [*:0]const u8) c_int;
-    extern fn setlocale(category: c_int, locale: ?[*:0]const u8) ?[*:0]const u8;
 };
 
+const locale_api = @cImport({
+    @cInclude("locale.h");
+});
 const dates = @import("calendar.zig");
 const calendar = dates.platform;
 const Tm = calendar.struct_tm;
@@ -131,13 +133,8 @@ pub fn Library(comptime Core: type) type {
             const utc = format_string.len > 0 and format_string[0] == '!';
             const spec = if (utc) format_string[1..] else format_string;
             const as_table = std.mem.eql(u8, spec, "*t");
-            const tm: Tm = if (utc)
-                dates.utcFields(stamp) orelse return fail(ctx, "date result cannot be represented")
-            else blk: {
-                const native_stamp = std.math.cast(calendar.time_t, stamp) orelse return fail(ctx, "date result cannot be represented");
-                const fields = calendar.localtime(&native_stamp);
-                break :blk (fields orelse return fail(ctx, "date result cannot be represented")).*;
-            };
+            const tm = (if (utc) dates.utcFields(stamp) else dates.localFields(stamp)) orelse
+                return fail(ctx, "date result cannot be represented");
             if (as_table) {
                 const table = try ctx.environment.newTable();
                 try setDateFields(table, &tm);
@@ -234,17 +231,18 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn setlocale(ctx: *Context, args: []const Value) anyerror![]const Value {
-            // Only the portable "C" locale is exposed; the category argument is
-            // validated for message parity but all categories map to C.
-            if (args.len > 1 and args[1] != .nil) {
-                const category = try text(ctx, args, 1, "setlocale");
-                _ = category;
-            }
-            const locale: ?[*:0]const u8 = if (args.len > 0 and args[0] == .string)
-                try ctx.allocator.dupeZ(u8, args[0].string)
+            const categories = std.StaticStringMap(c_int).initComptime(.{
+                .{ "all", locale_api.LC_ALL },         .{ "collate", locale_api.LC_COLLATE },
+                .{ "ctype", locale_api.LC_CTYPE },     .{ "monetary", locale_api.LC_MONETARY },
+                .{ "numeric", locale_api.LC_NUMERIC }, .{ "time", locale_api.LC_TIME },
+            });
+            const name = if (args.len > 1 and args[1] != .nil) try text(ctx, args, 1, "setlocale") else "all";
+            const category = categories.get(name) orelse return fail(ctx, "invalid locale category");
+            const locale = if (args.len > 0 and args[0] != .nil)
+                try ctx.allocator.dupeZ(u8, try text(ctx, args, 0, "setlocale"))
             else
                 null;
-            const result = c.setlocale(6, locale) orelse return one(ctx, .nil);
+            const result = locale_api.setlocale(category, if (locale) |z| z.ptr else null) orelse return one(ctx, .nil);
             return one(ctx, .{ .string = try ctx.allocator.dupe(u8, std.mem.span(result)) });
         }
 

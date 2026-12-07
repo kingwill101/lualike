@@ -29,6 +29,16 @@ pub fn utcFields(stamp: i64) ?Tm {
     };
 }
 
+pub fn localFields(stamp: i64) ?Tm {
+    const native_stamp = std.math.cast(platform.time_t, stamp) orelse return null;
+    var fields: Tm = undefined;
+    if (@import("builtin").os.tag == .windows) {
+        const convert = if (@bitSizeOf(platform.time_t) == 32) platform._localtime32_s else platform._localtime64_s;
+        if (convert(&fields, &native_stamp) != 0) return null;
+    } else if (platform.localtime_r(&native_stamp, &fields) == null) return null;
+    return fields;
+}
+
 pub fn format(allocator: std.mem.Allocator, format_string: []const u8, tm: *const Tm, utc: bool) ![]const u8 {
     var buffer: std.ArrayList(u8) = .empty;
     errdefer buffer.deinit(allocator);
