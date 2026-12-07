@@ -80,6 +80,22 @@ class RecordingDevice implements IODevice {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class ChunkedInput extends RecordingDevice {
+  ChunkedInput(this.chunks);
+
+  final List<List<int>> chunks;
+
+  @override
+  Future<ReadResult> read([String format = 'l']) async {
+    reads.add(format);
+    await Future<void>.delayed(Duration.zero);
+    if (chunks.isEmpty) return ReadResult(null);
+    final chunk = chunks.removeAt(0);
+    if (int.parse(format) < chunk.length) throw StateError('oversized chunk');
+    return ReadResult(LuaString.fromBytes(chunk));
+  }
+}
+
 class MemoryPaths implements FileSystemBackend {
   final files = <String, String>{};
   final removals = <(String, bool)>[];
@@ -810,6 +826,21 @@ void main() {
       ),
       22,
     );
+  });
+
+  test('loadfile and dofile consume asynchronous stdin through EOF', () async {
+    final bytecode = CompilePipeline(
+      config: CompilePipelineConfig.luaBytecodeOptimized(),
+    ).compileSource(r'return "\255"').serializedBytes;
+    final input = ChunkedInput([bytecode.sublist(0, 1), bytecode.sublist(1)]);
+    final lua = LuaLike(runtime: ZigLuaRuntime(input: input));
+    addTearDown(lua.close);
+
+    expect(await lua.execute('return assert(loadfile(nil, "b"))()'), [255]);
+    expect(input.reads.length, 3);
+    input.chunks.addAll([utf8.encode('return '), utf8.encode('42')]);
+    expect(await lua.execute('return dofile()'), 42);
+    expect(input.reads.length, 6);
   });
 
   test('facade and binary entry point share a bytecode session', () async {
