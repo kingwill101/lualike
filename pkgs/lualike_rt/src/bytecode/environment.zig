@@ -1,6 +1,8 @@
 //! Owned globals and table objects, with an optional borrowed host output sink.
 const std = @import("std");
 
+const closure_tripwire = @import("../testing/tripwire.zig").module(enum { upvalue_slots, register_function }, error{OutOfMemory});
+
 pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell: type) type {
     return struct {
         const Self = @This();
@@ -250,9 +252,11 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             const allocator = self.heap();
             const function = try allocator.create(Function);
             errdefer allocator.destroy(function);
+            try closure_tripwire.check(.upvalue_slots);
             const upvalues = try allocator.alloc(*Cell, prototype.upvalue_count);
             errdefer allocator.free(upvalues);
             function.* = .{ .prototype = prototype, .upvalues = upvalues };
+            try closure_tripwire.check(.register_function);
             try self.functions.append(allocator, function);
             self.closure_budget -= cost;
             return function;
@@ -571,4 +575,33 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             self.tracked.allocation_debt = 0;
         }
     };
+}
+
+test "closure allocation rolls back heap ownership and budget at each tripwire" {
+    const vm = @import("vm.zig");
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const proto: vm.Prototype = .{
+        .code = &.{},
+        .constants = &.{},
+        .max_stack = 1,
+        .parameter_count = 0,
+        .flags = 0,
+        .upvalue_count = 2,
+        .child_count = 0,
+    };
+    const first = try env.newFunction(&proto);
+    const budget = env.closure_budget;
+    const bytes = env.tracked.bytes;
+    inline for (std.meta.tags(closure_tripwire.FailPoint)) |point| {
+        closure_tripwire.errorAlways(point, error.OutOfMemory);
+        defer closure_tripwire.reset();
+        try std.testing.expectError(error.OutOfMemory, env.newFunction(&proto));
+        try closure_tripwire.end(.reset);
+        try std.testing.expectEqual(bytes, env.tracked.bytes);
+        try std.testing.expectEqual(budget, env.closure_budget);
+        try std.testing.expectEqualSlices(*vm.Closure, &.{first}, env.functions.items);
+    }
+    const second = try env.newFunction(&proto);
+    try std.testing.expectEqualSlices(*vm.Closure, &.{ first, second }, env.functions.items);
 }

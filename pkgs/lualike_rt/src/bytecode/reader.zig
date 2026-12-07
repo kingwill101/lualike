@@ -10,6 +10,8 @@ const max_items = @import("limits.zig").max_items;
 const max_saved_strings: usize = 262_144;
 const max_source_line: usize = std.math.maxInt(i32);
 
+const decode_tripwire = @import("../testing/tripwire.zig").module(enum { instruction_buffer }, error{OutOfMemory});
+
 const Reader = struct {
     bytes: []const u8,
     offset: usize = 0,
@@ -102,6 +104,7 @@ const Reader = struct {
             return error.TruncatedChunk;
         try self.reserve(code_count * @sizeOf(u32));
         try self.alignTo(4);
+        try decode_tripwire.check(.instruction_buffer);
         const code = try allocator.alloc(u32, code_count);
         for (code) |*word| word.* = try self.fixed32();
 
@@ -400,4 +403,19 @@ test "parse checks the binary signature, numeric layout and end of the chunk" {
     try std.testing.expectError(error.TruncatedChunk, parse(allocator, bytes[0 .. bytes.len - 1]));
     const with_trailer = try std.mem.concat(allocator, u8, &.{ bytes, "x" });
     try std.testing.expectError(error.TrailingChunkData, parse(allocator, with_trailer));
+}
+
+test "reader frees its saved string index after an injected instruction allocation failure" {
+    const allocator = std.testing.allocator;
+    var code = [_]u32{@import("opcodes.zig").return0 | (1 << 16)};
+    const proto: Prototype = .{ .code = &code, .constants = &.{}, .max_stack = 1, .parameter_count = 0, .flags = 0, .upvalue_count = 0, .child_count = 0 };
+    const bytes = try @import("dump.zig").encode(allocator, proto, true);
+    defer allocator.free(bytes);
+    decode_tripwire.errorAlways(.instruction_buffer, error.OutOfMemory);
+    defer decode_tripwire.reset();
+    try std.testing.expectError(error.OutOfMemory, parse(allocator, bytes));
+    try decode_tripwire.end(.reset);
+    const parsed = try parse(allocator, bytes);
+    defer deinit(allocator, parsed);
+    try std.testing.expectEqualSlices(u32, &code, parsed.code);
 }
