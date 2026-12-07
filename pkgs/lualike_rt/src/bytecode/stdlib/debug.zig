@@ -6,9 +6,9 @@ pub fn Library(comptime Core: type) type {
     return struct {
         fn getInfo(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0) return error.InvalidDebugLevel;
-            const options: []const u8 = if (args.len > 1 and args[1] == .string) args[1].string else "nSl";
+            const options: []const u8 = if (args.len > 1 and args[1] == .string) args[1].string else "nSlt";
             for (options) |option| switch (option) {
-                'n', 'S', 'l' => {},
+                'n', 'S', 'l', 't' => {},
                 else => return error.UnsupportedDebugOptions,
             };
             const info = try ctx.debugInfo(args[0]);
@@ -18,6 +18,10 @@ pub fn Library(comptime Core: type) type {
                     try table.set(.{ .string = "what" }, .{ .string = details.what });
                     try table.set(.{ .string = "linedefined" }, .{ .integer = details.linedefined });
                     try table.set(.{ .string = "lastlinedefined" }, .{ .integer = details.lastlinedefined });
+                }
+                if (std.mem.indexOfScalar(u8, options, 't') != null) {
+                    try table.set(.{ .string = "istailcall" }, .{ .boolean = details.tail_called });
+                    try table.set(.{ .string = "extraargs" }, .{ .integer = @intCast(details.extra_args) });
                 }
                 if (std.mem.indexOfScalar(u8, options, 'l') != null)
                     try table.set(.{ .string = "currentline" }, .{ .integer = details.currentline });

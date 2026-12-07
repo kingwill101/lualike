@@ -50,6 +50,8 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         // Synthetic trampoline frames stand in for a native caller so debug
         // introspection reports them as C frames.
         native_frame: bool = false,
+        tail_called: bool = false,
+        extra_args: usize = 0,
         // Set while this frame waits for a metamethod frame it pushed.
         pending_op: ?PendingOp = null,
 
@@ -63,6 +65,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.last_line = -1;
             self.hook_suppressed = false;
             self.native_frame = false;
+            self.tail_called = false;
             self.pending_op = null;
             @memset(&self.captures, null);
             @memset(&self.loop_ready, false);
@@ -75,6 +78,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.varargs.clearRetainingCapacity();
             if (proto.flags & 3 != 0 and args.len > proto.parameter_count)
                 try self.varargs.appendSlice(allocator, args[proto.parameter_count..]);
+            self.extra_args = self.varargs.items.len;
             self.protected_prefixes = 0;
         }
 

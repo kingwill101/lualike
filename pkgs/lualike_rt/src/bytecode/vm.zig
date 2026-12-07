@@ -233,6 +233,8 @@ pub const DebugInfo = struct {
     currentline: i64 = -1,
     linedefined: i64 = -1,
     lastlinedefined: i64 = -1,
+    tail_called: bool = false,
+    extra_args: usize = 0,
 };
 /// LIFO roots for values held by a native operation across Lua callbacks.
 pub const NativeRoots = struct {
@@ -535,6 +537,8 @@ pub const NativeContext = struct {
                     .what = "Lua",
                     .linedefined = proto.line_defined,
                     .lastlinedefined = proto.last_line_defined,
+                    .tail_called = frame.tail_called,
+                    .extra_args = frame.extra_args,
                     .currentline = if (line_pc < proto.lines.len) proto.lines[line_pc] else -1,
                 };
             },
@@ -2246,7 +2250,7 @@ const Execution = struct {
             if (callee != .function and callee != .native) {
                 const method = metamethod(self.env, callee, "__call");
                 if (method == .nil) break;
-                if (call_chain >= 128) return self.callFailure(site, handlers[0..prefixes], error.CallDepthExceeded);
+                if (call_chain >= 15) return self.callFailure(site, handlers[0..prefixes], error.CallChainLimit);
                 call_chain += 1;
                 if (self.transfer.items.len >= max_values) return self.callFailure(site, handlers[0..prefixes], error.ArgumentLimitExceeded);
                 self.transfer.insert(heap, 0, callee) catch |err| return self.callFailure(site, handlers[0..prefixes], err);
@@ -2365,6 +2369,7 @@ const Execution = struct {
             // Reset only clears protection after all allocations succeed.
             frame.reset(heap, callee.function, self.transfer.items, frame.return_base, frame.return_count) catch |err|
                 return self.callFailure(site, handlers[0..prefixes], err);
+            frame.tail_called = true;
             frame.native_frame = is_dofile;
             frame.protected_prefixes = inherited + prefixes;
             @memcpy(frame.protected_handlers[inherited..][0..prefixes], handlers[0..prefixes]);
@@ -2530,6 +2535,7 @@ const Completion = union(enum) { root: ?Constant, resumed };
 
 fn runtimeErrorMessage(err: anyerror) []const u8 {
     return switch (err) {
+        error.CallChainLimit => "'__call' chain too long",
         error.CallTypeError => "attempt to call a non-function value",
         error.ArithmeticTypeError => "attempt to perform arithmetic on a non-number value",
         error.IntegerDivisionByZero => "attempt to divide by zero",
@@ -3814,6 +3820,31 @@ test "protected errors apply handlers to native failures and preserve nil until 
     try openLibraries(&env);
     const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
     try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
+fn expectCompiledTrue(source: []const u8) !void {
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
+test "tail frames expose extra arguments and enforce the Lua call chain limit" {
+    try expectCompiledTrue(
+        \\probe = function(...) return debug.getinfo(1, "t") end
+        \\local caller = function() return probe(1,nil,3) end
+        \\local info = caller()
+        \\assert(info.istailcall and info.extraargs == 3)
+        \\local a = probe
+        \\for i=1,15 do a = setmetatable({}, {__call=a}) end
+        \\assert(a().extraargs == 15)
+        \\local ok, msg = pcall(setmetatable({}, {__call=a}))
+        \\return not ok and string.find(msg, "'__call' chain too long", 1, true) ~= nil
+    );
 }
 
 test "compiled calls expose their source lines in nested functions" {
