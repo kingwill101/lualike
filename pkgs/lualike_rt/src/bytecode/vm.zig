@@ -1980,7 +1980,7 @@ const Execution = struct {
             .binary => |op| frame.pc = @as(usize, op.pc) + 2,
             .compare => |op| {
                 const raw = try readRegister(frame.registers.items, op.a);
-                const condition = if (op.negate) !truthy(raw) else truthy(raw);
+                const condition = truthy(raw);
                 frame.registers.items[op.a] = .nil;
                 frame.pc = @as(usize, op.pc) + 1 + @as(usize, @intFromBool(condition != op.k));
             },
@@ -2100,7 +2100,6 @@ const Execution = struct {
                 .a = slot,
                 .pc = @intCast(pc),
                 .k = k,
-                .negate = false,
             } })) {
                 .value => |value| return truthy(value),
                 .suspended => return null,
@@ -2115,28 +2114,15 @@ const Execution = struct {
         const l = if (reversed) right else left;
         const r = if (reversed) left else right;
         const name: []const u8 = if (use_le) "__le" else "__lt";
-        var method = self.findBinaryMetamethod(name, l, r);
-        var operand_left = l;
-        var operand_right = r;
-        var negate = false;
-        if (method == .nil and use_le) {
-            // `a <= b` falls back to `not (b < a)`.
-            method = self.findBinaryMetamethod("__lt", r, l);
-            if (method != .nil) {
-                operand_left = r;
-                operand_right = l;
-                negate = true;
-            }
-        }
+        const method = self.findBinaryMetamethod(name, l, r);
         if (method == .nil) return error.ComparisonTypeError;
         const slot = try self.comparisonResultSlot(frame);
-        switch (try self.invokeOrPush(frame, slot, 1, method, &.{ operand_left, operand_right }, .{ .compare = .{
+        switch (try self.invokeOrPush(frame, slot, 1, method, &.{ l, r }, .{ .compare = .{
             .a = slot,
             .pc = @intCast(pc),
             .k = k,
-            .negate = negate,
         } })) {
-            .value => |value| return if (negate) !truthy(value) else truthy(value),
+            .value => |value| return truthy(value),
             .suspended => return null,
             .none => unreachable,
         }

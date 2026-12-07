@@ -76,6 +76,7 @@ void main() {
     for (final source in [
       'local a=setmetatable({}, {__lt=function(x,y) collectgarbage(); return true end}); return a<1 and 1>a',
       'local a=setmetatable({}, {__lt=function() return true end}); return not pcall(function() return a<=1 end)',
+      'local a=setmetatable({}, {__lt=function() return false end}); return not pcall(function() return 1<=a end)',
       'local calls={}; local mt={__concat=function(a,b) calls[#calls+1]=a; collectgarbage(); return b end}; local t=setmetatable({},mt); return 1 .. 2 .. t==t and calls[1]==2 and calls[2]==1',
       'local t=setmetatable({}, {__concat=function(a,b) return a end}); return t .. "x"==t',
       'local s="9007199254740993"; return math.type(s+0)=="integer" and s+0==9007199254740993 and math.type(-s)=="integer"',

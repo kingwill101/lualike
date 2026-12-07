@@ -11,7 +11,7 @@ pub const PendingOp = union(enum) {
     /// Arithmetic/bitwise metamethod; a following MMBIN companion is skipped.
     binary: struct { a: u16, pc: u32 },
     /// Comparison metamethod; result in regs[a], then apply the opcode skip.
-    compare: struct { a: u16, pc: u32, k: bool, negate: bool },
+    compare: struct { a: u16, pc: u32, k: bool },
     /// `__concat` chain; accumulator lives in regs[acc].
     concat: struct { a: u16, count: u16, pc: u32, index: u16, acc: u16 },
     /// `__index` result already delivered to regs[a].
