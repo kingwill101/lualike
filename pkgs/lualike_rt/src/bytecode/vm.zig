@@ -2767,6 +2767,12 @@ test {
     _ = @import("stdlib/io.zig");
     _ = @import("stdlib/os.zig");
     _ = @import("collector_tests.zig");
+    _ = @import("reader.zig");
+    _ = @import("opcodes.zig");
+    _ = @import("validation.zig");
+    _ = @import("call_names.zig");
+    _ = @import("scalar.zig");
+    _ = @import("test_output.zig");
     _ = @import("vm_tests.zig");
     _ = @import("stdlib_tests.zig");
     _ = @import("suite_tests.zig");

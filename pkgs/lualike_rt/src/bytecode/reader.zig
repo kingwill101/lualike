@@ -271,6 +271,9 @@ pub fn deinit(allocator: std.mem.Allocator, proto: Prototype) void {
     allocator.free(proto.upvalues);
     allocator.free(proto.code);
     allocator.free(proto.constants);
+    allocator.free(proto.lines);
+    allocator.free(proto.local_variables);
+    allocator.free(proto.upvalue_names);
 }
 
 test "Lua integer varints preserve the entire signed 64-bit range" {
@@ -289,4 +292,112 @@ test "Lua integer varints preserve the entire signed 64-bit range" {
         .saved_strings = &.{},
     };
     try std.testing.expectEqual(std.math.minInt(i64), try min_reader.luaInteger());
+}
+
+test "reader bounds varints and leaves allocation credit intact on denial" {
+    var r: Reader = .{
+        .bytes = &.{ 0x81, 0x00, 0x81, 0x01, 0x80, 0x80, 0x80, 0x80, 0x80, 0 },
+        .allocation_remaining = 8,
+        .saved_strings = &.{},
+    };
+    try std.testing.expectEqual(128, try r.varint(128));
+    try std.testing.expectError(error.ChunkLimitExceeded, r.varint(128));
+    try std.testing.expectError(error.InvalidVarint, r.varint(128));
+    try std.testing.expectError(error.TruncatedChunk, r.byte());
+    try r.reserve(3);
+    try std.testing.expectError(error.ChunkLimitExceeded, r.reserve(6));
+    try r.reserve(5);
+    try std.testing.expectEqual(0, r.allocation_remaining);
+}
+
+test "reader distinguishes absent, empty and referenced strings" {
+    var slots: [2]?[]const u8 = undefined;
+    var r: Reader = .{
+        .bytes = &.{ 0, 0, 1, 0, 4, 'a', 0, 'b', 0, 0, 2, 0, 1 },
+        .allocation_remaining = 0,
+        .saved_strings = &slots,
+    };
+    try std.testing.expectEqual(null, try r.string());
+    try std.testing.expectEqualStrings("", (try r.string()).?);
+    const binary = (try r.string()).?;
+    try std.testing.expectEqualStrings("a\x00b", binary);
+    try std.testing.expectEqual(binary.ptr, (try r.string()).?.ptr);
+    try std.testing.expectEqualStrings("", (try r.string()).?);
+    try std.testing.expectEqual(2, r.saved_string_count);
+}
+
+test "reader rejects incomplete strings and exhaustion of the reference table" {
+    var r: Reader = .{ .bytes = &.{ 2, 'a' }, .allocation_remaining = 0, .saved_strings = &.{} };
+    try std.testing.expectError(error.TruncatedChunk, r.string());
+    r.bytes = &.{ 2, 'a', 1 };
+    r.offset = 0;
+    try std.testing.expectError(error.InvalidString, r.string());
+    r.bytes = &.{ 1, 0 };
+    r.offset = 0;
+    try std.testing.expectError(error.ChunkLimitExceeded, r.string());
+    try std.testing.expectEqual(0, r.saved_string_count);
+}
+
+test "reader restores nested debug metadata and releases owned arrays" {
+    const allocator = std.testing.allocator;
+    var code = [_]u32{@import("opcodes.zig").return0 | (1 << 16)};
+    var lines = [_]i32{301};
+    var locals = [_]LocalVariable{.{ .name = "captured", .start_pc = 0, .end_pc = 1 }};
+    var descriptors = [_]UpvalueDescriptor{.{ .in_stack = true, .index = 0, .kind = 0 }};
+    var names = [_]?[]const u8{"captured"};
+    const child: Prototype = .{
+        .code = &code,
+        .constants = &.{},
+        .max_stack = 1,
+        .parameter_count = 0,
+        .flags = 0,
+        .upvalue_count = 1,
+        .upvalues = &descriptors,
+        .upvalue_names = &names,
+        .child_count = 0,
+        .local_variables = &locals,
+        .lines = &lines,
+        .source_name = "@test.lua",
+    };
+    var children = [_]Prototype{child};
+    var parent = child;
+    parent.children = &children;
+    parent.child_count = 1;
+    const bytes = try @import("dump.zig").encode(allocator, parent, false);
+    defer allocator.free(bytes);
+    const parsed = try parse(allocator, bytes);
+    defer deinit(allocator, parsed);
+    try std.testing.expectEqual(1, parsed.children.len);
+    for ([_]Prototype{ parsed, parsed.children[0] }) |proto| {
+        try std.testing.expectEqualStrings("@test.lua", proto.source_name.?);
+        try std.testing.expectEqualSlices(i32, &lines, proto.lines);
+        try std.testing.expectEqualDeep(locals[0], proto.local_variables[0]);
+        try std.testing.expectEqualDeep(descriptors[0], proto.upvalues[0]);
+        try std.testing.expectEqualStrings("captured", proto.upvalue_names[0].?);
+    }
+    try std.testing.expectEqual(parsed.local_variables[0].name.ptr, parsed.children[0].upvalue_names[0].?.ptr);
+}
+
+test "parse checks the binary signature, numeric layout and end of the chunk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var code = [_]u32{@import("opcodes.zig").return0 | (1 << 16)};
+    const proto: Prototype = .{ .code = &code, .constants = &.{}, .max_stack = 1, .parameter_count = 0, .flags = 0, .upvalue_count = 0, .child_count = 0 };
+    const bytes = try @import("dump.zig").encode(allocator, proto, true);
+    try std.testing.expectEqualSlices(u32, &code, (try parse(allocator, bytes)).code);
+    const Case = struct { offset: usize, expected: anyerror };
+    for ([_]Case{
+        .{ .offset = 0, .expected = error.InvalidHeader },
+        .{ .offset = 4, .expected = error.UnsupportedChunkVersion },
+        .{ .offset = 6, .expected = error.InvalidHeader },
+        .{ .offset = 12, .expected = error.UnsupportedChunkLayout },
+    }) |case| {
+        bytes[case.offset] ^= 1;
+        defer bytes[case.offset] ^= 1;
+        try std.testing.expectError(case.expected, parse(allocator, bytes));
+    }
+    try std.testing.expectError(error.TruncatedChunk, parse(allocator, bytes[0 .. bytes.len - 1]));
+    const with_trailer = try std.mem.concat(allocator, u8, &.{ bytes, "x" });
+    try std.testing.expectError(error.TrailingChunkData, parse(allocator, with_trailer));
 }
