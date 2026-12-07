@@ -436,7 +436,7 @@ final class NativeLuaSession {
   NativeCallable<Int32 Function(Int64, Size)>? _dispatcher;
   bool _inCallback = false;
 
-  final _services = <NativeHostService, Object? Function(List<Object?>)>{};
+  var _services = <NativeHostService, Object? Function(List<Object?>)>{};
 
   void setHostServices(
     Map<NativeHostService, Object? Function(List<Object?>)> services,
@@ -446,10 +446,8 @@ final class NativeLuaSession {
       _dispatch,
       exceptionalReturn: 1,
     );
-    _services
-      ..clear()
-      ..addAll(services);
-    final mask = services.keys.fold<int>(
+    final replacement = Map.of(services);
+    final mask = replacement.keys.fold<int>(
       0,
       (mask, key) => mask | (1 << key.index),
     );
@@ -458,6 +456,7 @@ final class NativeLuaSession {
       mask,
       _dispatcher!.nativeFunction.cast(),
     );
+    _services = replacement;
   }
 
   void bindFunction(String name, Object? Function(List<Object?>) function) {
@@ -551,6 +550,8 @@ final class NativeLuaSession {
     _closing?.complete();
     _dispatcher?.close();
     _functions.clear();
+    _services.clear();
+    releaseFile = null;
     _lookup?.close();
     _lookup = null;
     if (_fileBytes != nullptr) calloc.free(_fileBytes);

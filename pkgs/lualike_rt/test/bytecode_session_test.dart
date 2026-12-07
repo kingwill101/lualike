@@ -13,6 +13,21 @@ void main() {
         .serializedBytes,
   );
 
+  test('failed host service replacement preserves installed callbacks', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final clock = compile('return os.time()');
+    session.setHostServices({NativeHostService.wallClock: (_) => 42});
+    final invalid = <NativeHostService, Object>{
+      NativeHostService.wallClock: (List<Object?> _) => 11,
+      NativeHostService.stdinRead: 0,
+    }.cast<NativeHostService, Object? Function(List<Object?>)>();
+    expect(() => session.setHostServices(invalid), throwsA(isA<TypeError>()));
+    expect(session.executeBytecode(clock), 42);
+    session.setHostServices({NativeHostService.wallClock: (_) => 84});
+    expect(session.executeBytecode(clock), 84);
+  });
+
   test('native load preserves vararg expansion and table constructors', () {
     final session = NativeLuaSession();
     addTearDown(session.close);
