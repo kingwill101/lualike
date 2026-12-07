@@ -124,9 +124,7 @@ Set<int> _debugLiveRegisters(LualikeIrPrototype prototype) {
 LualikeIrPrototype? _eliminateOnce(LualikeIrPrototype prototype) {
   if (prototype.instructions.isEmpty) return null;
 
-  final ssa = LualikeIrSsaFunction.fromPrototype(
-    prototype,
-  ).simplifyTrivialPhis();
+  final ssa = LualikeIrSsaFunction.fromPrototype(prototype, simplifyPhis: true);
   final unusedByPc = <int, Set<int>>{};
   final debugLiveRegisters = _debugLiveRegisters(prototype);
 

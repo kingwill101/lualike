@@ -24,7 +24,10 @@ final class LualikeIrSsaFunction {
   final Map<int, int?> immediateDominatorByBlock;
   final Map<int, List<int>> dominanceFrontierByBlock;
 
-  factory LualikeIrSsaFunction.fromPrototype(LualikeIrPrototype prototype) {
+  factory LualikeIrSsaFunction.fromPrototype(
+    LualikeIrPrototype prototype, {
+    bool simplifyPhis = false,
+  }) {
     final cfg = LualikeIrControlFlowGraph.fromPrototype(prototype);
     final phiBuildersByBlock = _placePhiNodes(cfg, prototype.registerCount);
     final renameData = _renameValues(
@@ -58,7 +61,9 @@ final class LualikeIrSsaFunction {
       immediateDominatorByBlock: cfg.immediateDominatorByBlock,
       dominanceFrontierByBlock: cfg.dominanceFrontierByBlock,
     );
-    _rebuildSsaUses(function);
+    // Record uses on the graph the caller will actually consume.
+    if (simplifyPhis) return function._simplifyTrivialPhis(freshValues: true);
+    _recordSsaUses(function);
     return function;
   }
 
@@ -75,7 +80,10 @@ final class LualikeIrSsaFunction {
   /// Whether the function contains any unused SSA values.
   bool get hasUnusedDefinitions => unusedDefinitions.isNotEmpty;
 
-  LualikeIrSsaFunction simplifyTrivialPhis() {
+  LualikeIrSsaFunction simplifyTrivialPhis() =>
+      _simplifyTrivialPhis(freshValues: false);
+
+  LualikeIrSsaFunction _simplifyTrivialPhis({required bool freshValues}) {
     // Run to a fixed point: removing one trivial phi can make another phi
     // trivial once its incoming values are rewritten.
     var currentBlocks = blocks;
@@ -99,6 +107,10 @@ final class LualikeIrSsaFunction {
           remainingPhis.add(phi);
         }
 
+        if (freshValues && replacementByValue.isEmpty) {
+          rewrittenBlocks.add(block);
+          continue;
+        }
         rewrittenBlocks.add(
           _rewriteSsaBlock(
             block,
@@ -115,7 +127,8 @@ final class LualikeIrSsaFunction {
           immediateDominatorByBlock: immediateDominatorByBlock,
           dominanceFrontierByBlock: dominanceFrontierByBlock,
         );
-        _rebuildSsaUses(simplified);
+        if (!freshValues) _clearSsaUses(simplified);
+        _recordSsaUses(simplified);
         return simplified;
       }
 
@@ -500,23 +513,6 @@ Map<int, _BlockRenameData> _renameValues(
     final definedValues = <LualikeIrSsaValue>[];
     for (final pc in block.instructionPcs) {
       final instruction = cfg.prototype.instructions[pc];
-      for (final register in _usedRegistersForInstruction(
-        instruction,
-        registerCount,
-      )) {
-        final value = localState.valuesByRegister[register];
-        if (value != null) {
-          value.addUse(
-            LualikeIrSsaUse(
-              blockIndex: blockIndex,
-              pc: pc,
-              kind: 'instruction',
-              operandRegister: register,
-            ),
-          );
-        }
-      }
-
       for (final register in _definedRegistersForInstruction(
         instruction,
         registerCount,
@@ -553,14 +549,6 @@ Map<int, _BlockRenameData> _renameValues(
         final incomingValue =
             localState.valuesByRegister[builder.targetRegister];
         if (incomingValue != null) {
-          incomingValue.addUse(
-            LualikeIrSsaUse(
-              blockIndex: successor,
-              pc: cfg.blocks[successor].startPc,
-              kind: 'phi',
-              operandRegister: builder.targetRegister,
-            ),
-          );
           builder.incomingByPredecessor[blockIndex] = incomingValue;
         }
       }
@@ -688,8 +676,7 @@ LualikeIrSsaBlock _rewriteSsaBlock(
 
 // Uses are derived from the final SSA graph, so we rebuild them wholesale
 // after any structural rewrite instead of trying to patch counts in place.
-void _rebuildSsaUses(LualikeIrSsaFunction function) {
-  final registerCount = function.cfg.prototype.registerCount;
+void _clearSsaUses(LualikeIrSsaFunction function) {
   final uniqueValues = <LualikeIrSsaValue>{};
   for (final block in function.blocks) {
     uniqueValues.addAll(block.entryValues.values);
@@ -704,7 +691,10 @@ void _rebuildSsaUses(LualikeIrSsaFunction function) {
   for (final value in uniqueValues) {
     value.uses.clear();
   }
+}
 
+void _recordSsaUses(LualikeIrSsaFunction function) {
+  final registerCount = function.cfg.prototype.registerCount;
   for (final block in function.blocks) {
     final valuesByRegister = Map<int, LualikeIrSsaValue>.from(
       block.entryValues,

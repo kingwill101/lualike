@@ -144,6 +144,21 @@ void main() {
       expect(ssa.blocks[2].exitValues[1]!.uses.single.blockIndex, equals(3));
       expect(ssa.blocks[3].entryValues[1]?.label, equals('r1#3'));
       expect(ssa.blocks[3].exitValues[1]?.label, equals('r1#3'));
+
+      final simplified = LualikeIrSsaFunction.fromPrototype(
+        prototype,
+        simplifyPhis: true,
+      );
+      expect(simplified.blocks[3].phis.single.value.label, phi.value.label);
+      for (final block in ssa.blocks) {
+        final result = simplified.blocks[block.block.index];
+        for (final entry in block.exitValues.entries) {
+          expect(
+            result.exitValues[entry.key]!.uses.map((use) => use.toString()),
+            orderedEquals(entry.value.uses.map((use) => use.toString())),
+          );
+        }
+      }
     });
 
     test('wraps the CFG and starts with empty phi nodes', () {
