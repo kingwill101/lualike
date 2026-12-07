@@ -1748,6 +1748,15 @@ const Execution = struct {
         };
     }
 
+    fn indexTypeError(self: *Execution, object: Constant) anyerror {
+        var buffer: [80]u8 = undefined;
+        const message = std.fmt.bufPrint(&buffer, "attempt to index a {s} value", .{
+            @import("../shared/base_operations.zig").typeName(std.meta.activeTag(object)),
+        }) catch unreachable;
+        self.env.setError(.{ .string = message }) catch |err| return err;
+        return error.LuaError;
+    }
+
     fn getIndex(self: *Execution, receiver: Constant, key: Constant) anyerror!Constant {
         var object = receiver;
         for (0..128) |_| {
@@ -1757,12 +1766,12 @@ const Execution = struct {
             }
             const meta = rawMetatable(self.env, object) orelse {
                 if (object == .table) return .nil;
-                return error.TableTypeError;
+                return self.indexTypeError(object);
             };
             const method = meta.get(.{ .string = "__index" });
             if (method == .nil) {
                 if (object == .table) return .nil;
-                return error.TableTypeError;
+                return self.indexTypeError(object);
             }
             if (method == .function or method == .native)
                 return self.invokeOne(method, &.{ object, key });
@@ -1779,7 +1788,7 @@ const Execution = struct {
             const method = metamethod(self.env, object, "__newindex");
             if (method == .nil) {
                 if (object == .table) return object.table.set(key, value);
-                return error.TableTypeError;
+                return self.indexTypeError(object);
             }
             if (method == .function or method == .native) {
                 _ = try self.invokeOne(method, &.{ object, key, value });
@@ -1840,12 +1849,12 @@ const Execution = struct {
             }
             const meta = rawMetatable(self.env, object) orelse {
                 if (object == .table) return .nil;
-                return error.TableTypeError;
+                return self.indexTypeError(object);
             };
             const method = meta.get(.{ .string = "__index" });
             if (method == .nil) {
                 if (object == .table) return .nil;
-                return error.TableTypeError;
+                return self.indexTypeError(object);
             }
             if (method != .table) {
                 const args = [_]Constant{ object, key };
@@ -1876,7 +1885,7 @@ const Execution = struct {
                     try object.table.set(key, value);
                     return true;
                 }
-                return error.TableTypeError;
+                return self.indexTypeError(object);
             }
             if (method != .table) {
                 const args = [_]Constant{ object, key, value };
@@ -3668,6 +3677,25 @@ test "package searchers report the actual paths for dotted modules" {
     try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
 }
 
+test "indexing non-tables reports the receiver type on reads and writes" {
+    const source =
+        \\local read = function(x) return x.key end
+        \\local write = function(x) x.key = 1 end
+        \\local ok, message = pcall(read, false)
+        \\assert(not ok and string.find(message, "index a boolean value", 1, true))
+        \\local wrote, problem = pcall(write, 11)
+        \\return not wrote and string.find(problem, "index a number value", 1, true) ~= nil
+    ;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
 test "compiled calls expose their source lines in nested functions" {
     const source =
         \\local f = function()
@@ -3784,12 +3812,14 @@ test "suite math.lua bytecode" {
 }
 
 test "suite attrib.lua bytecode" {
-    try runPinnedSuite(
+    try runPinnedSuiteResult(
         "../lualike/luascripts/test/attrib.lua",
         "test/fixtures/checked_in_attrib.luac",
         "dd2eb13be29628ac0268cddfafdc6a816edcba6552ae15e8637afc6a79742e52",
         .{ .suffix = "OK\n" },
         &.{},
+        .{ .integer = 27 },
+        true,
     );
 }
 
