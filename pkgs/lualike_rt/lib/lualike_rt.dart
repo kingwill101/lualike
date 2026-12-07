@@ -276,7 +276,7 @@ final class NativeLuaSession {
         'Handle is released or belongs to a different session',
       ),
       _ => throw UnsupportedError(
-        'Unsupported global value ${value.runtimeType}',
+        'Unsupported native ABI value ${value.runtimeType}',
       ),
     };
     final integer = switch (value) {

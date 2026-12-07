@@ -669,6 +669,37 @@ void main() {
     },
   );
 
+  test('invalid async callback replies become protected Lua errors', () async {
+    final lua = LuaLike(runtime: ZigLuaRuntime());
+    final owner = LuaLike(runtime: ZigLuaRuntime());
+    addTearDown(lua.close);
+    addTearDown(owner.close);
+    final foreign = await owner.execute('return {}') as NativeLuaHandle;
+    addTearDown(foreign.release);
+    final released = await lua.execute('return {}') as NativeLuaHandle;
+    released.release();
+    final replies = <Object>[foreign, released, Object(), 42].iterator;
+    lua.expose('reply', (List<Value> _) async {
+      await Future<void>.delayed(Duration.zero);
+      if (!replies.moveNext()) throw StateError('extra callback');
+      return replies.current;
+    });
+    expect(
+      await lua.execute('''
+      for i = 1, 3 do
+        local ok, err = pcall(reply)
+        local expected = i == 3 and "Unsupported native ABI value Object"
+                                or "Handle is released or belongs to a different session"
+        assert(not ok and err:find(expected, 1, true), err)
+      end
+      return reply()
+    '''),
+      42,
+    );
+    owner.setGlobal('original', foreign);
+    expect(await owner.execute('return type(original) == "table"'), isTrue);
+  });
+
   test(
     'Future replies resume nested native and Lua operations exactly once',
     () async {
