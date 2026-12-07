@@ -39,7 +39,7 @@ pub const CompiledFn = *const fn (*State, [*]Value, i32, [*]Value, i32, [*]Value
 
 /// The top-level Lua-like execution state.
 ///
-pub const State = extern struct { globals: Value, print_fn: ?*const fn (*State, [*:0]u8) callconv(.c) void, msg: [256]u8 = [_]u8{0} ** 256, err: i32 = 0, package_context: ?*anyopaque = null };
+pub const State = extern struct { globals: Value, print_fn: ?*const fn (*State, [*:0]u8) callconv(.c) void, msg: [256]u8 = [_]u8{0} ** 256, err: i32 = 0, package_context: ?*anyopaque = null, io_context: ?*@import("stdlib/io.zig").Files = null, default_input: u32 = 0, default_output: u32 = 1 };
 
 /// Heap-allocated, reference-counted byte string.
 ///
@@ -211,6 +211,7 @@ pub export fn lualike_freestate(s: ?*State) void {
             }
         }
     }
+    io_lib.deinit(st);
     package_lib.deinit(st);
     release(st.globals);
     Alloc.destroy(st);
@@ -1095,6 +1096,54 @@ fn reg(L: *State, lib: []const u8, name: []const u8, cfn: NativeFn) void {
 /// Push a Zig string slice as a new string Value via lualike_pushstring.
 pub fn pushStr(r: *Value, s: []const u8) void {
     lualike_pushstring(r, null, @ptrCast(@constCast(s.ptr)), @as(i32, @intCast(s.len)));
+}
+
+test "source file defaults are local to each state and closed handles retire" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "data", .data = "" });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "data", testing.allocator);
+    defer testing.allocator.free(path);
+    const writer = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(writer);
+    const reader = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(reader);
+    var args = [_]Value{nilV()};
+    defer release(args[0]);
+    var result = [_]Value{nilV()};
+    defer release(result[0]);
+    var count: i32 = 0;
+
+    pushStr(&args[0], path);
+    io_lib.stdIoOutput(writer, &args, 1, &result, 1, &count);
+    try testing.expect(result[0].type == .number);
+    const output_id = result[0].payload.n;
+    io_lib.stdIoOutput(reader, &args, 0, &result, 1, &count);
+    try testing.expectEqual(@as(f64, 1), result[0].payload.n);
+    pushStr(&args[0], "state-local output");
+    io_lib.stdIoWrite(writer, &args, 1, &result, 1, &count);
+    try testing.expectEqual(@as(f64, 18), result[0].payload.n);
+    io_lib.stdIoFlush(writer, &args, 0, &result, 1, &count);
+    try testing.expect(result[0].type == .boolean and result[0].payload.b);
+    pushStr(&args[0], path);
+    io_lib.stdIoInput(reader, &args, 1, &result, 1, &count);
+    io_lib.stdIoRead(reader, &args, 0, &result, 1, &count);
+    try testing.expect(result[0].type == .string);
+    const line = result[0].payload.s.?;
+    try testing.expectEqualStrings("state-local output", line.data[0..line.len]);
+
+    lualike_pushnumber(&args[0], output_id);
+    io_lib.stdIoClose(writer, &args, 1, &result, 1, &count);
+    try testing.expect(result[0].type == .boolean and result[0].payload.b);
+    io_lib.stdIoClose(writer, &args, 1, &result, 1, &count);
+    try testing.expect(result[0].type == .nil);
+    io_lib.stdIoOutput(writer, &args, 0, &result, 1, &count);
+    try testing.expectEqual(@as(f64, 1), result[0].payload.n);
+    for ([_]f64{ output_id, -1, 1.5, std.math.inf(f64), std.math.nan(f64) }) |invalid| {
+        lualike_pushnumber(&args[0], invalid);
+        io_lib.stdIoFlush(writer, &args, 1, &result, 1, &count);
+        try testing.expect(result[0].type == .nil);
+    }
 }
 
 test "source standard streams remain borrowed across close and flush" {
