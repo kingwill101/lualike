@@ -43,7 +43,7 @@ pub fn Library(comptime Core: type) type {
             switch (stream) {
                 .input => |input| input.close(),
                 .output => |output| output.close() catch return false,
-                .stdio => |file| return c_fclose(file) == 0,
+                .stdio => return false, // Process streams are borrowed.
             }
             return true;
         }
@@ -57,7 +57,6 @@ pub fn Library(comptime Core: type) type {
             state.io_context = null;
         }
 
-        const c_fclose = @extern(*const fn (*anyopaque) callconv(.c) i32, .{ .name = "fclose" });
         const c_fwrite = @extern(*const fn ([*]const u8, usize, usize, *anyopaque) callconv(.c) usize, .{ .name = "fwrite" });
         const c_fflush = @extern(*const fn (*anyopaque) callconv(.c) i32, .{ .name = "fflush" });
 
@@ -79,11 +78,9 @@ pub fn Library(comptime Core: type) type {
             files.streams.ensureUnusedCapacity(Core.Alloc, 1) catch return null;
             const stream: Stream = switch (mode[0]) {
                 'r' => .{ .input = Input.open(Core.Alloc, path) catch return null },
-                'w' => .{ .output = Output.create(Core.Alloc, path) catch return null },
-                else => switch (platform.openPath(Core.Alloc, path, mode) catch return null) {
-                    .stream => |stream| .{ .stdio = stream },
-                    .errno => return null,
-                },
+                'w' => .{ .output = Output.create(Core.Alloc, path, .truncate) catch return null },
+                'a' => .{ .output = Output.create(Core.Alloc, path, .append) catch return null },
+                else => unreachable,
             };
             const id = files.next;
             files.next += 1;
