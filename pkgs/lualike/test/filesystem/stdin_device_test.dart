@@ -33,4 +33,19 @@ void main() {
       expect((await device.read('a')).value, '');
     }, stdin: () => input);
   });
+
+  test('stdin lines and whole-stream reads preserve non-text bytes', () async {
+    final input = _Bytes([255, 0, 10, 254, 10, 0xef, 0xbb, 0xbf, 65]);
+    await IOOverrides.runZoned(() async {
+      final device = StdinDevice();
+      expect(((await device.read('l')).value as LuaString).bytes, [255, 0]);
+      expect(((await device.read('L')).value as LuaString).bytes, [254, 10]);
+      expect(((await device.read('a')).value as LuaString).bytes, [
+        0xef,
+        0xbb,
+        0xbf,
+        65,
+      ]);
+    }, stdin: () => input);
+  });
 }

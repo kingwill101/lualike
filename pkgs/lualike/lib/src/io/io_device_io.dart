@@ -745,10 +745,22 @@ class StdinDevice extends BaseIODevice {
         bytes.removeLast();
         if (bytes.isNotEmpty && bytes.last == 13) bytes.removeLast();
       }
-      final text = utf8.decode(bytes);
-      if (spec != 'n') return ReadResult(text);
+      if (spec != 'n') {
+        // The UTF-8 decoder strips a leading BOM, which is data in a Lua string.
+        if (bytes.length >= 3 &&
+            bytes[0] == 0xef &&
+            bytes[1] == 0xbb &&
+            bytes[2] == 0xbf) {
+          return ReadResult(LuaString.fromBytes(bytes));
+        }
+        try {
+          return ReadResult(utf8.decode(bytes));
+        } on FormatException {
+          return ReadResult(LuaString.fromBytes(bytes));
+        }
+      }
       try {
-        return ReadResult(LuaNumberParser.parse(text.trim()));
+        return ReadResult(LuaNumberParser.parse(utf8.decode(bytes).trim()));
       } catch (_) {
         return ReadResult(null);
       }
