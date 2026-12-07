@@ -22,6 +22,47 @@ LualikeIrPrototype _prototype(
 
 void main() {
   group('Lualike IR control-flow graph', () {
+    test(
+      'deferred block and edge queries use the original instruction stream',
+      () {
+        const ret = ABCInstruction(
+          opcode: LualikeIrOpcode.return0,
+          a: 0,
+          b: 0,
+          c: 0,
+        );
+        final instructions = <LualikeIrInstruction>[
+          const AsJInstruction(opcode: LualikeIrOpcode.jmp, sJ: 1),
+          ret,
+          ret,
+        ];
+        final graph = LualikeIrControlFlowGraph.fromPrototype(
+          LualikeIrPrototype(
+            registerCount: 1,
+            paramCount: 0,
+            isVararg: false,
+            upvalueDescriptors: const [],
+            instructions: instructions,
+            constants: const [],
+            prototypes: const [],
+            lineDefined: 0,
+            lastLineDefined: 0,
+            registerConstFlags: const [],
+            constSealPoints: const {},
+          ),
+        );
+        instructions.clear();
+        expect(graph.blockIndexByPc, {0: 0, 1: 1, 2: 2});
+        expect(graph.blocks[2].predecessors, [0]);
+        expect(graph.entryBlock.successors, [2]);
+        expect(graph.dominates(0, 2), isTrue);
+        expect(
+          () => graph.entryBlock.successors.clear(),
+          throwsUnsupportedError,
+        );
+      },
+    );
+
     test('splits unconditional jumps into separate blocks', () {
       final prototype = _prototype([
         const ABCInstruction(opcode: LualikeIrOpcode.loadI, a: 0, b: 0, c: 0),

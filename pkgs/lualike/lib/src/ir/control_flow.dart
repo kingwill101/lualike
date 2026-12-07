@@ -37,17 +37,72 @@ final class LualikeIrBasicBlock {
   }
 }
 
+/// Graph-backed blocks share one lazily computed edge table.
+final class _GraphBlock extends LualikeIrBasicBlock {
+  _GraphBlock(this.graph, int index, int startPc, int endPc)
+    : super(
+        index: index,
+        startPc: startPc,
+        endPc: endPc,
+        instructionPcs: List<int>.unmodifiable(
+          Iterable<int>.generate(endPc - startPc, (offset) => startPc + offset),
+        ),
+        successors: const [],
+        predecessors: const [],
+      );
+
+  final LualikeIrControlFlowGraph graph;
+
+  @override
+  List<int> get successors => graph._edges.successors[index];
+  @override
+  List<int> get predecessors => graph._edges.predecessors[index];
+}
+
 /// A control-flow graph derived from a lualike IR prototype.
 final class LualikeIrControlFlowGraph {
-  LualikeIrControlFlowGraph._({
-    required this.prototype,
-    required this.blocks,
-    required this.blockIndexByPc,
-  });
+  LualikeIrControlFlowGraph.fromPrototype(this.prototype)
+    : _instructions = List.unmodifiable(prototype.instructions);
 
   final LualikeIrPrototype prototype;
-  final List<LualikeIrBasicBlock> blocks;
-  final Map<int, int> blockIndexByPc;
+  // The prototype can be backed by a mutable list. All deferred queries must
+  // observe the instruction stream as it was when the graph was constructed.
+  final List<LualikeIrInstruction> _instructions;
+  late final List<int> _starts = blockLeaders(_instructions).toList()..sort();
+
+  late final List<LualikeIrBasicBlock> blocks = List.unmodifiable([
+    for (var i = 0; i < _starts.length; i++)
+      if (i == 0 || _starts[i] < _instructions.length)
+        _GraphBlock(this, i, _starts[i], _endOfBlock(i)),
+  ]);
+
+  int _endOfBlock(int i) =>
+      i + 1 < _starts.length ? _starts[i + 1] : _instructions.length;
+
+  late final Map<int, int> blockIndexByPc = Map.unmodifiable({
+    for (var i = 0; i < _starts.length; i++)
+      for (var pc = _starts[i]; pc < _endOfBlock(i); pc++) pc: i,
+  });
+
+  late final _edges = _buildEdges();
+  ({List<List<int>> successors, List<List<int>> predecessors}) _buildEdges() {
+    final predecessors = List.generate(blocks.length, (_) => <int>[]);
+    final successors = <List<int>>[];
+    for (final block in blocks) {
+      final next = _successorsForBlock(block, _instructions, blockIndexByPc);
+      successors.add(List.unmodifiable(next));
+      for (final target in next) {
+        predecessors[target].add(block.index);
+      }
+    }
+    return (
+      successors: successors,
+      predecessors: [
+        for (final list in predecessors) List<int>.unmodifiable(list),
+      ],
+    );
+  }
+
   late final _DominanceAnalysis _dominance = _computeDominanceAnalysis(blocks);
 
   Map<int, int?> get immediateDominatorByBlock =>
@@ -101,122 +156,6 @@ final class LualikeIrControlFlowGraph {
     }
 
     return leaders;
-  }
-
-  factory LualikeIrControlFlowGraph.fromPrototype(
-    LualikeIrPrototype prototype,
-  ) {
-    final instructions = prototype.instructions;
-    if (instructions.isEmpty) {
-      const emptyBlock = LualikeIrBasicBlock(
-        index: 0,
-        startPc: 0,
-        endPc: 0,
-        instructionPcs: <int>[],
-        successors: <int>[],
-        predecessors: <int>[],
-      );
-      return LualikeIrControlFlowGraph._(
-        prototype: prototype,
-        blocks: const <LualikeIrBasicBlock>[emptyBlock],
-        blockIndexByPc: const <int, int>{},
-      );
-    }
-
-    final leaderList = blockLeaders(instructions).toList()..sort();
-    final blockSpecs = <_BlockSpec>[];
-    for (var i = 0; i < leaderList.length; i++) {
-      final startPc = leaderList[i];
-      final endPc = i + 1 < leaderList.length
-          ? leaderList[i + 1]
-          : instructions.length;
-      if (startPc >= endPc) {
-        continue;
-      }
-      blockSpecs.add(_BlockSpec(startPc: startPc, endPc: endPc));
-    }
-
-    if (blockSpecs.isEmpty) {
-      const emptyBlock = LualikeIrBasicBlock(
-        index: 0,
-        startPc: 0,
-        endPc: 0,
-        instructionPcs: <int>[],
-        successors: <int>[],
-        predecessors: <int>[],
-      );
-      return LualikeIrControlFlowGraph._(
-        prototype: prototype,
-        blocks: const <LualikeIrBasicBlock>[emptyBlock],
-        blockIndexByPc: const <int, int>{},
-      );
-    }
-
-    final blockIndexByPc = <int, int>{};
-    final blocks = <LualikeIrBasicBlock>[];
-    for (var index = 0; index < blockSpecs.length; index++) {
-      final spec = blockSpecs[index];
-      final instructionPcs = List<int>.generate(
-        spec.endPc - spec.startPc,
-        (offset) => spec.startPc + offset,
-        growable: false,
-      );
-      final block = LualikeIrBasicBlock(
-        index: index,
-        startPc: spec.startPc,
-        endPc: spec.endPc,
-        instructionPcs: List<int>.unmodifiable(instructionPcs),
-        successors: const <int>[],
-        predecessors: const <int>[],
-      );
-      blocks.add(block);
-      for (final pc in instructionPcs) {
-        blockIndexByPc[pc] = index;
-      }
-    }
-
-    final successorLists = List<List<int>>.generate(
-      blocks.length,
-      (_) => <int>[],
-      growable: false,
-    );
-    final predecessorLists = List<List<int>>.generate(
-      blocks.length,
-      (_) => <int>[],
-      growable: false,
-    );
-
-    for (final block in blocks) {
-      final successors = _successorsForBlock(
-        block,
-        instructions,
-        blockIndexByPc,
-      );
-      successorLists[block.index].addAll(successors);
-      for (final successor in successors) {
-        predecessorLists[successor].add(block.index);
-      }
-    }
-
-    final finalizedBlocks = <LualikeIrBasicBlock>[];
-    for (final block in blocks) {
-      finalizedBlocks.add(
-        LualikeIrBasicBlock(
-          index: block.index,
-          startPc: block.startPc,
-          endPc: block.endPc,
-          instructionPcs: block.instructionPcs,
-          successors: List<int>.unmodifiable(successorLists[block.index]),
-          predecessors: List<int>.unmodifiable(predecessorLists[block.index]),
-        ),
-      );
-    }
-
-    return LualikeIrControlFlowGraph._(
-      prototype: prototype,
-      blocks: List<LualikeIrBasicBlock>.unmodifiable(finalizedBlocks),
-      blockIndexByPc: Map<int, int>.unmodifiable(blockIndexByPc),
-    );
   }
 
   LualikeIrBasicBlock blockForPc(int pc) {
@@ -420,13 +359,6 @@ final class _DominanceAnalysis {
 
   final Map<int, int?> immediateDominators;
   final Map<int, List<int>> dominanceFrontiers;
-}
-
-final class _BlockSpec {
-  const _BlockSpec({required this.startPc, required this.endPc});
-
-  final int startPc;
-  final int endPc;
 }
 
 _DominanceAnalysis _computeDominanceAnalysis(List<LualikeIrBasicBlock> blocks) {
