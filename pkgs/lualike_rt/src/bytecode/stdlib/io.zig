@@ -64,7 +64,7 @@ pub fn Library(comptime Core: type) type {
                 return fail(ctx, try std.fmt.allocPrint(
                     ctx.allocator,
                     "bad argument #{d} to '{s}' (FILE* expected, got {s})",
-                    .{ index + 1, name, if (index >= args.len) "no value" else shared.typeName(std.meta.activeTag(args[index])) },
+                    .{ index + 1, name, if (index >= args.len) "no value" else Core.diagnosticType(ctx.environment, args[index]) },
                 ));
             return args[index].userdata;
         }
@@ -287,15 +287,15 @@ pub fn Library(comptime Core: type) type {
             return ctx.output.items;
         }
 
-        fn writeFile(ctx: *Context, userdata: *Userdata, values: []const Value) ![]const Value {
+        fn writeFile(ctx: *Context, userdata: *Userdata, values: []const Value, name: []const u8) ![]const Value {
             const stream = try streamOf(ctx, userdata);
-            for (values) |value| {
+            for (values, 1..) |value, index| {
                 var buffer: [64]u8 = undefined;
                 const bytes = switch (value) {
                     .string => |bytes| bytes,
                     .integer => |n| try std.fmt.bufPrint(&buffer, "{d}", .{n}),
                     .number => |n| try shared.floatText(&buffer, n),
-                    else => return fail(ctx, "string or number expected"),
+                    else => return fail(ctx, try std.fmt.allocPrint(ctx.allocator, "bad argument #{d} to '{s}' (string expected, got {s})", .{ index, name, Core.diagnosticType(ctx.environment, value) })),
                 };
                 if (ctx.environment.output != null and userdata.closer == null and userdata.file.handle == std.Io.File.stdout().handle) {
                     try ctx.environment.writeOutput(bytes);
@@ -309,11 +309,11 @@ pub fn Library(comptime Core: type) type {
         fn write(ctx: *Context, args: []const Value) anyerror![]const Value {
             const file = try defaultOutput(ctx);
             if (file.closed) return fail(ctx, "default output file is closed");
-            return writeFile(ctx, file, args);
+            return writeFile(ctx, file, args, "io.write");
         }
 
         fn methodWrite(ctx: *Context, args: []const Value) anyerror![]const Value {
-            return writeFile(ctx, try fileArg(ctx, args, 0, "write"), args[1..]);
+            return writeFile(ctx, try fileArg(ctx, args, 0, "write"), args[1..], "write");
         }
 
         fn setvbuf(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -432,7 +432,7 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn input(ctx: *Context, args: []const Value) anyerror![]const Value {
-            if (args.len > 0) {
+            if (args.len > 0 and args[0] != .nil) {
                 if (args[0] == .userdata) {
                     ctx.environment.io_input = args[0].userdata;
                 } else if (args[0] == .string) {
@@ -440,13 +440,13 @@ pub fn Library(comptime Core: type) type {
                     const path_z = try ctx.allocator.dupeZ(u8, path);
                     const stream = c.fopen(path_z, "r") orelse return fail(ctx, "cannot open file");
                     ctx.environment.io_input = try newStream(ctx, stream);
-                } else return fail(ctx, "bad argument #1 to 'input' (string or FILE* expected)");
+                } else _ = try fileArg(ctx, args, 0, "input");
             }
             return one(ctx, .{ .userdata = try defaultInput(ctx) });
         }
 
         fn output(ctx: *Context, args: []const Value) anyerror![]const Value {
-            if (args.len > 0) {
+            if (args.len > 0 and args[0] != .nil) {
                 if (args[0] == .userdata) {
                     ctx.environment.io_output = args[0].userdata;
                 } else if (args[0] == .string) {
@@ -454,7 +454,7 @@ pub fn Library(comptime Core: type) type {
                     const path_z = try ctx.allocator.dupeZ(u8, path);
                     const stream = c.fopen(path_z, "w") orelse return fail(ctx, "cannot open file");
                     ctx.environment.io_output = try newStream(ctx, stream);
-                } else return fail(ctx, "bad argument #1 to 'output' (string or FILE* expected)");
+                } else _ = try fileArg(ctx, args, 0, "output");
             }
             return one(ctx, .{ .userdata = try defaultOutput(ctx) });
         }
@@ -538,6 +538,7 @@ pub fn Library(comptime Core: type) type {
             const meta = try env.newTable();
             try meta.set(.{ .string = "__index" }, .{ .table = methods });
             try meta.set(.{ .string = "__name" }, .{ .string = "FILE*" });
+            try meta.set(.{ .string = "__gc" }, .{ .native = scopeClose });
             try meta.set(.{ .string = "__close" }, .{ .native = scopeClose });
             try meta.set(.{ .string = "__tostring" }, .{ .native = fileString });
             env.file_metatable = meta;
@@ -582,6 +583,13 @@ test "io exposes process streams as stable userdata identity" {
     defer arena.deinit();
     var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &results };
     try std.testing.expectEqualStrings("FILE*", first.userdata.metatable.?.get(.{ .string = "__name" }).string);
+    const gc = first.userdata.metatable.?.get(.{ .string = "__gc" }).native;
+    try std.testing.expect(gc == first.userdata.metatable.?.get(.{ .string = "__close" }).native);
+    const file = (try io.table.get(.{ .string = "tmpfile" }).native(&ctx, &.{}))[0];
+    results.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 0), (try gc(&ctx, &.{file})).len);
+    try std.testing.expect(file.userdata.closed);
+    _ = try gc(&ctx, &.{file});
     try std.testing.expectError(error.LuaError, Library(Vm).methodClose(&ctx, &.{}));
     try std.testing.expect(std.mem.endsWith(u8, env.last_error.?.string, "got no value)"));
     try std.testing.expectError(error.LuaError, Library(Vm).close(&ctx, &.{.{ .integer = 42 }}));

@@ -12,15 +12,20 @@ pub fn Library(comptime Core: type) type {
             ctx.environment.setError(.{ .string = "number expected" }) catch |err| return err;
             return error.LuaError;
         }
-        fn number(ctx: *Core.NativeContext, value: Value) !f64 {
+        fn badNumber(ctx: *Core.NativeContext, op: Op, index: usize, value: Value) anyerror {
+            const message = std.fmt.allocPrint(ctx.allocator, "bad argument #{d} to '{s}' (number expected, got {s})", .{ index, @tagName(op), Core.diagnosticType(ctx.environment, value) }) catch |err| return err;
+            ctx.environment.setError(.{ .string = message }) catch |err| return err;
+            return error.LuaError;
+        }
+        fn number(ctx: *Core.NativeContext, op: Op, index: usize, value: Value) !f64 {
             return switch (value) {
                 .integer => |n| @floatFromInt(n),
                 .number => |n| n,
-                .string => |s| switch (shared.parseNumber(s) catch return fail(ctx)) {
+                .string => |s| switch (shared.parseNumber(s) catch return badNumber(ctx, op, index, value)) {
                     .integer => |n| @floatFromInt(n),
                     .number => |n| n,
                 },
-                else => fail(ctx),
+                else => badNumber(ctx, op, index, value),
             };
         }
         fn rounded(value: f64) Value {
@@ -35,14 +40,14 @@ pub fn Library(comptime Core: type) type {
             const value = args[0];
             const result: Value = switch (op) {
                 .modf => blk: {
-                    const n = try number(ctx, value);
+                    const n = try number(ctx, op, 1, value);
                     const whole = if (value == .integer) value else rounded(@trunc(n));
                     const fraction: f64 = if (value == .integer or std.math.isInf(n)) 0 else n - @trunc(n);
                     try ctx.output.append(ctx.environment.heap(), whole);
                     break :blk .{ .number = fraction };
                 },
                 .frexp => blk: {
-                    const parts = std.math.frexp(try number(ctx, value));
+                    const parts = std.math.frexp(try number(ctx, op, 1, value));
                     try ctx.output.append(ctx.environment.heap(), .{ .number = parts.significand });
                     break :blk .{ .integer = parts.exponent };
                 },
@@ -50,7 +55,7 @@ pub fn Library(comptime Core: type) type {
                     if (args.len < 2) return fail(ctx);
                     const exponent = try integer(ctx, args[1]);
                     const bounded: i32 = @intCast(std.math.clamp(exponent, std.math.minInt(i32), std.math.maxInt(i32)));
-                    break :blk .{ .number = std.math.ldexp(try number(ctx, value), bounded) };
+                    break :blk .{ .number = std.math.ldexp(try number(ctx, op, 1, value), bounded) };
                 },
                 .min, .max => blk: {
                     var best = value;
@@ -76,19 +81,19 @@ pub fn Library(comptime Core: type) type {
                         if (right.integer == 0) return error.IntegerDivisionByZero;
                         break :blk .{ .integer = if (right.integer == -1) 0 else @rem(value.integer, right.integer) };
                     }
-                    break :blk .{ .number = @rem(try number(ctx, value), try number(ctx, right)) };
+                    break :blk .{ .number = @rem(try number(ctx, op, 1, value), try number(ctx, op, 2, right)) };
                 },
-                .sin => .{ .number = @sin(try number(ctx, value)) },
-                .cos => .{ .number = @cos(try number(ctx, value)) },
-                .tan => .{ .number = @tan(try number(ctx, value)) },
-                .asin => .{ .number = std.math.asin(try number(ctx, value)) },
-                .acos => .{ .number = std.math.acos(try number(ctx, value)) },
-                .atan => .{ .number = std.math.atan2(try number(ctx, value), if (args.len > 1) try number(ctx, args[1]) else 1) },
-                .sqrt => .{ .number = @sqrt(try number(ctx, value)) },
-                .pow => if (args.len < 2) return fail(ctx) else .{ .number = std.math.pow(f64, try number(ctx, value), try number(ctx, args[1])) },
-                .exp => .{ .number = @exp(try number(ctx, value)) },
-                .deg => .{ .number = (try number(ctx, value)) * (180.0 / std.math.pi) },
-                .rad => .{ .number = (try number(ctx, value)) * (std.math.pi / 180.0) },
+                .sin => .{ .number = @sin(try number(ctx, op, 1, value)) },
+                .cos => .{ .number = @cos(try number(ctx, op, 1, value)) },
+                .tan => .{ .number = @tan(try number(ctx, op, 1, value)) },
+                .asin => .{ .number = std.math.asin(try number(ctx, op, 1, value)) },
+                .acos => .{ .number = std.math.acos(try number(ctx, op, 1, value)) },
+                .atan => .{ .number = std.math.atan2(try number(ctx, op, 1, value), if (args.len > 1) try number(ctx, op, 2, args[1]) else 1) },
+                .sqrt => .{ .number = @sqrt(try number(ctx, op, 1, value)) },
+                .pow => if (args.len < 2) return fail(ctx) else .{ .number = std.math.pow(f64, try number(ctx, op, 1, value), try number(ctx, op, 2, args[1])) },
+                .exp => .{ .number = @exp(try number(ctx, op, 1, value)) },
+                .deg => .{ .number = (try number(ctx, op, 1, value)) * (180.0 / std.math.pi) },
+                .rad => .{ .number = (try number(ctx, op, 1, value)) * (std.math.pi / 180.0) },
                 .type => switch (value) {
                     .integer => .{ .string = "integer" },
                     .number => .{ .string = "float" },
@@ -106,9 +111,9 @@ pub fn Library(comptime Core: type) type {
                 .abs => if (value == .integer)
                     .{ .integer = if (value.integer < 0) 0 -% value.integer else value.integer }
                 else
-                    .{ .number = @abs(try number(ctx, value)) },
-                .floor, .ceil => if (value == .integer) value else rounded(if (op == .floor) @floor(try number(ctx, value)) else @ceil(try number(ctx, value))),
-                .log => .{ .number = logarithm(try number(ctx, value), if (args.len > 1 and args[1] != .nil) try number(ctx, args[1]) else null) },
+                    .{ .number = @abs(try number(ctx, op, 1, value)) },
+                .floor, .ceil => if (value == .integer) value else rounded(if (op == .floor) @floor(try number(ctx, op, 1, value)) else @ceil(try number(ctx, op, 1, value))),
+                .log => .{ .number = logarithm(try number(ctx, op, 1, value), if (args.len > 1 and args[1] != .nil) try number(ctx, op, 2, args[1]) else null) },
             };
             try ctx.output.append(ctx.environment.heap(), result);
             return ctx.output.items;

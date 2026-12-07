@@ -48,11 +48,29 @@ pub fn Library(comptime Core: type) type {
         fn relative(index: i64, length: usize) i64 {
             return if (index < 0) @as(i64, @intCast(length)) + index + 1 else index;
         }
+        fn subIndex(ctx: *Context, args: []const Value, index: usize) !i64 {
+            if (index >= args.len) return ctx.argumentTypeError("string.sub", args, index, "number");
+            return switch (args[index]) {
+                .integer => |n| n,
+                .number => |n| shared.integerFromFloat(n) catch return ctx.argumentError("string.sub", index, "number has no integer representation"),
+                .string => |s| shared.integerFromString(s) catch |err| switch (err) {
+                    error.NotInteger => return ctx.argumentError("string.sub", index, "number has no integer representation"),
+                    error.ExpectedNumber => return ctx.argumentTypeError("string.sub", args, index, "number"),
+                },
+                else => ctx.argumentTypeError("string.sub", args, index, "number"),
+            };
+        }
+
         pub fn sub(ctx: *Context, args: []const Value) anyerror![]const Value {
-            const s = try text(ctx, args, 0);
-            if (args.len < 2) return fail(ctx, "number expected");
-            const first = @max(1, relative(try integer(ctx, args[1]), s.len));
-            const last = @min(@as(i64, @intCast(s.len)), relative(if (args.len > 2) try integer(ctx, args[2]) else -1, s.len));
+            if (args.len == 0) return ctx.argumentTypeError("string.sub", args, 0, "string");
+            var buffer: [64]u8 = undefined;
+            const s = switch (args[0]) {
+                .string => |s| s,
+                .number, .integer => try Core.valueText(&buffer, args[0]),
+                else => return ctx.argumentTypeError("string.sub", args, 0, "string"),
+            };
+            const first = @max(1, relative(try subIndex(ctx, args, 1), s.len));
+            const last = @min(@as(i64, @intCast(s.len)), relative(if (args.len > 2 and args[2] != .nil) try subIndex(ctx, args, 2) else -1, s.len));
             const slice = if (first > last) "" else s[@intCast(first - 1)..@intCast(last)];
             return result(ctx, .{ .string = try ctx.allocator.dupe(u8, slice) });
         }

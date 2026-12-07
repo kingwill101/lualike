@@ -134,13 +134,13 @@ pub fn Library(comptime Core: type) type {
         };
 
         pub fn sort(ctx: *Context, args: []const Value) anyerror![]const Value {
-            if (args.len == 0 or args[0] != .table) return fail(ctx, "table expected");
+            if (args.len == 0 or args[0] != .table) return ctx.argumentTypeError("table.sort", args, 0, "table");
             const count = integer(try ctx.length(args[0])) catch return fail(ctx, "object length is not an integer");
             if (count <= 1) return &.{};
             if (count >= std.math.maxInt(c_int)) return fail(ctx, "array too big");
             const comparator: Value = if (args.len > 1) args[1] else .nil;
             if (comparator != .nil and comparator != .function and comparator != .native)
-                return fail(ctx, "function expected");
+                return ctx.argumentTypeError("table.sort", args, 1, "function");
             var sorter: Sorter = .{ .ctx = ctx, .table = args[0], .comparator = comparator };
             try sorter.range(1, count);
             return &.{};

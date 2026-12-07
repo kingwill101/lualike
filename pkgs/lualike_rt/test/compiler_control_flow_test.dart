@@ -162,6 +162,208 @@ void main() {
     },
   );
 
+  test(
+    'named function declarations bind recursion, method self, and source lines',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      expect(
+        session.executeBytecode(
+          compile('''
+      local run=assert(load([[
+local function sum(n) if n==0 then return 0 end; return n+sum(n-1) end
+local t={part={base=2}}
+function t.part:total(x)
+  return self.base+sum(x)
+end
+function t.part.get() return t.part.total end
+return t.part:total(4),t.part.get()
+      ]]))
+      local n,f=run()
+      local info=debug.getinfo(f,"Su")
+      return n==12 and info.linedefined==3 and info.lastlinedefined==5 and info.nparams==2
+    '''),
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test('main-thread line hook errors reach the active protected call', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    expect(
+      session.executeBytecode(
+        compile('''
+      local marker={}
+      local ok,err=pcall(function()
+        debug.sethook(function() debug.sethook(); error(marker,0) end,"l")
+        local x=1
+        return x
+      end)
+      return not ok and err==marker and debug.gethook()==nil
+    '''),
+      ),
+      isTrue,
+    );
+  });
+
+  test('multiline operator errors retain the failing instruction line', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final (source, line) in [
+      ('local a\nfor i=1,"x" do end', 2),
+      ('for k,v in\n3\ndo end', 2),
+      ('unbound\n(23)', 2),
+      ('local zero=0\nreturn 1%zero', 2),
+      ('function g() f() end\nfunction f() error("boom",3) end\ng()', 3),
+      ('return 1\n+\n(2\n/\nprint)', 4),
+      ('return\n-\nprint', 2),
+    ]) {
+      expect(
+        session.executeBytecode(
+          compile(
+            'local ok,e=pcall(assert(load([[$source]],"=test"))); '
+            'return not ok and string.find(e,"test:$line:",1,true)==1',
+          ),
+        ),
+        isTrue,
+        reason: source,
+      );
+    }
+  });
+
+  test(
+    'generic loops capture each iteration and close their iterator state',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      final source = """
+      local closed=0
+      local closer=setmetatable({}, {__close=function() closed=closed+1 end})
+      local function advance(n,k) if k<n then return k+1,(k+1)*10 end end
+      local function iter() return advance,3,0,closer end
+      local f={}
+      for k,v in iter() do
+        f[k]=function() return v end
+        if k==2 then break end
+      end
+      assert(closed==1 and f[1]()==10 and f[2]()==20)
+      for k in iter() do goto done end
+      ::done::
+      local function first() for k,v in iter() do return v end end
+      return first()==10 and closed==3
+    """;
+      expect(
+        session.executeBytecode(compile('return assert(load([[$source]]))()')),
+        isTrue,
+      );
+    },
+  );
+
+  test('line hooks report a multiline branch and its implicit return', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    expect(
+      session.executeBytecode(
+        compile('''return assert(load([=[
+      local f=assert(load([[if
+math.sin(1)
+then
+  a=1
+else
+  a=2
+end
+]],"=branch"))
+      assert(debug.getinfo(1,"S").what=="main")
+      local lines={}
+      local hook=function(_,line)
+        assert(debug.getinfo(1).namewhat=="hook","hook call name")
+        assert(debug.traceback():find("in hook '?'",1,true))
+        lines[#lines+1]=line
+      end
+      debug.sethook(hook,"l"); f(); debug.sethook()
+      assert(table.concat(lines,",")=="2,4,7")
+      local loop=assert(load("for i=1,4 do a=1 end")); lines={}
+      debug.sethook(hook,"l"); loop(); debug.sethook()
+      assert(table.concat(lines,",")=="1,1,1,1")
+      local sum=assert(load([[local b={10}
+a=b[1]
++
+b[1]
+b=4]])); lines={}
+      debug.sethook(hook,"l"); sum(); debug.sethook()
+      assert(table.concat(lines,",")=="1,3,4,3,4,5")
+      local iterator=string.gmatch("a","a")
+      assert(debug.getupvalue(iterator,1)=="","iterator upvalue name")
+      assert(debug.getinfo(iterator,"u").isvararg and iterator(1,2,3)=="a")
+      local hooks=debug.getregistry()._HOOKKEY
+      assert(getmetatable(hooks).__mode=="k","hook registry mode")
+      local thread=coroutine.create(function() end)
+      debug.sethook(thread,hook,"l")
+      assert(hooks[thread]==hook and debug.gethook(thread)==hook,"thread hook registration")
+      debug.sethook(thread)
+      assert(hooks[thread]==nil,"thread hook removal")
+      local seen={}
+      local function watch(event)
+        if event=="call" then
+          local fn=debug.getinfo(2,"f").func
+          seen[fn]=true
+        end
+      end
+      local function called() math.abs(-1) end
+      debug.sethook(watch,"c"); called(); debug.sethook()
+      assert(seen[called] and seen[math.abs],"call hook function identity")
+      local input,output
+      debug.sethook(function(event)
+        local info=debug.getinfo(2,"fr")
+        if info.func==math.abs then
+          assert(info.ntransfer==1)
+          local _,v=debug.getlocal(2,info.ftransfer)
+          if event=="call" then input=v else output=v end
+        end
+      end,"cr")
+      math.abs(-8); debug.sethook()
+      assert(input==-8 and output==8,"native transfer values")
+      local ok,trace=pcall(debug.traceback)
+      assert(ok and trace:find("pcall",1,true))
+      local ticks=0
+      debug.sethook(function(event) assert(event=="count"); ticks=ticks+1 end,"",3)
+      for i=1,12 do local j=i end
+      debug.sethook()
+      assert(ticks>0,"instruction count hooks")
+      local name,value=debug.getlocal(0,2)
+      return name=="(C temporary)" and value==2 and debug.getlocal(0,3)==nil
+]=]))()
+    '''),
+      ),
+      isTrue,
+    );
+  });
+
+  test(
+    'parallel assignment saves indexed targets before evaluating results',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      expect(
+        session.executeBytecode(
+          compile('''
+      return assert(load([[
+        local t,i={},1
+        local function results() return 7,2 end
+        t[i],i=results()
+        local a,b=1,2
+        a,b=b,a
+        return t[1]==7 and i==2 and a==2 and b==1
+      ]]))()
+    '''),
+        ),
+        isTrue,
+      );
+    },
+  );
+
   test('operator errors report the operand types', () {
     final session = NativeLuaSession();
     addTearDown(session.close);
@@ -195,6 +397,37 @@ void main() {
         "(function() for i=1,3,print do end end)()",
         "step (number expected, got function)",
       ),
+      ("math.sin(io.input())", "(number expected, got FILE*)"),
+      (
+        "io.input(setmetatable({}, {__name='My Type'}))",
+        "(FILE* expected, got My Type)",
+      ),
+      (
+        "debug.setuservalue(debug.upvalueid(function() return _ENV end,1),{})",
+        "(userdata expected, got light userdata)",
+      ),
+      ("(io.write or print)({})", "to 'io.write' (string expected, got table)"),
+      (
+        "(collectgarbage or print)({})",
+        "to 'collectgarbage' (string expected, got table)",
+      ),
+      (
+        "assert(load(string.dump(function(a) return a+1 end,true)))({})",
+        "?:?: attempt to perform arithmetic on a table value",
+      ),
+      ("collectgarbage('nooption')", "invalid option 'nooption'"),
+      ("setmetatable({}, {__index=string}):sub()", "calling 'sub' on bad self"),
+      ("string.sub('abc',{})", "bad argument #2 to 'sub'"),
+      ("('abc'):sub({})", "bad argument #1 to 'sub'"),
+      ("assert(string.sub(123,2,nil)=='23') and error('checked')", "checked"),
+      (
+        "table.sort({1,2,3},table.sort)",
+        "to 'table.sort' (table expected, got number)",
+      ),
+      (
+        "string.gsub('s','s',setmetatable)",
+        "to 'setmetatable' (table expected, got string)",
+      ),
       ('{} | 1', 'perform bitwise operation on a table value'),
       ('{} < 1', 'compare table with number'),
       ('{} <= {}', 'compare two table values'),
@@ -223,6 +456,7 @@ void main() {
         'local x<const> = 1; x=2',
         ":1: attempt to assign to const variable 'x'",
       ),
+      ('local <close> a,b', ':1: multiple to-be-closed'),
       ('for x do', 'expected'),
       ('x:call', 'expected'),
     ]) {
