@@ -17,6 +17,7 @@ pub fn Library(comptime Core: type) type {
         pub const config = "/\n;\n?\n!\n-\n";
 
         const Outcome = union(enum) {
+            absent,
             found: struct { loader: Value, data: Value },
             missing: []const u8,
         };
@@ -77,13 +78,13 @@ pub fn Library(comptime Core: type) type {
             var found: ?[]const u8 = null;
             var templates = std.mem.splitScalar(u8, path, ';');
             while (templates.next()) |template| {
-                if (template.len == 0) continue;
                 const filename = try std.mem.replaceOwned(u8, allocator, template, "?", replaced);
                 if (files.exists(allocator, filename)) {
                     found = filename;
                     break;
                 }
-                try tried.appendSlice(allocator, "\n\tno file '");
+                if (tried.items.len > 0) try tried.appendSlice(allocator, "\n\t");
+                try tried.appendSlice(allocator, "no file '");
                 try tried.appendSlice(allocator, filename);
                 try tried.appendSlice(allocator, "'");
             }
@@ -95,11 +96,7 @@ pub fn Library(comptime Core: type) type {
             const path = package.get(.{ .string = "path" });
             if (path != .string) return .{ .missing = "package.path is not set" };
             const search = try searchPathIn(ctx, name, path.string, ".", "/");
-            const filename = search.found orelse return .{ .missing = try std.fmt.allocPrint(
-                ctx.allocator,
-                "no file '{s}'{s}",
-                .{ name, search.tried },
-            ) };
+            const filename = search.found orelse return .{ .missing = search.tried };
             const source = (files.readFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err|
                 return .{ .missing = try std.fmt.allocPrint(
                     ctx.allocator,
@@ -124,19 +121,16 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn cSearch(ctx: *Context, name: []const u8) !Outcome {
-            return .{ .missing = try std.fmt.allocPrint(
-                ctx.allocator,
-                "no C module loader implemented for '{s}'",
-                .{name},
-            ) };
+            const path = (try packageTable(ctx)).get(.{ .string = "cpath" });
+            if (path != .string) return fail(ctx, "'package.cpath' must be a string");
+            const search = try searchPathIn(ctx, name, path.string, ".", "/");
+            const filename = search.found orelse return .{ .missing = search.tried };
+            return fail(ctx, try std.fmt.allocPrint(ctx.allocator, "error loading module from file '{s}': dynamic libraries not supported", .{filename}));
         }
 
         fn cRootSearch(ctx: *Context, name: []const u8) !Outcome {
-            return .{ .missing = try std.fmt.allocPrint(
-                ctx.allocator,
-                "no all-in-one loader implemented for '{s}'",
-                .{name},
-            ) };
+            const dot = std.mem.indexOfScalar(u8, name, '.') orelse return .absent;
+            return cSearch(ctx, name[0..dot]);
         }
 
         fn knownSearcher(searcher: Value) ?*const fn (*Context, []const u8) anyerror!Outcome {
@@ -151,6 +145,7 @@ pub fn Library(comptime Core: type) type {
         fn preloadSearcher(ctx: *Context, args: []const Value) anyerror![]const Value {
             const name = try moduleName(ctx, args);
             return switch (try preloadSearch(ctx, name)) {
+                .absent => ctx.output.items,
                 .found => |found| blk: {
                     try ctx.output.appendSlice(ctx.environment.heap(), &.{ found.loader, found.data });
                     break :blk ctx.output.items;
@@ -162,6 +157,7 @@ pub fn Library(comptime Core: type) type {
         fn luaSearcher(ctx: *Context, args: []const Value) anyerror![]const Value {
             const name = try moduleName(ctx, args);
             return switch (try luaSearch(ctx, name)) {
+                .absent => ctx.output.items,
                 .found => |found| blk: {
                     try ctx.output.appendSlice(ctx.environment.heap(), &.{ found.loader, found.data });
                     break :blk ctx.output.items;
@@ -174,6 +170,7 @@ pub fn Library(comptime Core: type) type {
             const name = try moduleName(ctx, args);
             return switch (try cSearch(ctx, name)) {
                 .missing => |message| one(ctx, .{ .string = message }),
+                .absent => ctx.output.items,
                 .found => unreachable,
             };
         }
@@ -182,6 +179,7 @@ pub fn Library(comptime Core: type) type {
             const name = try moduleName(ctx, args);
             return switch (try cRootSearch(ctx, name)) {
                 .missing => |message| one(ctx, .{ .string = message }),
+                .absent => ctx.output.items,
                 .found => unreachable,
             };
         }
@@ -222,6 +220,7 @@ pub fn Library(comptime Core: type) type {
                         continue;
                     };
                     switch (outcome) {
+                        .absent => continue,
                         .found => |found| {
                             const held = try ctx.root(&.{ found.loader, found.data });
                             defer held.deinit();

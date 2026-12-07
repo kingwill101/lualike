@@ -3649,6 +3649,25 @@ test "bytecode extension libraries operate on Lua values" {
     try std.testing.expectEqualStrings("[WARNING] [vm] visible\n", output.bytes.items);
 }
 
+test "package searchers report the actual paths for dotted modules" {
+    const source =
+        \\package.cpath = ";?/native.so"
+        \\local direct = package.searchers[3]("missing.sub")
+        \\local root = package.searchers[4]("missing.sub")
+        \\assert(direct == "no file ''\n\tno file 'missing/sub/native.so'")
+        \\assert(root == "no file ''\n\tno file 'missing/native.so'")
+        \\return select("#", package.searchers[4]("missing")) == 0
+    ;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
 test "compiled calls expose their source lines in nested functions" {
     const source =
         \\local f = function()
