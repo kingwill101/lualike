@@ -3771,6 +3771,35 @@ test "compiled calls expose their source lines in nested functions" {
     try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
 }
 
+test "file iterators retain formats and return the owned handle for closing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input", .data = "abc" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "input", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const source =
+        \\local iter, state, control, file = io.lines(inputPath, 1, 1)
+        \\assert(state == nil and control == nil and io.type(file) == "file")
+        \\local a, b = iter()
+        \\assert(a == "a" and b == "b")
+        \\local c, d = iter()
+        \\assert(c == "c" and d == nil and iter() == nil)
+        \\assert(io.type(file) == "closed file" and not pcall(iter))
+        \\local f <close> = io.open(inputPath, "r")
+        \\local result, message, code = f.write(f, "x")
+        \\return result == nil and type(message) == "string" and code > 0
+    ;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try env.set("inputPath", .{ .string = path });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
 test "dofile resumes a yielded chunk with all results and protected errors" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

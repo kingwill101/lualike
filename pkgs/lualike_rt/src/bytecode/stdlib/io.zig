@@ -19,6 +19,9 @@ const c = struct {
     extern fn ungetc(byte: c_int, stream: *anyopaque) c_int;
     extern fn fflush(stream: ?*anyopaque) c_int;
     extern fn lualike_file_seek(stream: *anyopaque, origin: c_int, offset: i64, position: *i64) c_int;
+    extern fn lualike_errno() c_int;
+    extern fn clearerr(stream: *anyopaque) void;
+    extern fn ferror(stream: *anyopaque) c_int;
     extern fn strerror(code: c_int) [*:0]const u8;
     extern fn fileno(stream: *anyopaque) c_int;
 };
@@ -32,6 +35,12 @@ pub fn Library(comptime Core: type) type {
         fn fail(ctx: *Context, message: []const u8) anyerror {
             ctx.environment.setError(.{ .string = message }) catch |err| return err;
             return error.LuaError;
+        }
+
+        fn ioError(ctx: *Context, code: c_int) ![]const Value {
+            ctx.output.clearRetainingCapacity();
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, .{ .string = std.mem.span(c.strerror(code)) }, .{ .integer = code } });
+            return ctx.output.items;
         }
 
         fn one(ctx: *Context, value: Value) ![]const Value {
@@ -229,18 +238,25 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn read(ctx: *Context, args: []const Value) anyerror![]const Value {
-            const userdata = if (args.len > 0 and args[0] == .userdata)
-                args[0].userdata
-            else
-                try defaultInput(ctx);
+            const file = try defaultInput(ctx);
+            if (file.closed) return fail(ctx, "default input file is closed");
+            return readFormats(ctx, file, args);
+        }
+
+        fn methodRead(ctx: *Context, args: []const Value) anyerror![]const Value {
+            return readFormats(ctx, try fileArg(ctx, args, 0, "read"), args[1..]);
+        }
+
+        fn readFormats(ctx: *Context, userdata: *Userdata, formats: []const Value) ![]const Value {
             const stream = try streamOf(ctx, userdata);
-            const start: usize = if (args.len > 0 and args[0] == .userdata) 1 else 0;
-            if (args.len == start) {
+            c.clearerr(stream);
+            if (formats.len == 0) {
                 const line = try readLine(ctx, stream, false);
+                if (c.ferror(stream) != 0) return ioError(ctx, c.lualike_errno());
                 return one(ctx, if (line) |value| .{ .string = value } else .nil);
             }
             var results: usize = 0;
-            for (args[start..]) |format| {
+            for (formats) |format| {
                 const value: Value = switch (format) {
                     .string => |spec| blk: {
                         const kind = if (spec.len > 0 and spec[0] == '*') spec[1..] else spec;
@@ -261,6 +277,7 @@ pub fn Library(comptime Core: type) type {
                     },
                     else => return fail(ctx, "invalid format"),
                 };
+                if (c.ferror(stream) != 0) return ioError(ctx, c.lualike_errno());
                 try ctx.output.append(ctx.environment.heap(), value);
                 results += 1;
                 if (value == .nil) break;
@@ -280,13 +297,15 @@ pub fn Library(comptime Core: type) type {
                     else => return fail(ctx, "string or number expected"),
                 };
                 if (c.fwrite(bytes.ptr, 1, bytes.len, stream) != bytes.len)
-                    return fail(ctx, "file write failed");
+                    return ioError(ctx, c.lualike_errno());
             }
             return one(ctx, .{ .userdata = userdata });
         }
 
         fn write(ctx: *Context, args: []const Value) anyerror![]const Value {
-            return writeFile(ctx, try defaultOutput(ctx), args);
+            const file = try defaultOutput(ctx);
+            if (file.closed) return fail(ctx, "default output file is closed");
+            return writeFile(ctx, file, args);
         }
 
         fn methodWrite(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -308,8 +327,7 @@ pub fn Library(comptime Core: type) type {
             var position: i64 = undefined;
             const err = c.lualike_file_seek(stream, origin, offset, &position);
             if (err == 0) return one(ctx, .{ .integer = position });
-            try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, .{ .string = std.mem.span(c.strerror(err)) }, .{ .integer = err } });
-            return ctx.output.items;
+            return ioError(ctx, err);
         }
 
         fn validMode(mode: []const u8) bool {
@@ -383,7 +401,7 @@ pub fn Library(comptime Core: type) type {
             else
                 try defaultOutput(ctx);
             const stream = try streamOf(ctx, userdata);
-            if (c.fflush(stream) != 0) return fail(ctx, "flush failed");
+            if (c.fflush(stream) != 0) return ioError(ctx, c.lualike_errno());
             return one(ctx, .{ .boolean = true });
         }
 
@@ -425,27 +443,47 @@ pub fn Library(comptime Core: type) type {
             const file = args[0].table.get(.{ .integer = 1 });
             if (file != .userdata) return error.InvalidIteratorState;
             const userdata = file.userdata;
-            if (userdata.closed) return fail(ctx, "attempt to use a closed file");
-            const stream = try streamOf(ctx, userdata);
-            const line = try readLine(ctx, stream, false);
-            if (line) |value| return one(ctx, .{ .string = value });
-            // The iterator owns the file it opened; close it at EOF.
+            if (userdata.closed) return fail(ctx, "file is already closed");
+            const count = args[0].table.get(.{ .integer = 3 }).integer;
+            var formats: [250]Value = undefined;
+            for (formats[0..@intCast(count)], 0..) |*format, i|
+                format.* = args[0].table.get(.{ .integer = @intCast(4 + i) });
+            const values = try readFormats(ctx, userdata, formats[0..@intCast(count)]);
+            if (values[0] != .nil) return values;
+            if (values.len > 1 and values[1] == .string) return fail(ctx, values[1].string);
             if (Core.truthy(args[0].table.get(.{ .integer = 2 }))) _ = userdata.close();
-            return one(ctx, .nil);
+            ctx.output.clearRetainingCapacity();
+            return ctx.output.items;
+        }
+
+        fn makeLines(ctx: *Context, userdata: *Userdata, owns_file: bool, formats: []const Value) ![]const Value {
+            if (formats.len > 250) return fail(ctx, "too many arguments");
+            const state = try ctx.environment.newTable();
+            try state.set(.{ .integer = 1 }, .{ .userdata = userdata });
+            try state.set(.{ .integer = 2 }, .{ .boolean = owns_file });
+            try state.set(.{ .integer = 3 }, .{ .integer = @intCast(formats.len) });
+            for (formats, 0..) |format, i| try state.set(.{ .integer = @intCast(4 + i) }, format);
+            const iter = try Core.statefulIterator(ctx, nextLine, .{ .table = state });
+            if (!owns_file) return one(ctx, iter);
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{ iter, .nil, .nil, .{ .userdata = userdata } });
+            return ctx.output.items;
         }
 
         fn lines(ctx: *Context, args: []const Value) anyerror![]const Value {
-            const userdata: *Userdata = if (args.len > 0 and args[0] == .userdata)
-                args[0].userdata
-            else if (args.len > 0 and args[0] == .string) blk: {
-                const path_z = try ctx.allocator.dupeZ(u8, args[0].string);
-                const stream = c.fopen(path_z, "r") orelse return fail(ctx, "cannot open file");
-                break :blk try newStream(ctx, stream);
-            } else try defaultInput(ctx);
-            const state = try ctx.environment.newTable();
-            try state.set(.{ .integer = 1 }, .{ .userdata = userdata });
-            try state.set(.{ .integer = 2 }, .{ .boolean = args.len > 0 and args[0] == .string });
-            return one(ctx, try Core.statefulIterator(ctx, nextLine, .{ .table = state }));
+            if (args.len > 251) return fail(ctx, "too many arguments");
+            if (args.len == 0 or args[0] == .nil)
+                return makeLines(ctx, try defaultInput(ctx), false, args[@min(1, args.len)..]);
+            const path_z = try ctx.allocator.dupeZ(u8, try text(ctx, args, 0, "lines"));
+            const stream = c.fopen(path_z, "r") orelse return fail(ctx, "cannot open file");
+            const userdata = try newStream(ctx, stream);
+            errdefer _ = userdata.close();
+            return makeLines(ctx, userdata, true, args[1..]);
+        }
+
+        fn methodLines(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const file = try fileArg(ctx, args, 0, "lines");
+            if (file.closed) return fail(ctx, "attempt to use a closed file");
+            return makeLines(ctx, file, false, args[1..]);
         }
 
         fn tmpfile(ctx: *Context, _: []const Value) anyerror![]const Value {
@@ -472,7 +510,9 @@ pub fn Library(comptime Core: type) type {
             const methods = try env.newTable();
             try methods.set(.{ .string = "close" }, .{ .native = methodClose });
             try methods.set(.{ .string = "write" }, .{ .native = methodWrite });
-            inline for (.{ "read", "flush", "lines", "seek" }) |name|
+            try methods.set(.{ .string = "lines" }, .{ .native = methodLines });
+            try methods.set(.{ .string = "read" }, .{ .native = methodRead });
+            inline for (.{ "flush", "seek" }) |name|
                 try methods.set(.{ .string = name }, .{ .native = @field(@This(), name) });
             const meta = try env.newTable();
             try meta.set(.{ .string = "__index" }, .{ .table = methods });
@@ -560,7 +600,7 @@ test "writes return the actual stream and seek uses its buffered position" {
     results.clearRetainingCapacity();
     try std.testing.expectEqual(@as(i64, 0), (try Io.seek(&ctx, &.{ file, .{ .string = "set" } }))[0].integer);
     results.clearRetainingCapacity();
-    try std.testing.expectEqualStrings("aZc", (try Io.read(&ctx, &.{ file, .{ .string = "a" } }))[0].string);
+    try std.testing.expectEqualStrings("aZc", (try Io.methodRead(&ctx, &.{ file, .{ .string = "a" } }))[0].string);
 }
 
 test "numeric reads preserve delimiters, bound tokens and probe EOF" {

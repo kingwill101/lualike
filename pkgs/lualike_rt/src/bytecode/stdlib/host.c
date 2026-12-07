@@ -16,6 +16,8 @@ FILE *lualike_standard_stream(int fd) {
     }
 }
 
+int lualike_errno(void) { return errno; }
+
 int lualike_file_seek(FILE *stream, int origin, int64_t offset, int64_t *position) {
     const int whence[] = { SEEK_SET, SEEK_CUR, SEEK_END };
 #ifdef _WIN32
