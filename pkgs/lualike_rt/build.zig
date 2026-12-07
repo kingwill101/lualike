@@ -83,6 +83,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    runner_mod.addIncludePath(b.path("include"));
     runner_mod.linkLibrary(lib);
     const runner = b.addTest(.{
         .name = "lualike_rt-abi-tests",

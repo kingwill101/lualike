@@ -6,6 +6,23 @@
 const std = @import("std");
 const testing = std.testing;
 
+test "source C header exposes the live state callback and error fields" {
+    const c = @cImport(@cInclude("lualike_rt.h"));
+    const Callback = struct {
+        fn print(state: [*c]c.lua_State, message: [*c]const u8) callconv(.c) void {
+            c.lualike_error(state, message);
+        }
+    };
+    const state = c.lualike_newstate() orelse return error.NoState;
+    defer c.lualike_freestate(state);
+    try testing.expectEqual(@as(i32, 0), state.*.error_code);
+    try testing.expect(state.*.print_fn == null);
+    state.*.print_fn = Callback.print;
+    c.lualike_print(state, "from C callback");
+    try testing.expectEqual(@as(i32, 1), state.*.error_code);
+    try testing.expectEqualStrings("from C callback", std.mem.sliceTo(state.*.error_message[0..256], 0));
+}
+
 test "exported C ABI regressions" {
     var failures: usize = 0;
     var total: usize = 0;

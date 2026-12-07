@@ -1,13 +1,11 @@
-// lualike_rt.h — Standalone C runtime for LLVM-compiled lualike IR.
+// lualike_rt.h — Zig runtime for LLVM-compiled lualike IR.
 //
 // This library provides the runtime support functions needed by Lua code
 // that has been compiled through the lualike IR pipeline and lowered to
-// LLVM IR. Every compiled Lua function receives a lualike_State* context
+// LLVM IR. Every compiled Lua function receives a lua_State* context
 // and a register array; operations are performed via calls into this runtime.
 //
-// Build:
-//   cc -c -o lualike_rt.o lualike_rt.c -Iinclude
-//   ar rcs liblualike_rt.a lualike_rt.o
+// Build the runtime from the package directory with zig build.
 
 #ifndef LUALIKE_RT_H_
 #define LUALIKE_RT_H_
@@ -120,22 +118,18 @@ struct lua_Function {
 // ---------------------------------------------------------------------------
 // Runtime state
 // ---------------------------------------------------------------------------
-// Each compiled chunk gets its own state when called.
+// Allocate and release states with lualike_newstate and lualike_freestate.
 struct lua_State {
-  // Global environment (shared across all chunks)
   lua_Value globals;
-
-  // Call stack for error handling and tracebacks
-  const char** traceback;
-  int traceback_len;
-  int traceback_cap;
-
-  // Error state (set by lualike_error, checked after each call)
-  char error_message[256];
-  int error_code;
-
-  // Print callback (defaults to lualike_rt_print)
   void (*print_fn)(lua_State* L, const char* s);
+  char error_message[256];
+  int32_t error_code;
+
+  // Private, state-owned runtime data.
+  void* package_context;
+  void* io_context;
+  uint32_t default_input;
+  uint32_t default_output;
 };
 
 // ---------------------------------------------------------------------------
