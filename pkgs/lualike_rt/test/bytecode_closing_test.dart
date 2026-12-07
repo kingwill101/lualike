@@ -71,6 +71,7 @@ void main() {
       local co=coroutine.wrap(assert(load([[
         return pcall(function()
           local a <close> = setmetatable({}, {__close=function(_,err)
+            assert(debug.getinfo(2).what=="C")
             coroutine.yield(err)
             error(43)
           end})

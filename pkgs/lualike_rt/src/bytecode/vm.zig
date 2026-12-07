@@ -610,8 +610,26 @@ pub const NativeContext = struct {
             }
             current = parent;
         }
-        if (level > current.stack.items.len) return null;
-        return .{ .execution = current, .index = current.stack.items.len - level };
+        const frames = current.stack.items;
+        var index = frames.len;
+        while (index != 0) {
+            index -= 1;
+            if (frames[index].unwind_reason != null) {
+                // Error recovery already unwound the Lua body. Its closing
+                // callback runs under the surviving pcall/xpcall boundary.
+                while (index != 0 and frames[index].protected_prefixes == 0) index -= 1;
+                const boundary = frames[index];
+                if (level <= boundary.protected_prefixes) {
+                    const handler = boundary.protected_handlers.items[boundary.protected_prefixes - level];
+                    return .{ .execution = current, .index = index, .native = .{ .native = if (handler == null) protectedCall else protectedCallWithHandler } };
+                }
+                level -= boundary.protected_prefixes;
+                continue;
+            }
+            if (level == 1) return .{ .execution = current, .index = index };
+            level -= 1;
+        }
+        return null;
     }
 
     /// Debug introspection for a level or function value. Levels are 1-based
