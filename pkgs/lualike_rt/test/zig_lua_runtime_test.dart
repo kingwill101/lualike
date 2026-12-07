@@ -54,6 +54,7 @@ class RecordingDevice implements IODevice {
     reads.add(format);
     return ReadResult(LuaString.fromBytes([255, 0]));
   }
+
   @override
   Future<WriteResult> writeBytes(List<int> value) async {
     await Future<void>.delayed(Duration.zero);
@@ -118,6 +119,25 @@ class LineDevice extends RecordingDevice {
 }
 
 void main() {
+  test(
+    'retained nested functions survive collection across bytecode chunks',
+    () async {
+      final lua = LuaLike(runtime: ZigLuaRuntime());
+      addTearDown(lua.close);
+      final handle = await lua.execute('''
+      collectgarbage("collect")
+      local function outer(value)
+        return function() return value end
+      end
+      return outer(42)
+    ''') as NativeLuaHandle;
+      addTearDown(handle.release);
+      await lua.execute('collectgarbage("collect")');
+      lua.setGlobal('retained', handle);
+      expect(await lua.execute('return retained()'), 42);
+    },
+  );
+
   test('core facade is independent of the native adapter', () async {
     final uri = await Isolate.resolvePackageUri(
       Uri.parse('package:lualike/src/interop.dart'),

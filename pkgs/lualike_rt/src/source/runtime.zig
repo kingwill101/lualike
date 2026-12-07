@@ -2440,13 +2440,17 @@ fn executeSessionBytecode(handle: *anyopaque, bytes: [*]const u8, len: usize, re
         session.setError(@errorName(err));
         return 1;
     };
-    if (proto.child_count != 0) {
-        session.bytecode_globals.retainCode(&arena) catch |err| {
+    const executing: ?*bool = if (proto.child_count != 0)
+        session.bytecode_globals.retainExecutingPrototype(&arena, proto) catch |err| {
             strings.rollback(checkpoint);
             session.setError(@errorName(err));
             return 1;
-        };
-    }
+        }
+    else
+        null;
+    defer if (executing) |active| {
+        active.* = false;
+    };
     bytecode.openLibraries(&session.bytecode_globals) catch |err| {
         session.setError(@errorName(err));
         return 1;

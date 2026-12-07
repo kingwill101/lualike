@@ -3,6 +3,8 @@ const std = @import("std");
 
 const closure_tripwire = @import("../testing/tripwire.zig").module(enum { upvalue_slots, register_function }, error{OutOfMemory});
 
+const code_tripwire = @import("../testing/tripwire.zig").module(enum { register_arena }, error{OutOfMemory});
+
 const collection_tripwire = @import("../testing/tripwire.zig").module(enum { finalizer_queue, sweep_queue }, error{OutOfMemory});
 
 pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell: type) type {
@@ -12,6 +14,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         const RetainedCode = struct {
             arena: std.heap.ArenaAllocator,
             root: ?*const Prototype,
+            executing: ?*const bool = null,
         };
 
         pub const Service = @import("host_services.zig").Service;
@@ -370,15 +373,28 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return self.retainPrototype(arena, null);
         }
 
+        /// The VM executes a copy of the root prototype. Keep its arena alive
+        /// during that call, then let reachable child closures determine its lifetime.
+        pub fn retainExecutingPrototype(self: *Self, arena: *std.heap.ArenaAllocator, prototype: Prototype) !*bool {
+            const ExecutionRoot = struct { prototype: Prototype, executing: bool };
+            const root = try arena.allocator().create(ExecutionRoot);
+            errdefer arena.allocator().destroy(root);
+            root.* = .{ .prototype = prototype, .executing = true };
+            try self.retainPrototype(arena, &root.prototype);
+            self.code_arenas.items[self.code_arenas.items.len - 1].executing = &root.executing;
+            return &root.executing;
+        }
+
         pub fn retainPrototype(self: *Self, arena: *std.heap.ArenaAllocator, root: ?*const Prototype) !void {
             const allocator = self.heap();
             if (arena.child_allocator.ptr != allocator.ptr or arena.child_allocator.vtable != allocator.vtable)
                 return error.CodeAllocatorMismatch;
             const size = arena.queryCapacity();
             if (size > self.code_budget) return error.CodeMemoryLimit;
+            try code_tripwire.check(.register_arena);
             try self.code_arenas.append(self.heap(), .{ .arena = arena.*, .root = root });
             self.code_budget -= size;
-            arena.* = std.heap.ArenaAllocator.init(self.allocator);
+            arena.* = std.heap.ArenaAllocator.init(allocator);
         }
 
         /// Global values have session ownership, so reads preserve string identity.
@@ -636,7 +652,9 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 var i = self.code_arenas.items.len;
                 while (i != 0) {
                     i -= 1;
-                    const root = self.code_arenas.items[i].root orelse continue;
+                    const retained = self.code_arenas.items[i];
+                    if (retained.executing) |active| if (active.*) continue;
+                    const root = retained.root orelse continue;
                     if (containsLivePrototype(root, marks.prototypes)) continue;
                     var code = self.code_arenas.swapRemove(i);
                     self.code_budget += code.arena.queryCapacity();
@@ -712,4 +730,34 @@ test "collection preflight preserves weak entries and pending finalizer order on
         try std.testing.expectEqual(0, env.finalizers.items.len);
         try std.testing.expectEqualSlices(*vm.Table, &.{victim}, env.pending_finalizers.items);
     }
+}
+
+test "executing bytecode arenas survive collection and release after their last child" {
+    const vm = @import("vm.zig");
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(env.heap());
+    defer arena.deinit();
+    var root: vm.Prototype = .{ .code = &.{}, .constants = &.{}, .max_stack = 1, .parameter_count = 0, .flags = 0, .upvalue_count = 0, .child_count = 0 };
+    const children = try arena.allocator().alloc(vm.Prototype, 1);
+    children[0] = root;
+    root.children = children;
+    root.child_count = 1;
+    const budget = env.code_budget;
+    defer code_tripwire.reset();
+    code_tripwire.errorAlways(.register_arena, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, env.retainExecutingPrototype(&arena, root));
+    try code_tripwire.end(.reset);
+    try std.testing.expectEqual(0, env.code_arenas.items.len);
+    try std.testing.expectEqual(budget, env.code_budget);
+    const active = try env.retainExecutingPrototype(&arena, root);
+    try env.collectLuaHeap(&.{}, &.{});
+    try std.testing.expectEqual(1, env.code_arenas.items.len);
+    const closure = try env.newFunction(&children[0]);
+    active.* = false;
+    try env.collectLuaHeap(&.{.{ .function = closure }}, &.{});
+    try std.testing.expectEqual(1, env.code_arenas.items.len);
+    try env.collectLuaHeap(&.{}, &.{});
+    try std.testing.expectEqual(0, env.code_arenas.items.len);
+    try std.testing.expectEqual(budget, env.code_budget);
 }
