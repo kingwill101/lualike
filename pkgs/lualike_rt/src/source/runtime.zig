@@ -1097,6 +1097,33 @@ pub fn pushStr(r: *Value, s: []const u8) void {
     lualike_pushstring(r, null, @ptrCast(@constCast(s.ptr)), @as(i32, @intCast(s.len)));
 }
 
+test "source io.open and io.read preserve a complete Unicode path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "東京🌙.txt";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "complete path" });
+    const directory = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(directory);
+    const middle = if (@import("builtin").os.tag == .windows) "" else "./" ** 520;
+    const path = try std.fs.path.join(testing.allocator, &.{ directory, middle ++ name });
+    defer testing.allocator.free(path);
+
+    const state = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(state);
+    var args = [_]Value{nilV()};
+    pushStr(&args[0], path);
+    var result = [_]Value{nilV()};
+    var count: i32 = 0;
+    io_lib.stdIoOpen(state, &args, 1, &result, 1, &count);
+    try testing.expect(result[0].type == .number);
+    args[0] = result[0];
+    defer io_lib.stdIoClose(state, &args, 1, &result, 1, &count);
+    io_lib.stdIoRead(state, &args, 1, &result, 1, &count);
+    try testing.expect(result[0].type == .string);
+    const line = result[0].payload.s.?;
+    try testing.expectEqualStrings("complete path", line.data[0..line.len]);
+}
+
 test "assert failure sets the owning state's error" {
     const L = lualike_newstate() orelse return error.NoState;
     defer lualike_freestate(L);

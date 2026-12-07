@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("../../bytecode/stdlib/platform_io.zig");
 
 pub fn Library(comptime Core: type) type {
     return struct {
@@ -8,7 +9,6 @@ pub fn Library(comptime Core: type) type {
         var default_input: usize = 0;
         var default_output: usize = 1;
 
-        const c_fopen = @extern(*const fn ([*:0]u8, [*:0]u8) callconv(.c) ?*anyopaque, .{ .name = "fopen" });
         const c_fclose = @extern(*const fn (*anyopaque) callconv(.c) i32, .{ .name = "fclose" });
         const c_fgets = @extern(*const fn ([*]u8, i32, *anyopaque) callconv(.c) ?[*]u8, .{ .name = "fgets" });
         const c_fwrite = @extern(*const fn ([*]u8, usize, usize, *anyopaque) callconv(.c) usize, .{ .name = "fwrite" });
@@ -25,6 +25,13 @@ pub fn Library(comptime Core: type) type {
             return @ptrFromInt(h);
         }
 
+        fn openPath(path: []const u8, mode: []const u8) ?*anyopaque {
+            return switch (platform.openPath(Core.Alloc, path, mode) catch return null) {
+                .stream => |stream| stream,
+                .errno => null,
+            };
+        }
+
         pub fn stdIoOpen(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             if (n < 1 or args[0].type != .string) {
                 Core.lualike_pushnil(&r[0]);
@@ -36,17 +43,12 @@ pub fn Library(comptime Core: type) type {
                 nr.* = 1;
                 return;
             };
-            var path_buf: [1024]u8 = undefined;
-            const path_len = @min(s.len, path_buf.len - 1);
-            @memcpy(path_buf[0..path_len], s.data[0..path_len]);
-            path_buf[path_len] = 0;
-            const mode_p: [*:0]u8 = if (n >= 2 and args[1].type == .string) blk: {
-                const ms = args[1].payload.s orelse break :blk @ptrCast(@constCast("r"));
-                if (std.mem.eql(u8, ms.data[0..ms.len], "w")) break :blk @ptrCast(@constCast("w"));
-                if (std.mem.eql(u8, ms.data[0..ms.len], "a")) break :blk @ptrCast(@constCast("a"));
-                break :blk @ptrCast(@constCast("r"));
-            } else @ptrCast(@constCast("r"));
-            if (c_fopen(@ptrCast(&path_buf), mode_p)) |f| {
+            const mode: []const u8 = if (n >= 2 and args[1].type == .string) blk: {
+                const ms = args[1].payload.s orelse break :blk "r";
+                const requested = ms.data[0..ms.len];
+                break :blk if (std.mem.eql(u8, requested, "w") or std.mem.eql(u8, requested, "a")) requested else "r";
+            } else "r";
+            if (openPath(s.data[0..s.len], mode)) |f| {
                 Core.lualike_pushnumber(&r[0], @as(f64, @floatFromInt(@intFromPtr(f))));
             } else Core.lualike_pushnil(&r[0]);
             nr.* = 1;
@@ -103,11 +105,7 @@ pub fn Library(comptime Core: type) type {
                     nr.* = 1;
                     return;
                 };
-                var path_buf: [1024]u8 = undefined;
-                const path_len = @min(s.len, path_buf.len - 1);
-                @memcpy(path_buf[0..path_len], s.data[0..path_len]);
-                path_buf[path_len] = 0;
-                if (c_fopen(@ptrCast(&path_buf), @ptrCast(@constCast("r")))) |f| {
+                if (openPath(s.data[0..s.len], "r")) |f| {
                     Core.lualike_pushcfunction(&r[0], @intFromPtr(&stdIoRead), @ptrCast(@constCast("read")));
                     Core.lualike_pushnumber(&r[1], @as(f64, @floatFromInt(@intFromPtr(f))));
                     nr.* = 2;
@@ -126,11 +124,7 @@ pub fn Library(comptime Core: type) type {
                     nr.* = 1;
                     return;
                 };
-                var path_buf: [1024]u8 = undefined;
-                const path_len = @min(s.len, path_buf.len - 1);
-                @memcpy(path_buf[0..path_len], s.data[0..path_len]);
-                path_buf[path_len] = 0;
-                if (c_fopen(@ptrCast(&path_buf), @ptrCast(@constCast("r")))) |f| default_input = @intFromPtr(f);
+                if (openPath(s.data[0..s.len], "r")) |f| default_input = @intFromPtr(f);
             }
             Core.lualike_pushnumber(&r[0], @as(f64, @floatFromInt(default_input)));
             nr.* = 1;
@@ -144,11 +138,7 @@ pub fn Library(comptime Core: type) type {
                     nr.* = 1;
                     return;
                 };
-                var path_buf: [1024]u8 = undefined;
-                const path_len = @min(s.len, path_buf.len - 1);
-                @memcpy(path_buf[0..path_len], s.data[0..path_len]);
-                path_buf[path_len] = 0;
-                if (c_fopen(@ptrCast(&path_buf), @ptrCast(@constCast("w")))) |f| default_output = @intFromPtr(f);
+                if (openPath(s.data[0..s.len], "w")) |f| default_output = @intFromPtr(f);
             }
             Core.lualike_pushnumber(&r[0], @as(f64, @floatFromInt(default_output)));
             nr.* = 1;
