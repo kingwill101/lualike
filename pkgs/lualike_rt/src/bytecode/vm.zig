@@ -3696,6 +3696,22 @@ test "indexing non-tables reports the receiver type on reads and writes" {
     try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
 }
 
+test "Lua loaders reject fixed-buffer mode before reading files" {
+    const source =
+        \\local a, b = pcall(load, "", "", "tB")
+        \\local c, d = pcall(loadfile, "/missing/lualike-file", "B")
+        \\return not a and not c and string.find(b, "invalid mode") ~= nil and string.find(d, "invalid mode") ~= nil
+    ;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
 test "compiled calls expose their source lines in nested functions" {
     const source =
         \\local f = function()

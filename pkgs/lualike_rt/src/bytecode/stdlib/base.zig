@@ -223,14 +223,22 @@ pub fn Library(comptime Core: type) type {
             }
             return .{ .function = .{ .function = closure } };
         }
+        fn loadMode(ctx: *Core.NativeContext, args: []const Core.Constant, comptime index: usize, comptime name: []const u8) ![]const u8 {
+            if (args.len <= index or args[index] == .nil) return "bt";
+            const argument = Adapter.text(args[index]) orelse return Adapter.fail(ctx, null, name ++ " mode must be a string");
+            const mode = std.mem.sliceTo(argument, 0);
+            if (std.mem.indexOfScalar(u8, mode, 'B') != null)
+                return Adapter.fail(ctx, null, std.fmt.comptimePrint("bad argument #{d} to '{s}' (invalid mode)", .{ index + 1, name }));
+            return mode;
+        }
+
         fn loadChunk(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0 or args[0] != .string)
                 return Adapter.fail(ctx, null, "load currently requires a source or binary string");
+            const mode = try loadMode(ctx, args, 2, "load");
             const source = args[0].string;
             if (source.len > Core.max_chunk_bytes) return loadFailure(ctx, "ChunkLimitExceeded");
             const binary = source.len != 0 and source[0] == 0x1b;
-            const mode = if (args.len > 2 and args[2] != .nil) Adapter.text(args[2]) orelse
-                return Adapter.fail(ctx, null, "load mode must be a string") else "bt";
             if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
                 return loadFailure(ctx, "chunk type is not permitted by load mode");
             const chunk = try compileChunk(ctx, source, if (args.len > 3) args[3] else null);
@@ -242,13 +250,12 @@ pub fn Library(comptime Core: type) type {
         fn loadFile(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0 or args[0] != .string)
                 return Adapter.fail(ctx, null, "bad argument #1 to 'loadfile' (string expected)");
+            const mode = try loadMode(ctx, args, 1, "loadfile");
             const path = args[0].string;
             const source = (files.readFile(ctx.allocator, path, Core.max_chunk_bytes) catch |err|
                 return loadFailure(ctx, @errorName(err))) orelse
                 return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "cannot open {s}", .{path}));
             const binary = source.len != 0 and source[0] == 0x1b;
-            const mode = if (args.len > 1 and args[1] != .nil) Adapter.text(args[1]) orelse
-                return Adapter.fail(ctx, null, "loadfile mode must be a string") else "bt";
             if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
                 return loadFailure(ctx, "chunk type is not permitted by load mode");
             const chunk = try compileChunk(ctx, source, if (args.len > 2) args[2] else null);
