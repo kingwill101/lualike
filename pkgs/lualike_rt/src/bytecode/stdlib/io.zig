@@ -77,8 +77,27 @@ pub fn Library(comptime Core: type) type {
             return stream;
         }
 
-        fn newStream(ctx: *Context, stream: *anyopaque) !*Userdata {
-            return ownedStream(ctx, stream, false);
+        const OpenFileResult = union(enum) { file: *Userdata, errno: c_int };
+
+        fn openNativePath(ctx: *Context, path: []const u8, mode: []const u8) !OpenFileResult {
+            // Opening in write mode can truncate immediately. Allocate the Lua
+            // handle first, and return its budget on any unsuccessful open.
+            const env = ctx.environment;
+            const file = try env.newFileUserdata(null);
+            defer if (file.stream == null) {
+                const last = env.userdatas.pop().?;
+                std.debug.assert(last == file);
+                env.heap().destroy(file);
+                env.closure_budget += @sizeOf(Userdata);
+            };
+            switch (try platform.openPath(ctx.allocator, path, mode)) {
+                .errno => |code| return .{ .errno = code },
+                .stream => |stream| {
+                    file.stream = stream;
+                    file.closer = &c.fclose;
+                    return .{ .file = file };
+                },
+            }
         }
 
         fn ownedStream(ctx: *Context, stream: *anyopaque, pipe: bool) !*Userdata {
@@ -123,7 +142,7 @@ pub fn Library(comptime Core: type) type {
             const result = try hostOpen(ctx, path, mode);
             if (result == .string) return fileError(ctx, result);
             errdefer discardOwnedFile(ctx, result.userdata);
-            try stream_tripwire.check(.publish_result);
+            if (path == null) try stream_tripwire.check(.publish_result);
             return one(ctx, result);
         }
 
@@ -133,8 +152,8 @@ pub fn Library(comptime Core: type) type {
                 if (value == .string) return fail(ctx, value.string);
                 return value.userdata;
             }
-            return switch (try platform.openPath(ctx.allocator, path, mode)) {
-                .stream => |stream| newStream(ctx, stream),
+            return switch (try openNativePath(ctx, path, mode)) {
+                .file => |file| file,
                 .errno => |code| fail(ctx, try pathError(ctx, path, code)),
             };
         }
@@ -465,9 +484,11 @@ pub fn Library(comptime Core: type) type {
             const path = try text(ctx, args, 0, "open");
             const mode = if (args.len > 1) try text(ctx, args, 1, "open") else "r";
             if (!validMode(std.mem.sliceTo(mode, 0))) return fail(ctx, "bad argument #2 to 'io.open' (invalid mode)");
+            try stream_tripwire.check(.publish_result);
+            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), 3);
             if (ctx.environment.provides(.file_open)) return returnHostFile(ctx, path, mode);
-            switch (try platform.openPath(ctx.allocator, path, mode)) {
-                .stream => |stream| return returnStream(ctx, stream, false),
+            switch (try openNativePath(ctx, path, mode)) {
+                .file => |file| return one(ctx, .{ .userdata = file }),
                 .errno => |code| try ctx.output.appendSlice(ctx.environment.heap(), &.{
                     .nil, .{ .string = try pathError(ctx, path, code) }, .{ .integer = code },
                 }),
@@ -573,6 +594,7 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn output(ctx: *Context, args: []const Value) anyerror![]const Value {
+            try reserveOperationResults(ctx);
             if (args.len > 0 and args[0] != .nil) {
                 if (args[0] == .userdata) {
                     ctx.environment.io_output = args[0].userdata;
@@ -890,6 +912,47 @@ test "numeric reads preserve delimiters, bound tokens and probe EOF" {
     try std.testing.expect((try Io.readNumber(stream)) == null);
 }
 
+test "write-mode opens preserve the path and default on setup failure" {
+    const Vm = @import("../vm.zig");
+    const Io = Library(Vm);
+    var env: Vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try Io.install(&env);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var results: std.ArrayList(Vm.Constant) = .empty;
+    defer results.deinit(env.heap());
+    var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &results };
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "original", .data = "preserved" });
+    const path = try dir.dir.realPathFileAlloc(std.testing.io, "original", arena.allocator());
+    const args = [_]Vm.Constant{ .{ .string = path }, .{ .string = "w" } };
+    const budget = env.closure_budget;
+    const previous = env.io_output;
+    const handles = env.userdatas.items.len;
+    defer stream_tripwire.reset();
+    stream_tripwire.errorAlways(.publish_result, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, Io.open(&ctx, &args));
+    try stream_tripwire.end(.reset);
+    env.closure_budget = 0;
+    try std.testing.expectError(error.ClosureMemoryLimit, Io.open(&ctx, &args));
+    try std.testing.expectError(error.ClosureMemoryLimit, Io.output(&ctx, args[0..1]));
+    env.closure_budget = budget;
+    try std.testing.expectEqual(previous, env.io_output);
+    try std.testing.expectEqualStrings("preserved", try dir.dir.readFileAlloc(std.testing.io, "original", arena.allocator(), .limited(32)));
+    const missing = try std.mem.concat(arena.allocator(), u8, &.{ path, ".missing" });
+    const failed = try Io.open(&ctx, &.{.{ .string = missing }});
+    try std.testing.expect(failed[0] == .nil);
+    try std.testing.expectEqual(budget, env.closure_budget);
+    try std.testing.expectEqual(handles, env.userdatas.items.len);
+    results.clearRetainingCapacity();
+    const file = (try Io.open(&ctx, &args))[0];
+    results.clearRetainingCapacity();
+    _ = try Io.methodClose(&ctx, &.{file});
+    try std.testing.expectEqualStrings("", try dir.dir.readFileAlloc(std.testing.io, "original", arena.allocator(), .limited(32)));
+}
+
 test "stream setup failures close owned files and preserve borrowed files" {
     const Vm = @import("../vm.zig");
     const Io = Library(Vm);
@@ -964,7 +1027,7 @@ test "host files close exactly once if result or iterator setup fails" {
     stream_tripwire.errorAlways(.line_iterator, error.OutOfMemory);
     try std.testing.expectError(error.OutOfMemory, Io.lines(&ctx, &.{path}));
     try stream_tripwire.end(.reset);
-    try std.testing.expectEqual(3, host.opens);
+    try std.testing.expectEqual(2, host.opens);
     try std.testing.expectEqual(host.opens, host.closes);
     try std.testing.expectEqual(0, results.items.len);
     for (env.userdatas.items) |file| try std.testing.expect(file.closed);
