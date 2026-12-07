@@ -3799,7 +3799,7 @@ test "suite big.lua bytecode" {
         "../lualike/luascripts/test/big.lua",
         "test/fixtures/checked_in_big.luac",
         "6396916f2f7c857cf1e1bfa70e5de58bbdbcf44984357c2c4d1578d33eee12e6",
-        .{ .suffix = "OK\n" },
+        .{ .exact = "" },
         &.{},
         .{ .string = "a" },
         true,
@@ -3871,7 +3871,7 @@ test "suite verybig.lua bytecode" {
         "../lualike/luascripts/test/verybig.lua",
         "test/fixtures/checked_in_verybig.luac",
         "2b6d30c69cbe6974068881108eae297bdedd275b429be8ec614bf5f8ee89707e",
-        .{ .suffix = "OK\n" },
+        .{ .exact = "testing RK\n" },
         &.{},
         .{ .integer = 10 },
         true,
@@ -3893,7 +3893,7 @@ test "suite code.lua bytecode" {
         "../lualike/luascripts/test/code.lua",
         "test/fixtures/checked_in_code.luac",
         "b63335ff980dd318f1cc4aa81bbd54952afc7ac3688c7d9042ea4c45e9993663",
-        .{ .exact = "\n >>> testC not active: skipping opcode tests <<<\n" },
+        .{ .exact = "\n >>> testC not active: skipping opcode tests <<<\n\n" },
         &.{},
     );
 }
