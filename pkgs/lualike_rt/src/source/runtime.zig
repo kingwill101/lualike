@@ -3608,7 +3608,8 @@ export fn rt_session_reply(handle: *anyopaque, id: i64, kind: u32, bytes: [*]con
             return rt_session_callback_result(handle, tag, integer, @bitCast(integer), body.ptr, body.len);
         },
         1 => return if (len == 0) rt_session_resume(handle, id, false) else 1,
-        2, 3 => return resumeWithReason(handle, id, true, bytes[0..len]),
+        2 => return resumeWithReason(handle, id, true, bytes[0..len]),
+        3 => return resumeWithReason(handle, id, true, if (len == 0) "host request cancelled" else bytes[0..len]),
         else => return 1,
     }
 }
@@ -3668,6 +3669,26 @@ test "a host reply belongs to one suspended request and resumes it once" {
     try testing.expectEqual(1, rt_session_reply(session, first, 2, "stale", 5));
     try testing.expectEqual(1, rt_session_reply(session, next, 2, "provider failed", 15));
     try testing.expectEqualStrings("provider failed", std.mem.span(rt_session_error(session)));
+
+    // dart_zig sends an empty body for cancellation. Lua receives a reason
+    // and can issue another host request in the same protected execution.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("../bytecode/compiler.zig").compile(arena.allocator(),
+        \\local ok, reason = pcall(later)
+        \\assert(not ok and reason == "host request cancelled")
+        \\return later()
+    );
+    const chunk = try @import("../bytecode/dump.zig").encode(arena.allocator(), proto.*, false);
+    try testing.expectEqual(3, rt_session_start(session, chunk.ptr, chunk.len, false));
+    const cancelled = rt_session_request_id(session);
+    try testing.expectEqual(3, rt_session_reply(session, cancelled, 3, "", 0));
+    const recovered = rt_session_request_id(session);
+    try testing.expect(recovered > cancelled);
+    try testing.expectEqual(1, rt_session_reply(session, cancelled, 3, "", 0));
+    try testing.expectEqual(0, rt_session_reply(session, recovered, 0, &integer, integer.len));
+    try testing.expectEqual(0, rt_session_reply(session, recovered, 1, "", 0));
+    try testing.expectEqual(42, rt_session_integer(session));
 
     // Destroying the session must also unwind a pending host call.
     try testing.expectEqual(3, rt_session_start(session, "later", 5, true));
