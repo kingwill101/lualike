@@ -2510,13 +2510,7 @@ fn storeBytecodeResult(session: *RtSession, result: ?bytecode.Constant, retain_c
                 session.bytecode_globals.host_handles.putAssumeCapacity(id, value);
                 session.next_handle = id;
                 session.exact_integer = id;
-                session.handle_tag = switch (value) {
-                    .table => 5,
-                    .function, .native => 6,
-                    .userdata, .light_userdata => 7,
-                    .thread => 8,
-                    else => unreachable,
-                };
+                session.handle_tag = handleTag(value).?;
                 return 0;
             }
             session.setError("unsupported bytecode result type");
@@ -2547,6 +2541,27 @@ test "retained result publication preserves prior handles on failure and retry" 
     rt_session_release_handle(handle, first);
     rt_session_release_handle(handle, first + 1);
     try testing.expectEqual(0, session.bytecode_globals.host_handles.count());
+}
+
+test "ABI validates retained handle kinds before changing a global" {
+    const handle = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(handle);
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    const table = try session.bytecode_globals.newTable();
+    try session.bytecode_globals.set("held", .{ .table = table });
+    try testing.expectEqual(0, rt_session_get_global(handle, "held", 4));
+    const id = rt_session_integer(handle);
+    try testing.expectEqual(0, rt_session_set_global(handle, "alias", 5, 4, 42, 0, "", 0));
+    for (6..9) |tag| {
+        try testing.expectEqual(1, rt_session_set_global(handle, "alias", 5, @intCast(tag), id, 0, "", 0));
+        try testing.expectEqualStrings("InvalidSessionHandle", std.mem.span(rt_session_error(handle)));
+        try testing.expectEqual(0, rt_session_get_global(handle, "alias", 5));
+        try testing.expectEqual(42, rt_session_integer(handle));
+    }
+    try testing.expectEqual(0, rt_session_set_global(handle, "alias", 5, 5, id, 0, "", 0));
+    rt_session_release_handle(handle, id);
+    try testing.expectEqual(1, rt_session_set_global(handle, "alias", 5, 5, id, 0, "", 0));
+    try testing.expectEqual(table, (try session.bytecode_globals.globalTable()).get(.{ .string = "alias" }).table);
 }
 
 fn ownedChunkCount(owner: *State) usize {
@@ -3253,6 +3268,16 @@ fn resetHostResult(session: *RtSession) void {
     session.has_exact_integer = false;
 }
 
+fn handleTag(value: bytecode.Constant) ?u32 {
+    return switch (value) {
+        .table => 5,
+        .function, .native => 6,
+        .userdata, .light_userdata => 7,
+        .thread => 8,
+        .nil, .boolean, .number, .string, .integer => null,
+    };
+}
+
 fn decodeHostValue(session: *RtSession, tag: u32, integer: i64, number: f64, bytes: [*]const u8, size: usize) !bytecode.Constant {
     return switch (tag) {
         0 => .nil,
@@ -3260,8 +3285,10 @@ fn decodeHostValue(session: *RtSession, tag: u32, integer: i64, number: f64, byt
         2 => .{ .number = number },
         3 => .{ .string = bytes[0..size] },
         4 => .{ .integer = integer },
-        5...8 => session.bytecode_globals.host_handles.get(integer) orelse {
-            return error.InvalidSessionHandle;
+        5...8 => blk: {
+            const value = session.bytecode_globals.host_handles.get(integer) orelse return error.InvalidSessionHandle;
+            if (handleTag(value) != tag) return error.InvalidSessionHandle;
+            break :blk value;
         },
         else => {
             return error.InvalidHostValue;
