@@ -4,6 +4,8 @@
 //! borrowed from the host. The C runtime is already linked, so no host
 //! `std.Io` implementation is required.
 const std = @import("std");
+const stream_tripwire = @import("../../testing/tripwire.zig").module(enum { publish_result, line_iterator }, error{OutOfMemory});
+
 const shared = @import("../../shared/base_operations.zig");
 
 const c = struct {
@@ -92,6 +94,13 @@ pub fn Library(comptime Core: type) type {
             userdata.closer = closer;
             userdata.pipe = pipe;
             return userdata;
+        }
+
+        fn returnStream(ctx: *Context, stream: *anyopaque, pipe: bool) ![]const Value {
+            const userdata = try ownedStream(ctx, stream, pipe);
+            errdefer _ = userdata.close();
+            try stream_tripwire.check(.publish_result);
+            return one(ctx, .{ .userdata = userdata });
         }
 
         fn defaultInput(ctx: *Context) !*Userdata {
@@ -364,8 +373,7 @@ pub fn Library(comptime Core: type) type {
             const path_z = try ctx.allocator.dupeZ(u8, path);
             const mode_z = try ctx.allocator.dupeZ(u8, mode);
             if (c.fopen(path_z, mode_z)) |stream| {
-                const userdata = try newStream(ctx, stream);
-                return one(ctx, .{ .userdata = userdata });
+                return returnStream(ctx, stream, false);
             }
             try ctx.output.appendSlice(ctx.environment.heap(), &.{
                 .nil,
@@ -484,6 +492,7 @@ pub fn Library(comptime Core: type) type {
             try state.set(.{ .integer = 2 }, .{ .boolean = owns_file });
             try state.set(.{ .integer = 3 }, .{ .integer = @intCast(formats.len) });
             for (formats, 0..) |format, i| try state.set(.{ .integer = @intCast(4 + i) }, format);
+            try stream_tripwire.check(.line_iterator);
             const iter = try Core.statefulIterator(ctx, nextLine, .{ .table = state });
             if (!owns_file) return one(ctx, iter);
             try ctx.output.appendSlice(ctx.environment.heap(), &.{ iter, .nil, .nil, .{ .userdata = userdata } });
@@ -509,7 +518,7 @@ pub fn Library(comptime Core: type) type {
 
         fn tmpfile(ctx: *Context, _: []const Value) anyerror![]const Value {
             const stream = c.tmpfile() orelse return one(ctx, .nil);
-            return one(ctx, .{ .userdata = try newStream(ctx, stream) });
+            return returnStream(ctx, stream, false);
         }
 
         fn popen(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -523,7 +532,7 @@ pub fn Library(comptime Core: type) type {
                 try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, .{ .string = "popen failed" } });
                 return ctx.output.items;
             };
-            return one(ctx, .{ .userdata = try ownedStream(ctx, stream, true) });
+            return returnStream(ctx, stream, true);
         }
 
         pub fn install(env: *Core.Environment) !void {
@@ -649,4 +658,39 @@ test "numeric reads preserve delimiters, bound tokens and probe EOF" {
     try std.testing.expect((try Io.readNumber(stream)) == null);
     try std.testing.expectEqual(@as(c_int, '1'), c.fgetc(stream));
     try std.testing.expect((try Io.readNumber(stream)) == null);
+}
+
+test "stream setup failures close owned files and preserve borrowed files" {
+    const Vm = @import("../vm.zig");
+    const Io = Library(Vm);
+    var env: Vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try Io.install(&env);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var results: std.ArrayList(Vm.Constant) = .empty;
+    defer results.deinit(env.heap());
+    var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &results };
+    stream_tripwire.errorAlways(.publish_result, error.OutOfMemory);
+    defer stream_tripwire.reset();
+    try std.testing.expectError(error.OutOfMemory, Io.tmpfile(&ctx, &.{}));
+    try stream_tripwire.end(.reset);
+    try std.testing.expect(env.userdatas.items[env.userdatas.items.len - 1].closed);
+    const borrowed = (try Io.tmpfile(&ctx, &.{}))[0];
+    results.clearRetainingCapacity();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "lines", .data = "hello\n" });
+    const path = try dir.dir.realPathFileAlloc(std.testing.io, "lines", arena.allocator());
+    const filename: Vm.Constant = .{ .string = path };
+    stream_tripwire.errorAlways(.line_iterator, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, Io.lines(&ctx, &.{filename}));
+    try std.testing.expect(env.userdatas.items[env.userdatas.items.len - 1].closed);
+    try std.testing.expectError(error.OutOfMemory, Io.methodLines(&ctx, &.{borrowed}));
+    try stream_tripwire.end(.reset);
+    try std.testing.expect(!borrowed.userdata.closed);
+    try std.testing.expectEqual(0, results.items.len);
+    try std.testing.expectEqual(1, (try Io.methodLines(&ctx, &.{borrowed})).len);
+    results.clearRetainingCapacity();
+    try std.testing.expectEqual(4, (try Io.lines(&ctx, &.{filename})).len);
 }
