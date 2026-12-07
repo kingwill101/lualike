@@ -116,6 +116,10 @@ pub fn Library(comptime Core: type) type {
 
         fn discardOwnedFile(ctx: *Context, file: *Userdata) void {
             if (file.host_id) |id| {
+                // An unpublished handle has no Lua root. Keep it alive while
+                // the provider closes it, just as during the initial open.
+                file.open_pending = true;
+                defer file.open_pending = false;
                 // If dispatch fails, leave the device eligible for GC retirement.
                 _ = ctx.environment.service(.file_close, &.{.{ .integer = id }}) catch return;
                 file.closed = true;
@@ -992,7 +996,7 @@ test "host open survives provider collection and returns failed wrapper budgets"
     host.reply = .{ .integer = 7 };
     const file = (try Io.hostOpen(&ctx, "valid", "r")).userdata;
     try std.testing.expectEqual(@as(i64, 7), file.host_id.?);
-    try std.testing.expect(!file.opening);
+    try std.testing.expect(!file.open_pending);
     try env.collect(&.{.{ .userdata = host.nested.? }}, &.{});
     try std.testing.expectEqual(@as(i64, 7), env.takeRetiredFile());
 }
@@ -1001,8 +1005,10 @@ test "host files close exactly once if result or iterator setup fails" {
     const Vm = @import("../vm.zig");
     const Io = Library(Vm);
     const Provider = struct {
+        env: *Vm.Environment,
         opens: i64 = 0,
         closes: i64 = 0,
+        const wire = @import("../../testing/tripwire.zig").module(enum { close_dispatch }, error{OutOfMemory});
         fn call(raw: *anyopaque, op: Vm.Environment.Service, args: []const Vm.Constant) anyerror!Vm.Constant {
             const self: *@This() = @ptrCast(@alignCast(raw));
             switch (op) {
@@ -1011,6 +1017,9 @@ test "host files close exactly once if result or iterator setup fails" {
                     return .{ .integer = self.opens };
                 },
                 .file_close => {
+                    try self.env.collect(&.{}, &.{});
+                    try std.testing.expectEqual(0, self.env.takeRetiredFile());
+                    try wire.check(.close_dispatch);
                     self.closes += 1;
                     try std.testing.expectEqual(self.closes, args[0].integer);
                     return .{ .boolean = true };
@@ -1019,9 +1028,10 @@ test "host files close exactly once if result or iterator setup fails" {
             }
         }
     };
-    var host: Provider = .{};
-    var env: Vm.Environment = .{ .allocator = std.testing.allocator, .host = .{ .context = &host }, .service_call = Provider.call, .service_mask = std.math.maxInt(u32) };
+    var env: Vm.Environment = .{ .allocator = std.testing.allocator, .service_call = Provider.call, .service_mask = std.math.maxInt(u32) };
     defer env.deinit();
+    var host: Provider = .{ .env = &env };
+    env.host.context = &host;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var results: std.ArrayList(Vm.Constant) = .empty;
@@ -1040,4 +1050,16 @@ test "host files close exactly once if result or iterator setup fails" {
     try std.testing.expectEqual(host.opens, host.closes);
     try std.testing.expectEqual(0, results.items.len);
     for (env.userdatas.items) |file| try std.testing.expect(file.closed);
+
+    // If the provider could not close the device, GC must retire it once.
+    defer Provider.wire.reset();
+    Provider.wire.errorAlways(.close_dispatch, error.OutOfMemory);
+    stream_tripwire.errorAlways(.line_iterator, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, Io.lines(&ctx, &.{path}));
+    try Provider.wire.end(.reset);
+    try stream_tripwire.end(.reset);
+    try env.collect(&.{}, &.{});
+    try std.testing.expectEqual(2, env.takeRetiredFile());
+    try std.testing.expectEqual(0, env.takeRetiredFile());
+    try std.testing.expectEqual(1, host.closes);
 }

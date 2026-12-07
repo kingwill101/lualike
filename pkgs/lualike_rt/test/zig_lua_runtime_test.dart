@@ -333,12 +333,19 @@ void main() {
   });
 
   test(
-    'file iterators close at EOF and temporary files close at scope exit',
+    'file iterators close at EOF, break, and error, and scoped files close',
     () async {
       final lines = LineDevice();
+      final early = LineDevice();
+      final failed = LineDevice();
       final temp = RecordingDevice();
       final fs = FileSystemProvider(
-        ioDeviceFactory: (name, mode) async => name == 'lines' ? lines : temp,
+        ioDeviceFactory: (name, mode) async => switch (name) {
+          'lines' => lines,
+          'early' => early,
+          'failed' => failed,
+          _ => temp,
+        },
       );
       final lua = LuaLike(runtime: ZigLuaRuntime(filesystem: fs));
       addTearDown(lua.close);
@@ -346,12 +353,19 @@ void main() {
         await lua.execute('''
       local out = ""
       for line in io.lines("lines") do out = out .. line end
+      for line in io.lines("early") do break end
+      local ok, msg = pcall(function()
+        for line in io.lines("failed") do error("loop failed", 0) end
+      end)
+      assert(not ok and msg == "loop failed")
       do local f <close> = assert(io.tmpfile()); f:write("ok") end
       return out
     '''),
         utf8.encode('onetwo'),
       );
       expect(lines.closes, 1);
+      expect(early.closes, 1);
+      expect(failed.closes, 1);
       expect(temp.closes, 1);
       expect(temp.bytes, utf8.encode('ok'));
     },

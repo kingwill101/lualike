@@ -5,7 +5,8 @@ pub fn FileUserdata(comptime Table: type) type {
     return struct {
         file: ?std.Io.File,
         host_id: ?i64 = null,
-        opening: bool = false,
+        /// Root the unpublished handle until open or its rollback completes.
+        open_pending: bool = false,
         retired_next: ?*@This() = null,
         /// Owned C `FILE*` for files opened by the io library. Process streams
         /// leave this null until first use and are never closed by scripts.

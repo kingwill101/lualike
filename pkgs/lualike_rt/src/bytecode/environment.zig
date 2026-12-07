@@ -241,13 +241,13 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
 
         pub fn beginFileOpen(self: *Self) !*UserdataType {
             const file = try self.newFileUserdata(null);
-            file.opening = true;
+            file.open_pending = true;
             return file;
         }
 
         pub fn finishFileOpen(self: *Self, file: *UserdataType) void {
-            std.debug.assert(file.opening);
-            file.opening = false;
+            std.debug.assert(file.open_pending);
+            file.open_pending = false;
             if (file.stream != null or file.host_id != null) return;
             // Provider callbacks can allocate other files and run a collection.
             // Preserve generation order when returning this unused wrapper.
@@ -509,7 +509,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 for (self.cells.items[0..self.generations.get(.cell).old]) |cell| try marks.cell(cell);
             }
             for (self.userdatas.items) |file| {
-                if (file.opening) try marks.value(.{ .userdata = file });
+                if (file.open_pending) try marks.value(.{ .userdata = file });
             }
             for (extra_values) |value| try marks.value(value);
             var handles = self.host_handles.valueIterator();
