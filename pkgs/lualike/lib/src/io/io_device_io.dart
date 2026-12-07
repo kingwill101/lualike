@@ -714,81 +714,43 @@ class StdinDevice extends BaseIODevice {
     // No-op for stdin
   }
 
+  int? _pendingByte;
+
+  int _readByte() {
+    final pending = _pendingByte;
+    _pendingByte = null;
+    return pending ?? stdin.readByteSync();
+  }
+
   @override
   Future<ReadResult> read([String format = "l"]) async {
-    Logger.debugLazy(
-      () => 'Reading from stdin with format: $format',
-      category: 'IO',
-    );
     checkOpen();
     validateReadFormat(format);
-
     try {
-      if (format == "l" || format == "L") {
-        Logger.debugLazy(() => 'Reading line from stdin', category: 'IO');
-        final line = stdin.readLineSync(encoding: utf8);
-        if (line == null) {
-          Logger.debugLazy(
-            () => 'Read null line from stdin (EOF)',
-            category: 'IO',
-          );
-          return ReadResult(null);
-        }
-        final result = format == "L" ? "$line\n" : line;
-        Logger.debugLazy(
-          () => 'Read line from stdin: "$result"',
-          category: 'IO',
-        );
-        return ReadResult(result);
-      } else if (format == "a") {
-        // Read until EOF
-        Logger.debugLazy(
-          () => 'Reading all content from stdin until EOF',
-          category: 'IO',
-        );
-        final buffer = StringBuffer();
-        String? line;
-        int lineCount = 0;
-        while ((line = stdin.readLineSync(encoding: utf8)) != null) {
-          buffer.writeln(line);
-          lineCount++;
-        }
-        Logger.debugLazy(
-          () => 'Read $lineCount lines from stdin',
-          category: 'IO',
-        );
-        final result = buffer.toString();
-        Logger.debugLazy(
-          () => 'Read ${result.length} characters from stdin',
-          category: 'IO',
-        );
-        return ReadResult(result);
-      } else if (format == "n") {
-        Logger.debugLazy(() => 'Reading number from stdin', category: 'IO');
-        final line = await read("l");
-        if (!line.isSuccess || line.value == null) {
-          Logger.debugLazy(
-            () => 'Failed to read line for number from stdin',
-            category: 'IO',
-          );
-          return line;
-        }
-        final inputStr = (line.value as String).trim();
-        Logger.debugLazy(() => 'Parsing "$inputStr" as number', category: 'IO');
-
-        try {
-          final number = LuaNumberParser.parse(inputStr);
-          Logger.debugLazy(() => 'Parsed number: $number', category: 'IO');
-          return ReadResult(number);
-        } catch (e) {
-          Logger.debugLazy(
-            () => 'Failed to parse as number: $e',
-            category: 'IO',
-          );
-          return ReadResult(null);
-        }
-      } else {
-        throw LuaError("Unsupported format for stdin: $format");
+      final spec = normalizeReadFormat(format);
+      final count = int.tryParse(spec);
+      if (count == 0) return ReadResult(await isEOF() ? null : '');
+      final bytes = <int>[];
+      final line = spec == 'l' || spec == 'L' || spec == 'n';
+      while (count == null || bytes.length < count) {
+        final byte = _readByte();
+        if (byte == -1) break;
+        bytes.add(byte);
+        if (line && byte == 10) break;
+      }
+      if (bytes.isEmpty && spec != 'a' && spec != 'all')
+        return ReadResult(null);
+      if (count != null) return ReadResult(LuaString.fromBytes(bytes));
+      if (line && spec != 'L' && bytes.isNotEmpty && bytes.last == 10) {
+        bytes.removeLast();
+        if (bytes.isNotEmpty && bytes.last == 13) bytes.removeLast();
+      }
+      final text = utf8.decode(bytes);
+      if (spec != 'n') return ReadResult(text);
+      try {
+        return ReadResult(LuaNumberParser.parse(text.trim()));
+      } catch (_) {
+        return ReadResult(null);
       }
     } catch (e) {
       return ReadResult(null, e.toString());
@@ -817,11 +779,8 @@ class StdinDevice extends BaseIODevice {
 
   @override
   Future<bool> isEOF() async {
-    try {
-      return stdin.readLineSync() == null;
-    } catch (e) {
-      return true; // If we can't read, treat as EOF
-    }
+    _pendingByte ??= stdin.readByteSync();
+    return _pendingByte == -1;
   }
 }
 
