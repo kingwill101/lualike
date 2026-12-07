@@ -1,12 +1,14 @@
 //! OS library for the typed bytecode VM.
 //!
-//! Uses the C runtime the project already links against, matching the source
-//! runtime's approach without requiring a host `std.Io` implementation.
+//! Uses Zig process and filesystem APIs alongside native calendar and locale services.
 const std = @import("std");
+const shell_tripwire = @import("../../testing/tripwire.zig").module(enum { results }, error{OutOfMemory});
 const files = @import("files.zig");
 
 const c = struct {
-    extern fn system(command: [*:0]const u8) c_int;
+    // clearenv() may leave the process environment pointer null on Linux.
+    extern "c" var environ: ?[*:null]?[*:0]u8;
+    extern fn system(command: ?[*:0]const u8) c_int;
 };
 
 const locale_api = @cImport({
@@ -159,10 +161,53 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn execute(ctx: *Context, args: []const Value) anyerror![]const Value {
-            const command = try text(ctx, args, 0, "execute");
-            const command_z = try ctx.allocator.dupeZ(u8, command);
-            const status = c.system(command_z);
-            return one(ctx, .{ .integer = status });
+            const probe = args.len == 0 or args[0] == .nil;
+            const command = if (probe) "exit 0" else std.mem.sliceTo(try text(ctx, args, 0, "execute"), 0);
+            try shell_tripwire.check(.results);
+            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), 3);
+            var code: i64 = 0;
+            var reason: []const u8 = "exit";
+            if (@import("builtin").os.tag == .linux) {
+                var threaded: std.Io.Threaded = .init_single_threaded;
+                threaded.allocator = ctx.allocator;
+                if (c.environ) |entries| {
+                    threaded.environ.process_environ = .{ .block = .{ .slice = std.mem.span(entries) } };
+                    threaded.environ_initialized = false;
+                }
+                const io = threaded.io();
+                var child = std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", command } }) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    if (probe) return one(ctx, .{ .boolean = false });
+                    ctx.output.appendSliceAssumeCapacity(&.{ .nil, .{ .string = @errorName(err) }, .{ .integer = files.errorCode(err) } });
+                    return ctx.output.items;
+                };
+                defer child.kill(io);
+                switch (try child.wait(io)) {
+                    .exited => |status| code = status,
+                    .signal, .stopped => |sig| {
+                        reason = "signal";
+                        code = @intFromEnum(sig);
+                    },
+                    .unknown => return fail(ctx, "unknown shell termination status"),
+                }
+            } else {
+                if (probe) return one(ctx, .{ .boolean = c.system(null) != 0 });
+                const terminated = try ctx.allocator.dupeZ(u8, command);
+                defer ctx.allocator.free(terminated);
+                const status = c.system(terminated);
+                if (status == -1) return fail(ctx, "cannot execute shell");
+                if (@import("builtin").os.tag == .windows) {
+                    code = @as(u32, @bitCast(status));
+                } else if (status & 127 == 0) {
+                    code = status >> 8;
+                } else {
+                    reason = "signal";
+                    code = status & 127;
+                }
+            }
+            if (probe) return one(ctx, .{ .boolean = code == 0 });
+            ctx.output.appendSliceAssumeCapacity(&.{ if (code == 0) .{ .boolean = true } else .nil, .{ .string = reason }, .{ .integer = code } });
+            return ctx.output.items;
         }
 
         fn exit(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -245,6 +290,35 @@ pub fn Library(comptime Core: type) type {
             try table.set(.{ .string = "rename" }, .{ .native = rename });
             try table.set(.{ .string = "setlocale" }, .{ .native = setlocale });
             try env.registerModule("os", table);
+        }
+
+        test "os.execute reserves results before running a shell and reports its termination" {
+            const Vm = @import("../vm.zig");
+            var env: Vm.Environment = .{ .allocator = std.testing.allocator };
+            defer env.deinit();
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var output: std.ArrayList(Vm.Constant) = .empty;
+            defer output.deinit(env.heap());
+            var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &output };
+            shell_tripwire.errorAlways(.results, error.OutOfMemory);
+            defer shell_tripwire.reset();
+            try std.testing.expectError(error.OutOfMemory, execute(&ctx, &.{}));
+            try shell_tripwire.end(.reset);
+            try std.testing.expect((try execute(&ctx, &.{}))[0].boolean);
+            output.clearRetainingCapacity();
+            const result = try execute(&ctx, &.{.{ .string = "exit 7" }});
+            try std.testing.expectEqual(3, result.len);
+            try std.testing.expect(result[0] == .nil);
+            try std.testing.expectEqualStrings("exit", result[1].string);
+            try std.testing.expectEqual(7, result[2].integer);
+            if (@import("builtin").os.tag == .linux) {
+                output.clearRetainingCapacity();
+                const signal = try execute(&ctx, &.{.{ .string = "kill -TERM $$" }});
+                try std.testing.expect(signal[0] == .nil);
+                try std.testing.expectEqualStrings("signal", signal[1].string);
+                try std.testing.expectEqual(@intFromEnum(std.posix.SIG.TERM), signal[2].integer);
+            }
         }
 
         test "os.clock returns finite nonnegative process CPU timestamps" {
