@@ -3914,7 +3914,7 @@ test "suite locals.lua bytecode" {
         "test/fixtures/checked_in_locals.luac",
         "18ae6afd83f3380f38481735f5dc079f31ef2cd86e76f69e55be9f7f4b19fd33",
         .{ .suffix = "OK\n" },
-        &.{},
+        tracegc_dependencies,
     );
 }
 
@@ -3944,12 +3944,7 @@ test "suite cstack.lua bytecode" {
         "test/fixtures/checked_in_cstack.luac",
         "52ad964a0cf6161c58161d9dd0fcbec81bec949fb7ebd4ea1201c5c978df899c",
         .{ .suffix = "OK\n" },
-        &.{.{
-            .name = "tracegc",
-            .source_path = "../lualike/luascripts/test/tracegc.lua",
-            .chunk_path = "test/fixtures/checked_in_tracegc.luac",
-            .source_hash = "b064a642e2d5d22c2101ec4fe0a5d805ba633ca5b69470d20ec48b4ee5ca360b",
-        }},
+        tracegc_dependencies,
     );
 }
 
@@ -4242,6 +4237,13 @@ const PinnedModule = struct {
     chunk_path: []const u8,
     source_hash: []const u8,
 };
+
+const tracegc_dependencies: []const PinnedModule = &.{.{
+    .name = "tracegc",
+    .source_path = "../lualike/luascripts/test/tracegc.lua",
+    .chunk_path = "test/fixtures/checked_in_tracegc.luac",
+    .source_hash = "b064a642e2d5d22c2101ec4fe0a5d805ba633ca5b69470d20ec48b4ee5ca360b",
+}};
 
 const PinnedOutput = union(enum) { exact: []const u8, suffix: []const u8 };
 
