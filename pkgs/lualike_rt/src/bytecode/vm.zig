@@ -1494,7 +1494,7 @@ const Execution = struct {
                         else => switch (try self.metaUnary(frame, pc, a, "__unm", value)) {
                             .value => |result| registers[a] = result,
                             .suspended => continue,
-                            .none => registers[a] = switch (try arithmeticNumber(value)) {
+                            .none => registers[a] = switch (arithmeticNumber(value) catch return self.arithmeticTypeError(proto, pc, value, b)) {
                                 .integer => |n| .{ .integer = 0 -% n },
                                 .number => |n| .{ .number = -n },
                                 else => unreachable,
@@ -1849,7 +1849,7 @@ const Execution = struct {
     /// Start a metamethod call. Lua closures run as an ordinary VM frame so a
     /// yield inside them suspends the caller with its interrupted instruction
     /// intact; native callbacks stay synchronous and non-yieldable.
-    fn invokeOrPush(self: *Execution, frame: *Frame, base: usize, count: ?usize, method: Constant, args: []const Constant, pending: PendingOp) anyerror!MetaOutcome {
+    fn invokeOrPush(self: *Execution, frame: *Frame, base: usize, count: ?usize, name: []const u8, method: Constant, args: []const Constant, pending: PendingOp) anyerror!MetaOutcome {
         if (method == .function) {
             try pushFrame(self.env.heap(), self.stack, self.pool, method.function, args, base, count);
             const pushed = self.stack.items[self.stack.items.len - 1];
@@ -1857,37 +1857,51 @@ const Execution = struct {
             frame.pending_op = pending;
             return .suspended;
         }
+        if (method != .native and metamethod(self.env, method, "__call") == .nil)
+            return self.typeFailure("attempt to call a {s} value (metamethod '{s}')", .{ operandType(method), name[2..] });
         return .{ .value = try self.invokeOne(method, args) };
     }
 
     fn metaUnary(self: *Execution, frame: *Frame, pc: usize, dest: usize, name: []const u8, value: Constant) anyerror!MetaOutcome {
         const method = metamethod(self.env, value, name);
         if (method == .nil) return .none;
-        return self.invokeOrPush(frame, dest, 1, method, &.{ value, value }, .{ .unary = .{
+        return self.invokeOrPush(frame, dest, 1, name, method, &.{ value, value }, .{ .unary = .{
             .a = @intCast(dest),
             .pc = @intCast(pc),
         } });
     }
 
+    fn indexErrorAt(self: *Execution, proto: Prototype, pc: usize, object: Constant) anyerror {
+        const word = proto.code[pc];
+        const op = field(word, 0, 7);
+        const is_set = op >= opcode_set_tab_up and op <= opcode_set_field;
+        const slot = if (is_set) field(word, 7, 8) else field(word, 16, 8);
+        const name: CallName = if (op == opcode_get_tab_up or op == opcode_set_tab_up)
+            .{ .what = "upvalue", .name = if (slot < proto.upvalue_names.len) proto.upvalue_names[slot] else null }
+        else
+            registerName(proto, pc, slot, 0);
+        return self.namedOperandError("index", object, name);
+    }
+
     fn getIndexAt(self: *Execution, frame: *Frame, pc: usize, dest: usize, receiver: Constant, key: Constant) anyerror!?Constant {
         var object = receiver;
-        for (0..128) |_| {
+        for (0..128) |hop| {
             if (object == .table) {
                 const raw = object.table.get(key);
                 if (raw != .nil) return raw;
             }
             const meta = rawMetatable(self.env, object) orelse {
                 if (object == .table) return .nil;
-                return self.indexTypeError(object);
+                return if (hop == 0) self.indexErrorAt(frame.function.prototype.*, pc, object) else self.indexTypeError(object);
             };
             const method = meta.get(.{ .string = "__index" });
             if (method == .nil) {
                 if (object == .table) return .nil;
-                return self.indexTypeError(object);
+                return if (hop == 0) self.indexErrorAt(frame.function.prototype.*, pc, object) else self.indexTypeError(object);
             }
-            if (method != .table) {
+            if (method == .function or method == .native) {
                 const args = [_]Constant{ object, key };
-                switch (try self.invokeOrPush(frame, dest, 1, method, &args, .{ .index = .{
+                switch (try self.invokeOrPush(frame, dest, 1, "__index", method, &args, .{ .index = .{
                     .a = @intCast(dest),
                     .pc = @intCast(pc),
                 } })) {
@@ -1903,7 +1917,7 @@ const Execution = struct {
 
     fn setIndexAt(self: *Execution, frame: *Frame, pc: usize, receiver: Constant, key: Constant, value: Constant) anyerror!bool {
         var object = receiver;
-        for (0..128) |_| {
+        for (0..128) |hop| {
             if (object == .table and object.table.get(key) != .nil) {
                 try object.table.set(key, value);
                 return true;
@@ -1914,11 +1928,11 @@ const Execution = struct {
                     try object.table.set(key, value);
                     return true;
                 }
-                return self.indexTypeError(object);
+                return if (hop == 0) self.indexErrorAt(frame.function.prototype.*, pc, object) else self.indexTypeError(object);
             }
-            if (method != .table) {
+            if (method == .function or method == .native) {
                 const args = [_]Constant{ object, key, value };
-                switch (try self.invokeOrPush(frame, 0, 0, method, &args, .{ .newindex = .{ .pc = @intCast(pc) } })) {
+                switch (try self.invokeOrPush(frame, 0, 0, "__newindex", method, &args, .{ .newindex = .{ .pc = @intCast(pc) } })) {
                     .value => return true,
                     .suspended => return false,
                     .none => unreachable,
@@ -1981,7 +1995,7 @@ const Execution = struct {
             if (method == .nil) return self.typeFailure("attempt to concatenate a {s} value", .{operandType(if (isConcatPrimitive(left)) result else left)});
             const acc = a + count;
             frame.registers.items[acc] = result;
-            switch (try self.invokeOrPush(frame, acc, 1, method, &.{ left, result }, .{ .concat = .{
+            switch (try self.invokeOrPush(frame, acc, 1, "__concat", method, &.{ left, result }, .{ .concat = .{
                 .a = @intCast(a),
                 .count = @intCast(count),
                 .pc = @intCast(pc),
@@ -2056,7 +2070,7 @@ const Execution = struct {
         };
         const method = self.findBinaryMetamethod(name, left, right);
         if (method != .nil) {
-            switch (try self.invokeOrPush(frame, dest, 1, method, &.{ left, right }, .{ .binary = .{
+            switch (try self.invokeOrPush(frame, dest, 1, name, method, &.{ left, right }, .{ .binary = .{
                 .a = @intCast(dest),
                 .pc = @intCast(pc),
             } })) {
@@ -2070,6 +2084,21 @@ const Execution = struct {
         _ = try self.bitwiseOperand(frame, pc, register);
         if (right_register) |reg| _ = try self.bitwiseOperand(frame, pc, reg) else _ = try bitwiseInteger(original_right);
         return error.BitwiseTypeError;
+    }
+
+    fn namedOperandError(self: *Execution, operation: []const u8, value: Constant, name: CallName) anyerror {
+        if (name.name) |label| {
+            const message = std.fmt.allocPrint(self.allocator, "attempt to {s} a {s} value ({s} '{s}')", .{ operation, operandType(value), name.what, label }) catch |err| return err;
+            defer self.allocator.free(message);
+            self.env.setError(.{ .string = message }) catch |err| return err;
+            return error.LuaError;
+        }
+        return self.typeFailure("attempt to {s} a {s} value", .{ operation, operandType(value) });
+    }
+
+    fn arithmeticTypeError(self: *Execution, proto: Prototype, pc: usize, value: Constant, register: ?usize) anyerror {
+        const name = if (register) |slot| registerName(proto, pc, slot, 0) else CallName{};
+        return self.namedOperandError("perform arithmetic on", value, name);
     }
 
     fn arithmeticCompanion(self: *Execution, frame: *Frame, pc: usize, dest: usize) anyerror!?Constant {
@@ -2088,7 +2117,7 @@ const Execution = struct {
         const names = [_][]const u8{ "__add", "__sub", "__mul", "__mod", "__pow", "__div", "__idiv" };
         const method = self.findBinaryMetamethod(names[event - 6], left, right);
         if (method != .nil) {
-            switch (try self.invokeOrPush(frame, dest, 1, method, &.{ left, right }, .{ .binary = .{
+            switch (try self.invokeOrPush(frame, dest, 1, names[event - 6], method, &.{ left, right }, .{ .binary = .{
                 .a = @intCast(dest),
                 .pc = @intCast(pc),
             } })) {
@@ -2099,8 +2128,11 @@ const Execution = struct {
         }
         // Preserve numeric-string coercion after explicit metamethod lookup.
         const op: u32 = opcode_add + event - 6;
-        const l = try arithmeticNumber(left);
-        const r = try arithmeticNumber(right);
+        const first: ?usize = field(word, 7, 8);
+        const second: ?usize = if (kind == opcode_mm_bin) field(word, 16, 8) else null;
+        const swapped = field(word, 15, 1) != 0;
+        const l = arithmeticNumber(left) catch return self.arithmeticTypeError(proto.*, pc, left, if (swapped) second else first);
+        const r = arithmeticNumber(right) catch return self.arithmeticTypeError(proto.*, pc, right, if (swapped) first else second);
         return if (l == .integer and r == .integer and op != opcode_div and op != opcode_pow)
             .{ .integer = try integerArithmetic(op, l.integer, r.integer) }
         else
@@ -2125,7 +2157,7 @@ const Execution = struct {
             const method = self.findBinaryMetamethod("__eq", left, right);
             if (method == .nil) return false;
             const slot = try self.comparisonResultSlot(frame);
-            switch (try self.invokeOrPush(frame, slot, 1, method, &.{ left, right }, .{ .compare = .{
+            switch (try self.invokeOrPush(frame, slot, 1, "__eq", method, &.{ left, right }, .{ .compare = .{
                 .a = slot,
                 .pc = @intCast(pc),
                 .k = k,
@@ -2146,7 +2178,7 @@ const Execution = struct {
         const method = self.findBinaryMetamethod(name, l, r);
         if (method == .nil) return self.comparisonTypeError(l, r);
         const slot = try self.comparisonResultSlot(frame);
-        switch (try self.invokeOrPush(frame, slot, 1, method, &.{ l, r }, .{ .compare = .{
+        switch (try self.invokeOrPush(frame, slot, 1, name, method, &.{ l, r }, .{ .compare = .{
             .a = slot,
             .pc = @intCast(pc),
             .k = k,
@@ -2214,34 +2246,21 @@ const Execution = struct {
         return bitwiseInteger(value) catch |err| {
             if (err == error.BitwiseTypeError) return self.typeFailure("attempt to perform bitwise operation on a {s} value", .{operandType(value)});
             if (err != error.NotInteger) return err;
-            // Recover a direct field/global name from the current basic block.
-            // Stop at control-flow boundaries instead of inventing provenance.
             const proto = frame.function.prototype;
-            var reg = register;
-            var index = pc;
-            while (index != 0) {
-                index -= 1;
-                const word = proto.code[index];
-                const op = field(word, 0, 7);
-                if (op == opcode_jmp or op == opcode_call or op == opcode_tail_call or
-                    (op >= opcode_eq and op <= opcode_test_set)) break;
-                if (field(word, 7, 8) != reg) continue;
-                if (op == opcode_move) {
-                    reg = field(word, 16, 8);
-                    continue;
-                }
-                if (op == opcode_get_field or op == opcode_get_tab_up) {
-                    const key = proto.constants[field(word, 24, 8)];
-                    if (key == .string) {
-                        const message = try std.fmt.allocPrint(self.allocator, "number ({s} '{s}') has no integer representation", .{ if (op == opcode_get_field) "field" else "global", key.string });
-                        defer self.allocator.free(message);
-                        try self.env.setError(.{ .string = message });
-                        return error.LuaError;
-                    }
-                }
-                break;
-            }
-            return err;
+            const info = registerName(proto.*, pc, register, 0);
+            var scratch = std.heap.ArenaAllocator.init(self.allocator);
+            defer scratch.deinit();
+            const allocator = scratch.allocator();
+            const detail = if (info.name) |name|
+                try std.fmt.allocPrint(allocator, "number ({s} '{s}') has no integer representation", .{ info.what, name })
+            else
+                "number has no integer representation";
+            const message = if (proto.source_name != null and pc < proto.lines.len)
+                try std.fmt.allocPrint(allocator, "{s}:{d}: {s}", .{ try @import("../frontend/parser.zig").shortSource(allocator, proto.source_name.?), proto.lines[pc], detail })
+            else
+                detail;
+            try self.env.setError(.{ .string = message });
+            return error.LuaError;
         };
     }
 

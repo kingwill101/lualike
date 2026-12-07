@@ -146,6 +146,21 @@ void main() {
     final session = NativeLuaSession();
     addTearDown(session.close);
     for (final (expression, message) in [
+      ("({_ENV={}})._ENV.x + 1", "nil value (field 'x')"),
+      ("1 + ('_ENV').x", "nil value (field 'x')"),
+      ("setmetatable({}, {__add=34}) + 1", "number value (metamethod 'add')"),
+      ("setmetatable({}, {__lt={}}) < 1", "table value (metamethod 'lt')"),
+      ("missing_global.x", "nil value (global 'missing_global')"),
+      ("({x=2}).x.y", "number value (field 'x')"),
+      ("-math", "table value (global 'math')"),
+      (
+        "setmetatable({}, {__index='text'}).upper('ok') == 'OK' and error('delegated')",
+        "delegated",
+      ),
+      (
+        "(function() local a=2^100; return a<<2 end)()",
+        "number (local 'a') has no integer representation",
+      ),
       ('{} | 1', 'perform bitwise operation on a table value'),
       ('{} < 1', 'compare table with number'),
       ('{} <= {}', 'compare two table values'),
