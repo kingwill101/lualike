@@ -111,9 +111,16 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return try allocator.dupe(u8, value.string);
         }
 
+        fn checkStreamReply(self: *Self, reply: Value) !void {
+            if (reply == .string) {
+                try self.setError(reply);
+                return error.LuaError;
+            }
+        }
+
         pub fn writeOutput(self: *Self, bytes: []const u8) !void {
             if (self.provides(.stdout_write)) {
-                _ = try self.service(.stdout_write, &.{.{ .string = bytes }});
+                try self.checkStreamReply(try self.service(.stdout_write, &.{.{ .string = bytes }}));
             } else if (self.output) |sink| {
                 try sink.write(sink.context, bytes);
             } else {
@@ -123,8 +130,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
 
         pub fn writeErrorOutput(self: *Self, bytes: []const u8) !void {
             if (self.provides(.stderr_write)) {
-                _ = try self.service(.stderr_write, &.{.{ .string = bytes }});
-                if (self.provides(.stderr_flush)) _ = try self.service(.stderr_flush, &.{});
+                try self.checkStreamReply(try self.service(.stderr_write, &.{.{ .string = bytes }}));
+                if (self.provides(.stderr_flush)) try self.checkStreamReply(try self.service(.stderr_flush, &.{}));
             } else if (self.stderr) |sink| {
                 try sink.write(sink.context, bytes);
             } else if (self.output != null or self.provides(.stdout_write)) {

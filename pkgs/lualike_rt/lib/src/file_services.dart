@@ -49,19 +49,13 @@ final class FileServices {
       final value = result.value;
       return value is LuaString ? value.bytes : value;
     },
-    NativeHostService.fileWrite: (args) => _operation(() async {
-      final result = await _device(args).writeBytes(args[1] as Uint8List);
-      if (!result.success) throw StateError(result.error ?? 'write failed');
-      return true;
-    }),
+    NativeHostService.fileWrite: (args) =>
+        write(_devices[args.first], args[1] as Uint8List),
     NativeHostService.fileSeek: (args) => _operation(
       () =>
           _device(args).seek(SeekWhence.values[args[1] as int], args[2] as int),
     ),
-    NativeHostService.fileFlush: (args) => _operation(() async {
-      await _device(args).flush();
-      return true;
-    }),
+    NativeHostService.fileFlush: (args) => flush(_devices[args.first]),
     NativeHostService.fileBuffer: (args) =>
         setBuffering(_devices[args.first], args[1], args[2] as int?),
     NativeHostService.fileClose: (args) => _operation(() async {
@@ -69,6 +63,20 @@ final class FileServices {
       return true;
     }),
   };
+
+  static Future<Object> write(IODevice? device, Uint8List bytes) =>
+      _operation(() async {
+        if (device == null) throw StateError('closed file');
+        final result = await device.writeBytes(bytes);
+        if (!result.success) return result.error ?? 'write failed';
+        return true;
+      });
+
+  static Future<Object> flush(IODevice? device) => _operation(() async {
+    if (device == null) throw StateError('closed file');
+    await device.flush();
+    return true;
+  });
 
   static Future<Object> setBuffering(
     IODevice? device,

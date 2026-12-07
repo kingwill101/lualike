@@ -315,10 +315,14 @@ pub fn Library(comptime Core: type) type {
                 if (userdata.host_id) |id| {
                     const result = try ctx.environment.service(.file_write, &.{ .{ .integer = id }, .{ .string = bytes } });
                     if (result == .string) return fileError(ctx, result);
-                } else if ((ctx.environment.output != null or ctx.environment.provides(.stdout_write)) and userdata.closer == null and userdata.file.?.handle == std.Io.File.stdout().handle) {
+                } else if (userdata.closer == null and userdata.file.?.handle == std.Io.File.stdout().handle and ctx.environment.provides(.stdout_write)) {
+                    const result = try ctx.environment.service(.stdout_write, &.{.{ .string = bytes }});
+                    if (result == .string) return fileError(ctx, result);
+                } else if (ctx.environment.output != null and userdata.closer == null and userdata.file.?.handle == std.Io.File.stdout().handle) {
                     try ctx.environment.writeOutput(bytes);
                 } else if (ctx.environment.provides(.stderr_write) and userdata.closer == null and userdata.file.?.handle == std.Io.File.stderr().handle) {
-                    _ = try ctx.environment.service(.stderr_write, &.{.{ .string = bytes }});
+                    const result = try ctx.environment.service(.stderr_write, &.{.{ .string = bytes }});
+                    if (result == .string) return fileError(ctx, result);
                 } else if (ctx.environment.stderr != null and userdata.closer == null and userdata.file.?.handle == std.Io.File.stderr().handle) {
                     const sink = ctx.environment.stderr.?;
                     try sink.write(sink.context, bytes);
@@ -503,7 +507,8 @@ pub fn Library(comptime Core: type) type {
                 const op: ?@import("../host_services.zig").Service = if (userdata.file.?.handle == std.Io.File.stdout().handle) .stdout_flush else if (userdata.file.?.handle == std.Io.File.stderr().handle) .stderr_flush else null;
                 if (op) |service| {
                     if (ctx.environment.provides(service)) {
-                        _ = try ctx.environment.service(service, &.{});
+                        const result = try ctx.environment.service(service, &.{});
+                        if (result == .string) return fileError(ctx, result);
                         return one(ctx, .{ .boolean = true });
                     }
                 }

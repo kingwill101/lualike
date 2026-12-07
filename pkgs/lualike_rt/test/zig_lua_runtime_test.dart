@@ -21,6 +21,15 @@ class DelayedFiles extends FileManager {
   }
 }
 
+class RejectingStream extends RecordingDevice {
+  @override
+  Future<WriteResult> writeBytes(List<int> value) async =>
+      WriteResult(false, 'device write rejected');
+
+  @override
+  Future<void> flush() async => throw StateError('device flush rejected');
+}
+
 class RecordingDevice implements IODevice {
   final bytes = <int>[];
   final reads = <String>[];
@@ -457,25 +466,56 @@ void main() {
     expect(input.lines, isEmpty);
   });
 
-  test('explicit error output receives warnings and finalizer errors', () async {
-    final output = RecordingDevice();
-    final errors = RecordingDevice();
-    final lua = LuaLike(
-      runtime: ZigLuaRuntime(output: output, errorOutput: errors),
-    );
-    addTearDown(lua.close);
-    await lua.execute('''
+  test(
+    'explicit error output receives warnings and finalizer errors',
+    () async {
+      final output = RecordingDevice();
+      final errors = RecordingDevice();
+      final lua = LuaLike(
+        runtime: ZigLuaRuntime(output: output, errorOutput: errors),
+      );
+      addTearDown(lua.close);
+      await lua.execute('''
       print("normal")
       warn("@on")
       warn("explicit")
       do local t = setmetatable({}, {__gc=function() error("finalizer", 0) end}) end
     ''');
-    await lua.execute('collectgarbage("collect")');
-    expect(utf8.decode(output.bytes), 'normal\n');
-    expect(utf8.decode(errors.bytes), contains('Lua warning: explicit\n'));
-    expect(utf8.decode(errors.bytes), contains('error in __gc (finalizer)'));
-    expect(errors.flushes, 2);
-  });
+      await lua.execute('collectgarbage("collect")');
+      expect(utf8.decode(output.bytes), 'normal\n');
+      expect(utf8.decode(errors.bytes), contains('Lua warning: explicit\n'));
+      expect(utf8.decode(errors.bytes), contains('error in __gc (finalizer)'));
+      expect(errors.flushes, 2);
+    },
+  );
+
+  test(
+    'stream methods return device failures and print and warn raise them',
+    () async {
+      final stream = RejectingStream();
+      final lua = LuaLike(
+        runtime: ZigLuaRuntime(output: stream, errorOutput: stream),
+      );
+      addTearDown(lua.close);
+      expect(
+        await lua.execute('''
+      for _, f in ipairs({io.stdout, io.stderr}) do
+        local ok, msg, code = f:write("x")
+        assert(ok == nil and msg == "device write rejected" and code == 0)
+        ok, msg, code = f:flush()
+        assert(ok == nil and msg:find("device flush rejected") and code == 0)
+      end
+      warn("@on")
+      for _, fn in ipairs({print, warn}) do
+        local ok, msg = pcall(fn, "x")
+        assert(not ok and msg == "device write rejected")
+      end
+      return true
+    '''),
+        true,
+      );
+    },
+  );
 
   final restriction = throwsA(
     isA<ArgumentError>().having(

@@ -58,12 +58,14 @@ final class ZigLuaRuntime
         },
         if (errorOutput != null) ...{
           NativeHostService.stderrSeek: (args) => _seek(errorOutput, args),
-          NativeHostService.stderrWrite: (args) => _write(errorOutput, args),
-          NativeHostService.stderrFlush: (_) => errorOutput.flush(),
+          NativeHostService.stderrWrite: (args) =>
+              FileServices.write(errorOutput, args.single as Uint8List),
+          NativeHostService.stderrFlush: (_) => FileServices.flush(errorOutput),
         },
         if (output != null) ...{
-          NativeHostService.stdoutWrite: (args) => _write(output, args),
-          NativeHostService.stdoutFlush: (_) => output.flush(),
+          NativeHostService.stdoutWrite: (args) =>
+              FileServices.write(output, args.single as Uint8List),
+          NativeHostService.stdoutFlush: (_) => FileServices.flush(output),
         },
         if (input != null)
           NativeHostService.stdinBuffer: (args) =>
@@ -87,12 +89,6 @@ final class ZigLuaRuntime
             return _hostValue(result.value);
           },
       });
-  }
-
-  static Future<void> _write(IODevice device, List<Object?> args) async {
-    final result = await device.writeBytes(args.single as Uint8List);
-    if (!result.success)
-      throw StateError(result.error ?? 'stream write failed');
   }
 
   static Future<Object> _seek(IODevice device, List<Object?> args) async {
