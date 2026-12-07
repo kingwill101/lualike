@@ -1,5 +1,10 @@
 const std = @import("std");
 
+fn linkHostLibraries(module: *std.Build.Module) void {
+    module.linkSystemLibrary("libcrypto", .{});
+    module.linkSystemLibrary("icu-uc", .{});
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -15,6 +20,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    const host_source: std.Build.Module.CSourceFile = .{ .file = b.path("src/bytecode/stdlib/host.c") };
+    mod.addCSourceFile(host_source);
     const lib = b.addLibrary(.{
         .name = "lualike_rt",
         .root_module = mod,
@@ -30,6 +37,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    native_mod.addCSourceFile(host_source);
+    linkHostLibraries(native_mod);
     const native = b.addLibrary(.{
         .name = "lualike_rt_native",
         .linkage = .dynamic,
@@ -46,6 +55,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    test_mod.addCSourceFile(host_source);
+    linkHostLibraries(test_mod);
     const test_exe = b.addTest(.{
         .name = "lualike_rt-tests",
         .root_module = test_mod,
@@ -63,6 +74,19 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     runner_mod.linkLibrary(lib);
+    linkHostLibraries(runner_mod);
+    // The Dart hook passes an explicit target triple even for a native build.
+    // Zig then omits the default system paths, and pkg-config normally elides
+    // those paths from its -I/-L flags. Query the target packages directly.
+    const pkg_config = b.graph.environ_map.get("PKG_CONFIG") orelse "pkg-config";
+    for ([_][]const u8{ "libcrypto", "icu-uc" }) |package| {
+        const include_dir = std.mem.trimEnd(u8, b.run(&.{ pkg_config, "--variable=includedir", package }), "\r\n");
+        const lib_dir = std.mem.trimEnd(u8, b.run(&.{ pkg_config, "--variable=libdir", package }), "\r\n");
+        for ([_]*std.Build.Module{ mod, native_mod, test_mod }) |module|
+            module.addAfterIncludePath(.{ .cwd_relative = include_dir });
+        for ([_]*std.Build.Module{ runner_mod, native_mod, test_mod }) |module|
+            module.addLibraryPath(.{ .cwd_relative = lib_dir });
+    }
     const runner = b.addTest(.{
         .name = "lualike_rt-abi-tests",
         .root_module = runner_mod,

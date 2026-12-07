@@ -1091,7 +1091,7 @@ void main() {
   test('missing stdlib calls fail rather than entering source execution', () {
     final artifact = CompilePipeline(
       config: CompilePipelineConfig.luaBytecodeOptimized(),
-    ).compileSource('return xpcall()');
+    ).compileSource('return math.missing_function()');
     final session = NativeLuaSession();
     try {
       expect(

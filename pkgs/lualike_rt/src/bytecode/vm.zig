@@ -9,6 +9,9 @@ pub const max_chunk_bytes: usize = 16 * 1024 * 1024;
 pub const max_values = @import("limits.zig").max_values;
 /// Lua frames live on the heap; this is independent of host callback nesting.
 pub const max_call_frames: usize = 1024;
+/// Mirrors Lua's LUAI_MAXCCALLS: each nested coroutine resume consumes host
+/// stack, so the chain must be bounded with a catchable error.
+pub const max_resume_depth: usize = 200;
 const max_items: usize = 1_000_000;
 const max_saved_strings: usize = 262_144;
 const max_source_line: usize = std.math.maxInt(i32);
@@ -175,7 +178,16 @@ pub const Thread = struct {
     entry: Constant = .nil,
     state: ?*ExecutionState = null,
     resumer: ?*Thread = null,
-    pending: ?struct { site: Execution.CallSite, prefixes: usize } = null,
+    hook: ?Constant = null,
+    hook_mask: u8 = 0,
+    hook_count: usize = 0,
+    hook_countdown: usize = 0,
+    in_hook: bool = false,
+    pending: ?struct {
+        site: Execution.CallSite,
+        prefixes: usize,
+        handlers: [128]?Constant = [_]?Constant{null} ** 128,
+    } = null,
     last_error: ?Constant = null,
 
     pub fn deinit(self: *Thread, environment: *Environment) void {
@@ -188,6 +200,7 @@ pub const Thread = struct {
 
     pub fn trace(self: *Thread, collector: anytype) anyerror!void {
         try collector.value(self.entry);
+        if (self.hook) |hook| try collector.value(hook);
         if (self.last_error) |error_value| try collector.value(error_value);
         if (self.resumer) |parent| try collector.value(.{ .thread = parent });
         if (self.state) |state| {
@@ -209,6 +222,14 @@ pub const CoroutineClosed = error{CoroutineClosed};
 /// context.output, or context.allocator, never the native function's stack.
 pub const NativeFunction = *const fn (*NativeContext, []const Constant) anyerror![]const Constant;
 pub const CallName = struct { name: ?[]const u8 = null, what: []const u8 = "" };
+pub const DebugInfo = struct {
+    what: []const u8 = "",
+    name: ?[]const u8 = null,
+    namewhat: []const u8 = "",
+    currentline: i64 = -1,
+    linedefined: i64 = -1,
+    lastlinedefined: i64 = -1,
+};
 /// LIFO roots for values held by a native operation across Lua callbacks.
 pub const NativeRoots = struct {
     execution: *Execution,
@@ -278,6 +299,7 @@ pub const NativeContext = struct {
             .native_output = &state.native_output,
             .protected_output = &state.protected_output,
             .parent = self.execution,
+            .resume_depth = (self.execution orelse return error.CallbackRequiresVm).resume_depth,
             .native_depth = (self.execution orelse return error.CallbackRequiresVm).native_depth + 1,
             .scratch_heap = &state.scratch_heap,
         };
@@ -320,6 +342,10 @@ pub const NativeContext = struct {
                 "cannot resume dead coroutine"
             else
                 "cannot resume non-suspended coroutine" });
+            return error.LuaError;
+        }
+        if (caller.resume_depth >= max_resume_depth) {
+            try self.environment.setError(.{ .string = "C stack overflow" });
             return error.LuaError;
         }
         const env = self.environment;
@@ -377,6 +403,9 @@ pub const NativeContext = struct {
             bootstrap.upvalues[0] = cell;
             try pushFrame(env.heap(), &state.stack, &state.pool, bootstrap, args, 0, null);
             state.stack.items[0].owner = thread;
+            // The bootstrap trampoline is VM scaffolding, not user code.
+            state.stack.items[0].hook_suppressed = true;
+            state.stack.items[0].native_frame = true;
         }
         var execution: Execution = .{
             .allocator = state.scratch_arena.allocator(),
@@ -391,6 +420,7 @@ pub const NativeContext = struct {
             // A coroutine resume is a VM state transition, not another
             // synchronous native callback. Nested filters may legitimately
             // create hundreds of coroutine wrappers.
+            .resume_depth = caller.resume_depth + 1,
             .native_depth = caller.native_depth,
             .parent = caller,
             .scratch_heap = &state.scratch_heap,
@@ -406,9 +436,10 @@ pub const NativeContext = struct {
         var closed = false;
         if (thread.pending) |pending| {
             thread.pending = null;
-            const completion = execution.deliver(pending.site, pending.prefixes, args) catch |err|
+            const completion = execution.deliver(pending.site, pending.prefixes, args, pending.handlers[0..pending.prefixes]) catch |err|
                 (execution.callFailure(pending.site, pending.prefixes, err) catch |unhandled|
                     try execution.recover(unhandled));
+            execution.fireHook("return", null);
             completed = completion == .root;
         }
         while (!completed) {
@@ -468,10 +499,53 @@ pub const NativeContext = struct {
         return resolveCallName(stack[index - 1].function.prototype.*, frame.call_pc.?, frame.return_base);
     }
 
+    /// Debug introspection for a level or function value. Levels are 1-based
+    /// from the current top frame, matching Lua's debug.getinfo.
+    pub fn debugInfo(self: *NativeContext, target: Constant) anyerror!?DebugInfo {
+        const execution = self.execution orelse return error.DebugRequiresVm;
+        const stack = execution.stack.items;
+        switch (target) {
+            .function => |closure| return .{
+                .what = "Lua",
+                .linedefined = closure.prototype.line_defined,
+                .lastlinedefined = closure.prototype.last_line_defined,
+            },
+            .native => return .{ .what = "C" },
+            .integer, .number => {
+                const raw: i64 = switch (target) {
+                    .integer => |n| n,
+                    .number => |n| @import("../shared/base_operations.zig").integerFromFloat(n) catch return error.InvalidDebugLevel,
+                    else => unreachable,
+                };
+                if (raw < 0) return null;
+                if (raw == 0) return .{ .what = "C", .name = "getinfo", .namewhat = "global" };
+                const level: usize = @intCast(raw);
+                if (level > stack.len) return null;
+                const index = stack.len - level;
+                const frame = stack[index];
+                const proto = frame.function.prototype;
+                if (frame.native_frame)
+                    return .{ .what = "C", .name = "?", .namewhat = "C" };
+                const line_pc = if (index == stack.len - 1) frame.pc else if (frame.pc != 0) frame.pc - 1 else 0;
+                return .{
+                    .what = "Lua",
+                    .linedefined = proto.line_defined,
+                    .lastlinedefined = proto.last_line_defined,
+                    .currentline = if (line_pc < proto.lines.len) proto.lines[line_pc] else -1,
+                };
+            },
+            else => return error.InvalidDebugLevel,
+        }
+    }
+
     /// Invoke a callback for a native operation that consumes one Lua result.
     pub fn callOne(self: *NativeContext, callee: Constant, args: []const Constant) anyerror!Constant {
         const execution = self.execution orelse return error.CallbackRequiresVm;
         return execution.invokeOne(callee, args);
+    }
+    pub fn callAll(self: *NativeContext, callee: Constant, args: []const Constant, output: *std.ArrayList(Constant)) anyerror!void {
+        const execution = self.execution orelse return error.CallbackRequiresVm;
+        _ = try execution.invoke(callee, args, output);
     }
     pub fn getIndex(self: *NativeContext, receiver: Constant, key: Constant) anyerror!Constant {
         const execution = self.execution orelse return error.CallbackRequiresVm;
@@ -546,7 +620,9 @@ pub fn protectedCall(_: *NativeContext, _: []const Constant) anyerror![]const Co
     return error.ProtectedCallRequiresVm;
 }
 pub fn protectedCallWithHandler(_: *NativeContext, _: []const Constant) anyerror![]const Constant {
-    return error.ProtectedCallRequiresVm;
+    // Dispatch compares native function pointers. Keep this body distinct
+    // from protectedCall so optimized builds cannot fold the two together.
+    return error.ProtectedCallWithHandlerRequiresVm;
 }
 
 pub fn coroutineYield(_: *NativeContext, _: []const Constant) anyerror![]const Constant {
@@ -589,6 +665,7 @@ pub fn statefulIterator(ctx: *NativeContext, comptime next: NativeFunction, stat
 pub const Table = @import("table.zig").Table(Constant);
 pub const Environment = @import("environment.zig").Environment(Constant, Closure, Upvalue);
 const Frame = @import("frame.zig").Frame(Constant, Closure, Upvalue);
+const PendingOp = @import("frame.zig").PendingOp;
 
 pub const Closure = struct {
     prototype: *const Prototype,
@@ -634,6 +711,7 @@ pub const LocalVariable = struct {
     register: ?usize = null,
 };
 pub const Prototype = struct {
+    source_name: ?[]const u8 = null,
     code: []u32,
     constants: []Constant,
     max_stack: usize,
@@ -645,6 +723,11 @@ pub const Prototype = struct {
     children: []Prototype = &.{},
     local_variables: []LocalVariable = &.{},
     upvalue_names: []?[]const u8 = &.{},
+    /// Absolute source line per instruction, reconstructed from the chunk's
+    /// delta/absolute debug info. Empty when the chunk carried no debug info.
+    lines: []i32 = &.{},
+    line_defined: i32 = 0,
+    last_line_defined: i32 = 0,
 };
 
 /// Promote literals in a freshly parsed/compiled, mutable prototype tree.
@@ -748,8 +831,8 @@ const Reader = struct {
 
     fn prototype(self: *Reader, allocator: std.mem.Allocator, depth: usize) anyerror!Prototype {
         if (depth > 200) return error.ChunkLimitExceeded;
-        _ = try self.varint(max_source_line); // line defined
-        _ = try self.varint(max_source_line); // last line defined
+        const line_defined = try self.varint(max_source_line);
+        const last_line_defined = try self.varint(max_source_line);
         const parameters = try self.byte();
         const flags = try self.byte();
         const stack = try self.byte();
@@ -801,13 +884,40 @@ const Reader = struct {
         const prototypes = try allocator.alloc(Prototype, children);
         for (prototypes) |*child| child.* = try self.prototype(allocator, depth + 1);
 
-        _ = try self.string(); // source
-        try self.discardCount(1, code_count); // line deltas
+        const source_name = try self.string();
+        // Reconstruct absolute line numbers like Lua's luaG_getfuncline:
+        // signed byte deltas per instruction, reset by absolute checkpoints.
+        const delta_count = try self.varint(code_count);
+        if (delta_count > code_count) return error.InvalidPrototype;
+        try self.reserve(delta_count);
+        const line_deltas = try self.take(delta_count);
         const absolute_lines = try self.varint(code_count);
         if (absolute_lines > max_items) return error.ChunkLimitExceeded;
+        try self.reserve(absolute_lines * 8);
+        const lines = try allocator.alloc(i32, code_count);
+        var current_line: i64 = @intCast(line_defined);
+        var base_pc: i64 = -1;
+        var absolute_index: usize = 0;
+        var absolute_pc: usize = 0;
+        var absolute_line: i64 = 0;
         if (absolute_lines != 0) {
             try self.alignTo(4);
-            _ = try self.take(absolute_lines * 8);
+            absolute_pc = try self.fixed32();
+            absolute_line = @as(i32, @bitCast(try self.fixed32()));
+        }
+        for (0..code_count) |pc| {
+            if (absolute_index < absolute_lines and pc == absolute_pc) {
+                current_line = absolute_line;
+                base_pc = @intCast(pc);
+                absolute_index += 1;
+                if (absolute_index < absolute_lines) {
+                    absolute_pc = try self.fixed32();
+                    absolute_line = @as(i32, @bitCast(try self.fixed32()));
+                }
+            } else if (@as(i64, @intCast(pc)) > base_pc) {
+                current_line += if (pc < line_deltas.len) @as(i8, @bitCast(line_deltas[pc])) else 0;
+            }
+            lines[pc] = @intCast(current_line);
         }
         const locals = try self.varint(max_items);
         if (locals > max_items) return error.ChunkLimitExceeded;
@@ -837,7 +947,11 @@ const Reader = struct {
             .upvalues = descriptors,
             .children = prototypes,
             .local_variables = local_variables,
+            .source_name = source_name,
             .upvalue_names = upvalue_names,
+            .lines = lines,
+            .line_defined = @intCast(line_defined),
+            .last_line_defined = @intCast(last_line_defined),
         };
     }
 
@@ -935,6 +1049,10 @@ pub fn openLibraries(environment: *Environment) !void {
     _ = try environment.ownValue(.{ .string = "OutOfMemory" });
     if (environment.builtins_installed) return;
     try @import("stdlib/base.zig").Library(@This()).install(environment);
+    inline for (.{ "convert", "crypto", "logging" }, .{ @import("stdlib/convert.zig"), @import("stdlib/crypto.zig"), @import("stdlib/logging.zig") }) |name, library| {
+        try environment.registerModule(name, try @import("stdlib/extension.zig").module(environment, library, library.names));
+    }
+    try @import("stdlib/dart_string.zig").install(environment);
     try @import("stdlib/math.zig").Library(@This()).install(environment);
     try @import("stdlib/string.zig").Library(@This()).install(environment);
     try @import("stdlib/utf8.zig").Library(@This()).install(environment);
@@ -943,6 +1061,7 @@ pub fn openLibraries(environment: *Environment) !void {
     try @import("stdlib/io.zig").Library(@This()).install(environment);
     try @import("stdlib/os.zig").Library(@This()).install(environment);
     try @import("stdlib/coroutine.zig").Library(@This()).install(environment);
+    try @import("stdlib/package.zig").Library(@This()).install(environment);
     environment.builtins_installed = true;
 }
 
@@ -973,10 +1092,10 @@ pub fn rawMetatable(environment: *Environment, value: Constant) ?*Table {
 /// arena. Object results require `environment` and must be rooted by a host
 /// that keeps them across later collections (see Environment.external_roots).
 pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype, environment: ?*Environment) !?Constant {
-    return executePreparedBudget(allocator, prepared, environment, null, 0, null);
+    return executePreparedBudget(allocator, prepared, environment, null, 0, null, null);
 }
 
-fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototype, environment: ?*Environment, steps: ?*usize, native_depth: usize, parent: ?*Execution) anyerror!?Constant {
+fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototype, environment: ?*Environment, steps: ?*usize, native_depth: usize, parent: ?*Execution, output: ?*std.ArrayList(Constant)) anyerror!?Constant {
     const root_proto = prepared.root;
     var temporary: Environment = .{ .allocator = allocator };
     defer temporary.deinit();
@@ -1001,7 +1120,8 @@ fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototy
     const root = Closure{ .prototype = &root_proto, .upvalues = root_pointers[0..root_proto.upvalue_count] };
     // State cleanup closes frames before root capture storage is released.
     defer state.deinit(heap, env);
-    try pushFrame(heap, &state.stack, &state.pool, &root, &.{}, 0, 1);
+    try pushFrame(heap, &state.stack, &state.pool, &root, &.{}, 0, if (output == null) 1 else null);
+    state.stack.items[0].native_frame = parent != null;
     var execution: Execution = .{
         .allocator = if (parent) |caller| caller.allocator else state.scratch_arena.allocator(),
         .environment = environment,
@@ -1013,22 +1133,21 @@ fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototy
         .protected_output = &state.protected_output,
         .shared_steps = steps,
         .native_depth = native_depth,
+        .resume_depth = if (parent) |caller| caller.resume_depth else 0,
         .parent = parent,
         .scratch_heap = if (parent) |caller| caller.scratch_heap else &state.scratch_heap,
     };
     defer execution.native_roots.deinit(heap);
     defer execution.literal_strings.deinit(heap);
     while (true) {
-        const result = execution.run() catch |err| {
+        const result = execution.run() catch |err| result: {
             if (err == error.CoroutineClosed) return err;
             switch (try execution.recover(err)) {
                 .resumed => continue,
-                .root => |value| {
-                    const result = try rootResult(value, environment);
-                    return if (parent != null) result else escapeResult(allocator, result);
-                },
+                .root => |value| break :result try rootResult(value, environment),
             }
         };
+        if (output) |list| try list.appendSlice(heap, state.transfer.items);
         return if (parent != null) result else escapeResult(allocator, result);
     }
 }
@@ -1088,6 +1207,7 @@ const Execution = struct {
     steps: usize = 0,
     shared_steps: ?*usize = null,
     native_depth: usize = 0,
+    resume_depth: usize = 0,
     parent: ?*Execution = null,
     scratch_heap: *@import("heap.zig").Heap,
 
@@ -1135,7 +1255,36 @@ const Execution = struct {
         }
     }
 
+    /// Run a thread's debug hook. Hooks are ordinary Lua functions invoked on a
+    /// nested execution so a hook cannot corrupt the interrupted frame; they are
+    /// disabled while running to prevent recursion.
+    fn fireHook(self: *Execution, event: []const u8, line: ?i32) void {
+        const thread = self.env.current_thread orelse return;
+        if (thread.in_hook) return;
+        const hook = thread.hook orelse return;
+        const wanted = switch (event[0]) {
+            'c' => thread.hook_mask & 1 != 0,
+            'r' => thread.hook_mask & 2 != 0,
+            'l' => thread.hook_mask & 4 != 0,
+            else => false,
+        };
+        if (!wanted) return;
+        thread.in_hook = true;
+        defer thread.in_hook = false;
+        var args: [2]Constant = .{ .{ .string = event }, .nil };
+        var count: usize = 1;
+        if (line) |value| {
+            args[1] = .{ .integer = value };
+            count = 2;
+        }
+        _ = self.invokeOne(hook, args[0..count]) catch {};
+    }
+
     fn invokeOne(self: *Execution, callee: Constant, args: []const Constant) anyerror!Constant {
+        return self.invoke(callee, args, null);
+    }
+
+    fn invoke(self: *Execution, callee: Constant, args: []const Constant, output: ?*std.ArrayList(Constant)) anyerror!Constant {
         // Native callbacks re-enter synchronously; bound that host stack
         // separately from the VM's non-recursive Lua call-frame limit.
         if (self.native_depth >= 16) return error.CallDepthExceeded;
@@ -1150,8 +1299,9 @@ const Execution = struct {
             const r: u32 = @intCast(i);
             code[i] = opcode_load_k | (r << 7) | (r << 15);
         }
-        code[values.len] = opcode_call | (@as(u32, @intCast(values.len)) << 16) | (2 << 24);
-        code[values.len + 1] = opcode_return1 | (2 << 16);
+        code[values.len] = opcode_call | (@as(u32, @intCast(values.len)) << 16);
+        if (output == null) code[values.len] |= 2 << 24;
+        code[values.len + 1] = if (output == null) opcode_return1 | (2 << 16) else opcode_return;
         const prototype: Prototype = .{
             .code = code,
             .constants = values,
@@ -1161,7 +1311,7 @@ const Execution = struct {
             .upvalue_count = 0,
             .child_count = 0,
         };
-        return (try executePreparedBudget(self.allocator, try prepare(self.allocator, prototype), self.env, self.shared_steps orelse &self.steps, self.native_depth + 1, self)) orelse .nil;
+        return (try executePreparedBudget(self.allocator, try prepare(self.allocator, prototype), self.env, self.shared_steps orelse &self.steps, self.native_depth + 1, self, output)) orelse .nil;
     }
 
     fn run(self: *Execution) anyerror!?Constant {
@@ -1183,6 +1333,15 @@ const Execution = struct {
             const registers = frame.registers.items;
             var pc = frame.pc;
             if (pc >= proto.code.len) return error.MissingReturn;
+            if (proto.lines.len != 0 and !frame.hook_suppressed) {
+                if (env.current_thread) |thread| if (thread.hook != null and !thread.in_hook) {
+                    const line = proto.lines[pc];
+                    if (frame.last_line != line) {
+                        frame.last_line = line;
+                        self.fireHook("line", line);
+                    }
+                };
+            }
             const previous_top = frame.open_top;
             frame.open_top = null;
             const steps = self.shared_steps orelse &self.steps;
@@ -1305,22 +1464,29 @@ const Execution = struct {
                 opcode_bnot => {
                     const value = try readRegister(registers, b);
                     const integer: ?i64 = bitwiseInteger(value) catch null;
-                    registers[a] = if (integer) |n| .{ .integer = ~n } else (try self.binaryMetamethod("__bnot", value, value)) orelse
-                        .{ .integer = ~try self.bitwiseOperand(frame, pc, b) };
+                    if (integer) |n| {
+                        registers[a] = .{ .integer = ~n };
+                    } else switch (try self.metaUnary(frame, pc, a, "__bnot", value)) {
+                        .value => |result| registers[a] = result,
+                        .suspended => continue,
+                        .none => registers[a] = .{ .integer = ~try self.bitwiseOperand(frame, pc, b) },
+                    }
                 },
                 opcode_unm => {
                     const value = try readRegister(registers, b);
-                    const result: Constant = switch (value) {
-                        .integer => |n| .{ .integer = 0 -% n },
-                        .number => |n| .{ .number = -n },
-                        else => (try self.binaryMetamethod("__unm", value, value)) orelse
-                            switch (try arithmeticNumber(value)) {
+                    switch (value) {
+                        .integer => |n| registers[a] = .{ .integer = 0 -% n },
+                        .number => |n| registers[a] = .{ .number = -n },
+                        else => switch (try self.metaUnary(frame, pc, a, "__unm", value)) {
+                            .value => |result| registers[a] = result,
+                            .suspended => continue,
+                            .none => registers[a] = switch (try arithmeticNumber(value)) {
                                 .integer => |n| .{ .integer = 0 -% n },
                                 .number => |n| .{ .number = -n },
                                 else => unreachable,
                             },
-                    };
-                    registers[a] = result;
+                        },
+                    }
                 },
                 opcode_new_table => {
                     registers[a] = .{ .table = try env.newTable() };
@@ -1333,9 +1499,15 @@ const Execution = struct {
                         opcode_get_i => .{ .integer = @intCast(c) },
                         else => proto.constants[c],
                     };
-                    const value = try env.ownValue(try self.getIndex(receiver, key));
-                    if (op == opcode_self) registers[a + 1] = receiver;
-                    registers[a] = value;
+                    if (op == opcode_self) {
+                        try frame.ensureRegisters(heap, a + 2);
+                        frame.registers.items[a + 1] = receiver;
+                    }
+                    const maybe = try self.getIndexAt(frame, pc, a, receiver, key);
+                    if (maybe) |value| {
+                        try frame.ensureRegisters(heap, a + 1);
+                        frame.registers.items[a] = try env.ownValue(value);
+                    } else continue;
                 },
                 opcode_set_table, opcode_set_i, opcode_set_field => {
                     const receiver = try readRegister(registers, a);
@@ -1345,7 +1517,7 @@ const Execution = struct {
                         else => proto.constants[b],
                     };
                     const value = if (k) try self.literal(proto, c) else try readRegister(registers, c);
-                    try self.setIndex(receiver, key, value);
+                    if (!try self.setIndexAt(frame, pc, receiver, key, value)) continue;
                 },
                 opcode_set_list => {
                     const table = try requireTable(try readRegister(registers, a));
@@ -1361,30 +1533,45 @@ const Execution = struct {
                 },
                 opcode_len => {
                     const value = try readRegister(registers, b);
-                    const result = try self.length(value);
-                    registers[a] = result;
+                    const maybe = try self.lengthAt(frame, pc, a, value);
+                    if (maybe) |result| {
+                        try frame.ensureRegisters(heap, a + 1);
+                        frame.registers.items[a] = result;
+                    } else continue;
                 },
                 opcode_concat => {
-                    const result = try self.concat(registers[a .. a + b]);
-                    registers[a] = try env.ownValue(result);
+                    const maybe = try self.concatAt(frame, pc, a, b);
+                    if (maybe) |result| {
+                        try frame.ensureRegisters(heap, a + 1);
+                        frame.registers.items[a] = try env.ownValue(result);
+                    } else continue;
                 },
                 opcode_get_tab_up => {
                     const receiver = try frame.function.upvalues[b].get();
-                    registers[a] = try env.ownValue(try self.getIndex(receiver, proto.constants[c]));
+                    const maybe = try self.getIndexAt(frame, pc, a, receiver, proto.constants[c]);
+                    if (maybe) |value| {
+                        try frame.ensureRegisters(heap, a + 1);
+                        frame.registers.items[a] = try env.ownValue(value);
+                    } else continue;
                 },
                 opcode_set_tab_up => {
                     const receiver = try frame.function.upvalues[a].get();
                     const value = if (k) try self.literal(proto, c) else try readRegister(registers, c);
-                    try self.setIndex(receiver, proto.constants[b], value);
+                    if (!try self.setIndexAt(frame, pc, receiver, proto.constants[b], value)) continue;
                 },
                 opcode_jmp => {
                     frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len);
                     continue;
                 },
                 opcode_eq...opcode_ge_i, opcode_test, opcode_test_set => {
-                    const condition = if (op == opcode_test or op == opcode_test_set)
-                        truthy(try readRegister(registers, if (op == opcode_test) a else b))
-                    else blk: {
+                    if (op == opcode_test or op == opcode_test_set) {
+                        const condition = truthy(try readRegister(registers, if (op == opcode_test) a else b));
+                        if (condition != k) {
+                            pc += 1;
+                        } else if (op == opcode_test_set) {
+                            registers[a] = try readRegister(registers, b);
+                        }
+                    } else {
                         const left = try readRegister(registers, a);
                         const right: Constant = if (op == opcode_eq_k)
                             proto.constants[b]
@@ -1392,12 +1579,10 @@ const Execution = struct {
                             (if (c != 0) .{ .number = @floatFromInt(@as(i64, @intCast(b)) - 127) } else .{ .integer = @as(i64, @intCast(b)) - 127 })
                         else
                             try readRegister(registers, b);
-                        break :blk try self.compare(op, left, right);
-                    };
-                    if (condition != k) {
-                        pc += 1;
-                    } else if (op == opcode_test_set) {
-                        registers[a] = try readRegister(registers, b);
+                        const maybe = try self.compareAt(frame, pc, op, k, left, right);
+                        if (maybe) |condition| {
+                            if (condition != k) pc += 1;
+                        } else continue;
                     }
                 },
                 opcode_for_prep => {
@@ -1463,12 +1648,14 @@ const Execution = struct {
                     if (b >= registers.len) return error.InvalidRegister;
                     const immediate = @as(i32, @intCast(c)) - 127;
                     const value = try readRegister(registers, b);
-                    const result: Constant = switch (value) {
-                        .integer => |v| .{ .integer = v +% immediate },
-                        .number => |v| .{ .number = v + @as(f64, @floatFromInt(immediate)) },
-                        else => try self.arithmeticCompanion(frame, pc),
-                    };
-                    registers[a] = result;
+                    switch (value) {
+                        .integer => |v| registers[a] = .{ .integer = v +% immediate },
+                        .number => |v| registers[a] = .{ .number = v + @as(f64, @floatFromInt(immediate)) },
+                        else => {
+                            const maybe = try self.arithmeticCompanion(frame, pc, a);
+                            if (maybe) |result| registers[a] = result else continue;
+                        },
+                    }
                     pc += 1; // validated numeric MMBINI companion
                 },
                 opcode_shl_i, opcode_shr_i => {
@@ -1482,7 +1669,8 @@ const Execution = struct {
                         else
                             bitwise(opcode_shr, n, immediate) };
                     } else {
-                        registers[a] = try self.bitwiseCompanion(frame, pc, b, null);
+                        const maybe = try self.bitwiseCompanion(frame, pc, a, b, null);
+                        if (maybe) |result| registers[a] = result else continue;
                     }
                     pc += 1;
                 },
@@ -1499,15 +1687,17 @@ const Execution = struct {
                     const left = try readRegister(registers, b);
                     // Division and power always return floats, even for two integers.
                     // Read both operands before writing: A may alias B or C.
-                    const result: Constant = if (left == .integer and rhs == .integer and
+                    if (left == .integer and rhs == .integer and
                         op != opcode_div and op != opcode_div_k and
                         op != opcode_pow and op != opcode_pow_k)
-                        .{ .integer = try integerArithmetic(op, left.integer, rhs.integer) }
-                    else if ((left == .integer or left == .number) and (rhs == .integer or rhs == .number))
-                        .{ .number = floatArithmetic(op, try numericFloat(left), try numericFloat(rhs)) }
-                    else
-                        try self.arithmeticCompanion(frame, pc);
-                    registers[a] = result;
+                    {
+                        registers[a] = .{ .integer = try integerArithmetic(op, left.integer, rhs.integer) };
+                    } else if ((left == .integer or left == .number) and (rhs == .integer or rhs == .number)) {
+                        registers[a] = .{ .number = floatArithmetic(op, try numericFloat(left), try numericFloat(rhs)) };
+                    } else {
+                        const maybe = try self.arithmeticCompanion(frame, pc, a);
+                        if (maybe) |result| registers[a] = result else continue;
+                    }
                     pc += 1; // validated numeric MMBIN or MMBINK companion
                 },
                 opcode_band_k...opcode_bxor_k, opcode_band...opcode_shr => {
@@ -1515,10 +1705,12 @@ const Execution = struct {
                     const right_value = if (op <= opcode_bxor_k) proto.constants[c] else try readRegister(registers, c);
                     const left: ?i64 = bitwiseInteger(left_value) catch null;
                     const right: ?i64 = bitwiseInteger(right_value) catch null;
-                    registers[a] = if (left != null and right != null)
-                        .{ .integer = bitwise(op, left.?, right.?) }
-                    else
-                        try self.bitwiseCompanion(frame, pc, b, if (op <= opcode_bxor_k) null else c);
+                    if (left != null and right != null) {
+                        registers[a] = .{ .integer = bitwise(op, left.?, right.?) };
+                    } else {
+                        const maybe = try self.bitwiseCompanion(frame, pc, a, b, if (op <= opcode_bxor_k) null else c);
+                        if (maybe) |result| registers[a] = result else continue;
+                    }
                     pc += 1;
                 },
                 opcode_return, opcode_return0, opcode_return1 => {
@@ -1606,7 +1798,203 @@ const Execution = struct {
         return null;
     }
 
-    fn bitwiseCompanion(self: *Execution, frame: *Frame, pc: usize, register: usize, right_register: ?usize) anyerror!Constant {
+    const MetaOutcome = union(enum) { value: Constant, none, suspended };
+
+    fn findBinaryMetamethod(self: *Execution, name: []const u8, left: Constant, right: Constant) Constant {
+        for ([_]Constant{ left, right }) |operand| {
+            const method = metamethod(self.env, operand, name);
+            if (method != .nil) return method;
+        }
+        return .nil;
+    }
+
+    /// Start a metamethod call. Lua closures run as an ordinary VM frame so a
+    /// yield inside them suspends the caller with its interrupted instruction
+    /// intact; native callbacks stay synchronous and non-yieldable.
+    fn invokeOrPush(self: *Execution, frame: *Frame, base: usize, count: ?usize, method: Constant, args: []const Constant, pending: PendingOp) anyerror!MetaOutcome {
+        if (method == .function) {
+            try pushFrame(self.env.heap(), self.stack, self.pool, method.function, args, base, count);
+            const pushed = self.stack.items[self.stack.items.len - 1];
+            pushed.owner = frame.owner;
+            frame.pending_op = pending;
+            return .suspended;
+        }
+        return .{ .value = try self.invokeOne(method, args) };
+    }
+
+    fn metaUnary(self: *Execution, frame: *Frame, pc: usize, dest: usize, name: []const u8, value: Constant) anyerror!MetaOutcome {
+        const method = metamethod(self.env, value, name);
+        if (method == .nil) return .none;
+        return self.invokeOrPush(frame, dest, 1, method, &.{ value, value }, .{ .unary = .{
+            .a = @intCast(dest),
+            .pc = @intCast(pc),
+        } });
+    }
+
+    fn getIndexAt(self: *Execution, frame: *Frame, pc: usize, dest: usize, receiver: Constant, key: Constant) anyerror!?Constant {
+        var object = receiver;
+        for (0..128) |_| {
+            if (object == .table) {
+                const raw = object.table.get(key);
+                if (raw != .nil) return raw;
+            }
+            const meta = rawMetatable(self.env, object) orelse {
+                if (object == .table) return .nil;
+                return error.TableTypeError;
+            };
+            const method = meta.get(.{ .string = "__index" });
+            if (method == .nil) {
+                if (object == .table) return .nil;
+                return error.TableTypeError;
+            }
+            if (method != .table) {
+                const args = [_]Constant{ object, key };
+                switch (try self.invokeOrPush(frame, dest, 1, method, &args, .{ .index = .{
+                    .a = @intCast(dest),
+                    .pc = @intCast(pc),
+                } })) {
+                    .value => |value| return value,
+                    .suspended => return null,
+                    .none => unreachable,
+                }
+            }
+            object = method;
+        }
+        return error.IndexChainLimit;
+    }
+
+    fn setIndexAt(self: *Execution, frame: *Frame, pc: usize, receiver: Constant, key: Constant, value: Constant) anyerror!bool {
+        var object = receiver;
+        for (0..128) |_| {
+            if (object == .table and object.table.get(key) != .nil) {
+                try object.table.set(key, value);
+                return true;
+            }
+            const method = metamethod(self.env, object, "__newindex");
+            if (method == .nil) {
+                if (object == .table) {
+                    try object.table.set(key, value);
+                    return true;
+                }
+                return error.TableTypeError;
+            }
+            if (method != .table) {
+                const args = [_]Constant{ object, key, value };
+                switch (try self.invokeOrPush(frame, 0, 0, method, &args, .{ .newindex = .{ .pc = @intCast(pc) } })) {
+                    .value => return true,
+                    .suspended => return false,
+                    .none => unreachable,
+                }
+            }
+            object = method;
+        }
+        return error.NewIndexChainLimit;
+    }
+
+    fn lengthAt(self: *Execution, frame: *Frame, pc: usize, dest: usize, value: Constant) anyerror!?Constant {
+        if (value == .string) return .{ .integer = @intCast(value.string.len) };
+        switch (try self.metaUnary(frame, pc, dest, "__len", value)) {
+            .value => |result| return result,
+            .suspended => return null,
+            .none => {},
+        }
+        return switch (value) {
+            .table => |table| .{ .integer = table.length() },
+            else => error.LengthTypeError,
+        };
+    }
+
+    fn isConcatPrimitive(value: Constant) bool {
+        return value == .string or value == .integer or value == .number;
+    }
+
+    fn concatAt(self: *Execution, frame: *Frame, pc: usize, a: usize, count: usize) anyerror!?Constant {
+        if (count == 0) return error.UninitializedRegister;
+        const last = frame.registers.items[a + count - 1] orelse return error.UninitializedRegister;
+        try frame.ensureRegisters(self.env.heap(), a + count + 1);
+        return self.concatContinue(frame, pc, a, count, count - 1, last);
+    }
+
+    /// Resume a possibly-yielding concat chain. Returns null after pushing the
+    /// next `__concat` frame; the caller keeps waiting on that frame.
+    fn concatContinue(self: *Execution, frame: *Frame, pc: usize, a: usize, count: usize, start_index: usize, initial: Constant) anyerror!?Constant {
+        var result = initial;
+        var index = start_index;
+        while (index != 0) {
+            index -= 1;
+            const registers = frame.registers.items;
+            const left = registers[a + index] orelse return error.UninitializedRegister;
+            if (isConcatPrimitive(left) and isConcatPrimitive(result)) {
+                var start = index;
+                while (start > 0) {
+                    const preceding = registers[a + start - 1] orelse return error.UninitializedRegister;
+                    if (!isConcatPrimitive(preceding)) break;
+                    start -= 1;
+                }
+                var operands: [255]?Constant = undefined;
+                const run_length = index - start + 1;
+                @memcpy(operands[0..run_length], registers[a + start .. a + index + 1]);
+                operands[run_length] = result;
+                result = try concatenate(self.allocator, operands[0 .. run_length + 1], &self.string_budget);
+                index = start;
+                continue;
+            }
+            const method = self.findBinaryMetamethod("__concat", left, result);
+            if (method == .nil) return error.ConcatTypeError;
+            const acc = a + count;
+            frame.registers.items[acc] = result;
+            switch (try self.invokeOrPush(frame, acc, 1, method, &.{ left, result }, .{ .concat = .{
+                .a = @intCast(a),
+                .count = @intCast(count),
+                .pc = @intCast(pc),
+                .index = @intCast(index),
+                .acc = @intCast(acc),
+            } })) {
+                .value => |value| {
+                    result = value;
+                    continue;
+                },
+                .suspended => return null,
+                .none => unreachable,
+            }
+        }
+        return result;
+    }
+
+    /// Finish the instruction that was waiting on a metamethod frame. The
+    /// callee results are already in the caller's registers.
+    fn finishPendingOp(self: *Execution, frame: *Frame) anyerror!void {
+        const pending = frame.pending_op orelse return;
+        frame.pending_op = null;
+        switch (pending) {
+            .unary => |op| frame.pc = @as(usize, op.pc) + 1,
+            .binary => |op| frame.pc = @as(usize, op.pc) + 2,
+            .compare => |op| {
+                const raw = try readRegister(frame.registers.items, op.a);
+                const condition = if (op.negate) !truthy(raw) else truthy(raw);
+                frame.registers.items[op.a] = .nil;
+                frame.pc = @as(usize, op.pc) + 1 + @as(usize, @intFromBool(condition != op.k));
+            },
+            .index => |op| {
+                const value = try readRegister(frame.registers.items, op.a);
+                try frame.ensureRegisters(self.env.heap(), @as(usize, op.a) + 1);
+                frame.registers.items[op.a] = try self.env.ownValue(value);
+                frame.pc = @as(usize, op.pc) + 1;
+            },
+            .newindex => |op| frame.pc = @as(usize, op.pc) + 1,
+            .concat => |op| {
+                const value = try readRegister(frame.registers.items, op.acc);
+                const result = try self.concatContinue(frame, op.pc, op.a, op.count, op.index, value);
+                if (result) |final| {
+                    try frame.ensureRegisters(self.env.heap(), @as(usize, op.a) + 1);
+                    frame.registers.items[op.a] = try self.env.ownValue(final);
+                    frame.pc = @as(usize, op.pc) + 1;
+                }
+            },
+        }
+    }
+
+    fn bitwiseCompanion(self: *Execution, frame: *Frame, pc: usize, dest: usize, register: usize, right_register: ?usize) anyerror!?Constant {
         const proto = frame.function.prototype;
         const word = proto.code[pc + 1]; // Validated together with the operation.
         const kind = field(word, 0, 7);
@@ -1628,7 +2016,17 @@ const Execution = struct {
             17 => "__shr",
             else => unreachable,
         };
-        if (try self.binaryMetamethod(name, left, right)) |result| return result;
+        const method = self.findBinaryMetamethod(name, left, right);
+        if (method != .nil) {
+            switch (try self.invokeOrPush(frame, dest, 1, method, &.{ left, right }, .{ .binary = .{
+                .a = @intCast(dest),
+                .pc = @intCast(pc),
+            } })) {
+                .value => |result| return result,
+                .suspended => return null,
+                .none => unreachable,
+            }
+        }
         // Preserve precise conversion errors (and register provenance) when no
         // metamethod is installed. Numeric strings are not a built-in shortcut.
         _ = try self.bitwiseOperand(frame, pc, register);
@@ -1636,7 +2034,7 @@ const Execution = struct {
         return error.BitwiseTypeError;
     }
 
-    fn arithmeticCompanion(self: *Execution, frame: *Frame, pc: usize) anyerror!Constant {
+    fn arithmeticCompanion(self: *Execution, frame: *Frame, pc: usize, dest: usize) anyerror!?Constant {
         const proto = frame.function.prototype;
         const word = proto.code[pc + 1];
         const kind = field(word, 0, 7);
@@ -1650,7 +2048,17 @@ const Execution = struct {
         };
         if (field(word, 15, 1) != 0) std.mem.swap(Constant, &left, &right);
         const names = [_][]const u8{ "__add", "__sub", "__mul", "__mod", "__pow", "__div", "__idiv" };
-        if (try self.binaryMetamethod(names[event - 6], left, right)) |result| return result;
+        const method = self.findBinaryMetamethod(names[event - 6], left, right);
+        if (method != .nil) {
+            switch (try self.invokeOrPush(frame, dest, 1, method, &.{ left, right }, .{ .binary = .{
+                .a = @intCast(dest),
+                .pc = @intCast(pc),
+            } })) {
+                .value => |result| return result,
+                .suspended => return null,
+                .none => unreachable,
+            }
+        }
         // Preserve numeric-string coercion after explicit metamethod lookup.
         const op: u32 = opcode_add + event - 6;
         const l = try arithmeticNumber(left);
@@ -1659,6 +2067,70 @@ const Execution = struct {
             .{ .integer = try integerArithmetic(op, l.integer, r.integer) }
         else
             .{ .number = floatArithmetic(op, try numericFloat(l), try numericFloat(r)) };
+    }
+
+    /// Comparisons do not store their result in a register (the following
+    /// JMP/LFALSESKIP consumes it), so deliver the metamethod result to a
+    /// spare slot after the frame's live registers instead of clobbering an
+    /// operand.
+    fn comparisonResultSlot(self: *Execution, frame: *Frame) !u16 {
+        const index = frame.registers.items.len;
+        try frame.ensureRegisters(self.env.heap(), index + 1);
+        return @intCast(index);
+    }
+
+    fn compareAt(self: *Execution, frame: *Frame, pc: usize, op: u32, k: bool, left: Constant, right: Constant) anyerror!?bool {
+        if (op == opcode_eq or op == opcode_eq_k or op == opcode_eq_i) {
+            if (try comparison(op, left, right)) return true;
+            if (op != opcode_eq or std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            if (left != .table and left != .userdata) return false;
+            const method = self.findBinaryMetamethod("__eq", left, right);
+            if (method == .nil) return false;
+            const slot = try self.comparisonResultSlot(frame);
+            switch (try self.invokeOrPush(frame, slot, 1, method, &.{ left, right }, .{ .compare = .{
+                .a = slot,
+                .pc = @intCast(pc),
+                .k = k,
+                .negate = false,
+            } })) {
+                .value => |value| return truthy(value),
+                .suspended => return null,
+                .none => unreachable,
+            }
+        }
+        if ((left == .string and right == .string) or
+            ((left == .integer or left == .number) and (right == .integer or right == .number)))
+            return @as(?bool, try comparison(op, left, right));
+        const reversed = op == opcode_gt_i or op == opcode_ge_i;
+        const use_le = op == opcode_le or op == opcode_le_i or op == opcode_ge_i;
+        const l = if (reversed) right else left;
+        const r = if (reversed) left else right;
+        const name: []const u8 = if (use_le) "__le" else "__lt";
+        var method = self.findBinaryMetamethod(name, l, r);
+        var operand_left = l;
+        var operand_right = r;
+        var negate = false;
+        if (method == .nil and use_le) {
+            // `a <= b` falls back to `not (b < a)`.
+            method = self.findBinaryMetamethod("__lt", r, l);
+            if (method != .nil) {
+                operand_left = r;
+                operand_right = l;
+                negate = true;
+            }
+        }
+        if (method == .nil) return error.ComparisonTypeError;
+        const slot = try self.comparisonResultSlot(frame);
+        switch (try self.invokeOrPush(frame, slot, 1, method, &.{ operand_left, operand_right }, .{ .compare = .{
+            .a = slot,
+            .pc = @intCast(pc),
+            .k = k,
+            .negate = negate,
+        } })) {
+            .value => |value| return if (negate) !truthy(value) else truthy(value),
+            .suspended => return null,
+            .none => unreachable,
+        }
     }
 
     fn compare(self: *Execution, op: u32, left: Constant, right: Constant) anyerror!bool {
@@ -1754,6 +2226,7 @@ const Execution = struct {
         const count = if (b == 0) try openCount(top, a + 1) else b - 1;
         try transferRegisters(heap, self.transfer, frame.registers.items, a + 1, count);
         var prefixes: usize = 0;
+        var handlers: [128]?Constant = undefined;
         // pcall(pcall, ...) creates nested boundaries without recursive native
         // calls. Every wrapper removes one argument, so this loop is bounded.
         var call_chain: usize = 0;
@@ -1782,6 +2255,7 @@ const Execution = struct {
                 if (self.transfer.items.len < 2)
                     return self.callFailure(site, prefixes, error.ArgumentLimitExceeded);
                 if (prefixes >= 128) return self.callFailure(site, prefixes, error.CallDepthExceeded);
+                handlers[prefixes] = self.transfer.items[1];
                 prefixes += 1;
                 _ = self.transfer.orderedRemove(1);
                 callee = self.transfer.orderedRemove(0);
@@ -1794,6 +2268,7 @@ const Execution = struct {
                 return self.callFailure(site, prefixes, error.LuaError);
             }
             if (prefixes >= 128) return self.callFailure(site, prefixes, error.CallDepthExceeded);
+            handlers[prefixes] = null;
             prefixes += 1;
             callee = self.transfer.orderedRemove(0);
         }
@@ -1805,6 +2280,7 @@ const Execution = struct {
             self.env.setError(.{ .string = text }) catch |err| return self.callFailure(site, prefixes, err);
             return self.callFailure(site, prefixes, error.LuaError);
         }
+        if (callee == .native) self.fireHook("call", null);
         if (callee == .native and callee.native == coroutineYield) {
             const thread = self.env.current_thread;
             if (thread == null or thread.?.is_main) {
@@ -1817,6 +2293,7 @@ const Execution = struct {
             }
             if (tail) try self.closeFrame(frame, 0, null);
             thread.?.pending = .{ .site = site, .prefixes = prefixes };
+            @memcpy(thread.?.pending.?.handlers[0..prefixes], handlers[0..prefixes]);
             return error.CoroutineYield;
         }
         if (callee == .native) {
@@ -1840,6 +2317,7 @@ const Execution = struct {
                 if (err == error.CoroutineClosed) return err;
                 return self.callFailure(site, prefixes, err);
             };
+            self.fireHook("return", null);
             if (returned.len > max_values) return self.callFailure(site, prefixes, error.ResultLimitExceeded);
             // Native results may borrow temporary buffers. Publish immutable
             // session values before they reach registers, captures, or tables.
@@ -1848,7 +2326,7 @@ const Execution = struct {
             defer self.allocator.free(owned);
             for (returned, 0..) |value, index| owned[index] = self.env.ownValue(value) catch |err|
                 return self.callFailure(site, prefixes, err);
-            return self.deliver(site, prefixes, owned) catch |err|
+            return self.deliver(site, prefixes, owned, handlers[0..prefixes]) catch |err|
                 self.callFailure(site, prefixes, err);
         }
         if (tail) {
@@ -1860,23 +2338,28 @@ const Execution = struct {
             frame.reset(heap, callee.function, self.transfer.items, frame.return_base, frame.return_count) catch |err|
                 return self.callFailure(site, prefixes, err);
             frame.protected_prefixes = inherited + prefixes;
+            @memcpy(frame.protected_handlers[inherited..][0..prefixes], handlers[0..prefixes]);
         } else {
             frame.pc = pc + 1;
             pushFrame(heap, self.stack, self.pool, callee.function, self.transfer.items, a, site.expected) catch |err|
                 return self.callFailure(site, prefixes, err);
-            self.stack.items[self.stack.items.len - 1].protected_prefixes = prefixes;
-            self.stack.items[self.stack.items.len - 1].call_pc = pc;
-            self.stack.items[self.stack.items.len - 1].owner = frame.owner;
+            const pushed = self.stack.items[self.stack.items.len - 1];
+            pushed.protected_prefixes = prefixes;
+            @memcpy(pushed.protected_handlers[0..prefixes], handlers[0..prefixes]);
+            pushed.call_pc = pc;
+            pushed.owner = frame.owner;
+            self.fireHook("call", null);
         }
         return .resumed;
     }
 
-    fn deliver(self: *Execution, site: CallSite, prefixes: usize, returned: []const Constant) anyerror!Completion {
+    fn deliver(self: *Execution, site: CallSite, prefixes: usize, returned: []const Constant, handlers: []const ?Constant) anyerror!Completion {
         const heap = self.env.heap();
         if (site.tail) {
             if (site.frame.protected_prefixes + prefixes > 128) return error.CallDepthExceeded;
             const inherited = site.frame.protected_prefixes;
             site.frame.protected_prefixes += prefixes;
+            @memcpy(site.frame.protected_handlers[inherited..][0..prefixes], handlers);
             errdefer site.frame.protected_prefixes = inherited;
             return finishFrame(heap, self.env, self.stack, self.pool, self.protected_output, self.transfer, returned, self);
         }
@@ -1888,7 +2371,7 @@ const Execution = struct {
 
     fn callFailure(self: *Execution, site: CallSite, prefixes: usize, err: anyerror) anyerror!Completion {
         if (prefixes == 0) return err;
-        return self.deliver(site, 0, try self.protectedFailure(err, prefixes));
+        return self.deliver(site, 0, try self.protectedFailure(err, prefixes), &.{});
     }
 
     fn protectedFailure(self: *Execution, err: anyerror, prefixes: usize) ![]const Constant {
@@ -1976,11 +2459,28 @@ const Execution = struct {
             self.closeFrame(frame, 0, active) catch |closing_error| {
                 active = closing_error;
             };
-            const values = try self.protectedFailure(active, frame.protected_prefixes);
+            const prefixes = frame.protected_prefixes;
+            const handler = frame.protected_handlers[prefixes - 1];
             frame.protected_prefixes = 0;
+            if (handler) |message_handler| {
+                // xpcall's handler runs at the error boundary, once. It is a
+                // synchronous native callback and cannot yield.
+                const error_value = try self.errorValue(active);
+                const handled = self.invokeOne(message_handler, &.{error_value}) catch |handler_error| {
+                    active = handler_error;
+                    continue;
+                };
+                self.protected_output.clearRetainingCapacity();
+                try self.protected_output.ensureTotalCapacity(self.env.heap(), prefixes + 1);
+                for (0..prefixes - 1) |_| self.protected_output.appendAssumeCapacity(.{ .boolean = true });
+                self.protected_output.appendAssumeCapacity(.{ .boolean = false });
+                self.protected_output.appendAssumeCapacity(try self.env.ownValue(handled));
+                return finishFrame(self.env.heap(), self.env, self.stack, self.pool, self.protected_output, self.transfer, self.protected_output.items, self);
+            }
+            const values = try self.protectedFailure(active, prefixes);
             return finishFrame(self.env.heap(), self.env, self.stack, self.pool, self.protected_output, self.transfer, values, self);
         }
-        if (@import("builtin").is_test and self.native_depth == 0) {
+        if (@import("builtin").is_test and self.native_depth == 0 and self.parent == null) {
             for (self.stack.items[self.stack.items.len -| 8..]) |frame| {
                 std.debug.print("Uncaught {s}: PC {d}, parameters={d}\n", .{ @errorName(err), frame.pc, frame.function.prototype.parameter_count });
                 for (frame.registers.items[0..frame.function.prototype.parameter_count]) |slot| {
@@ -2060,6 +2560,7 @@ fn prefixResults(heap: std.mem.Allocator, output: *std.ArrayList(Constant), scra
 
 fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), output: *std.ArrayList(Constant), scratch: *std.ArrayList(Constant), returned: []const Constant, execution: *Execution) !Completion {
     const frame = stack.items[stack.items.len - 1];
+    if (!frame.hook_suppressed) execution.fireHook("return", null);
     const expected = frame.return_count;
     const values = try prefixResults(heap, output, scratch, frame.protected_prefixes, returned, expected);
     _ = env;
@@ -2075,9 +2576,14 @@ fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList
         } else scratch.shrinkRetainingCapacity(values.len);
     }
     _ = stack.pop();
+    frame.pending_op = null;
     recycleFrame(heap, pool, frame);
     if (stack.items.len == 0)
         return .{ .root = if (scratch.items.len == 0) null else scratch.items[0] };
+    // A metamethod/iterator frame just returned: finish the instruction the
+    // caller had interrupted before executing its next opcode.
+    const caller = stack.items[stack.items.len - 1];
+    if (caller.pending_op != null) try execution.finishPendingOp(caller);
     return .resumed;
 }
 
@@ -3112,6 +3618,75 @@ const TestOutput = struct {
     }
 };
 
+test "bytecode extension libraries operate on Lua values" {
+    const source =
+        \\local c = require("convert")
+        \\assert(c.jsonDecode(c.jsonEncode({items={1,2,3}})).items[2] == 2)
+        \\assert(c.base64UrlEncode(c.base64Decode("-_8=")) == "-_8=")
+        \\local d = dart.string
+        \\assert(d.indexOf("🌠z", "z") == 2 and d.substring("🌠z", 0, 2) == "🌠")
+        \\assert(d.toUpperCase("straße") == "STRASSE" and d.bytes.toBytes("\255")[1] == 255)
+        \\assert(crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        \\local key, iv = crypto.randomBytes(24), crypto.randomBytes(16)
+        \\assert(d.bytes.fromBytes(crypto.aesDecrypt(key, iv, crypto.aesEncrypt(key, iv, "abc"))) == "abc")
+        \\logging.enable("warning", "vm")
+        \\logging.info("below threshold", {category="vm"})
+        \\logging.warning("wrong category", {category="other"})
+        \\logging.warning("visible", {category="vm"})
+        \\return logging.is_enabled()
+    ;
+    var output: TestOutput = .{};
+    defer output.deinit();
+    var env: Environment = .{ .allocator = std.testing.allocator, .output = .{ .context = &output, .write = TestOutput.write } };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    try ownLiterals(&env, proto.*);
+    const value = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expect(value.boolean);
+    try std.testing.expectEqualStrings("[WARNING] [vm] visible\n", output.bytes.items);
+}
+
+test "bytecode callback results survive collection and binary reload" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "module.lua", .data = "return 1, nil, 3, nil" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "module.lua", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const source =
+        \\local values = table.pack(dofile(chunkPath))
+        \\assert(values.n == 4 and values[1] == 1 and values[3] == 3)
+        \\package.searchers = {function(n)
+        \\  return function(_, data) collectgarbage(); return data end, {name=n}
+        \\end}
+        \\local module, data = require("custom")
+        \\assert(module == data and data.name == "custom" and require("custom") == data)
+        \\local f = function() return function(x) return x, nil, x+1, nil end end
+        \\local check = function(f, strip)
+        \\  local copy = assert(load(string.dump(f, strip), nil, "b"))
+        \\  local r = table.pack(copy()(41))
+        \\  assert(r.n == 4 and r[1] == 41 and r[3] == 42)
+        \\end
+        \\check(f,false); check(f,true)
+        \\local obj = {}
+        \\assert(debug.traceback(obj) == obj)
+        \\local trace = debug.traceback("message")
+        \\return string.find(trace,"message\nstack traceback:",1,true) == 1
+    ;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try env.set("chunkPath", .{ .string = path });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    try ownLiterals(&env, proto.*);
+    const value = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expect(value.boolean);
+}
+
 test "native print preserves byte strings exact integers and zero results" {
     var output: TestOutput = .{};
     defer output.deinit();
@@ -3315,6 +3890,16 @@ test "suite nextvar.lua bytecode" {
         "../lualike/luascripts/test/nextvar.lua",
         "test/fixtures/checked_in_nextvar.luac",
         "a49a917beb9e5c000d60baed697cefcdcb4ca985bba27b71d587cff8776b5029",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite coroutine.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/coroutine.lua",
+        "test/fixtures/checked_in_coroutine.luac",
+        "d38f7fa8570abb09154d9bf0d8cea34fee08953f0880f3e9c5a641a826c6dfc9",
         .{ .suffix = "OK\n" },
         &.{},
     );

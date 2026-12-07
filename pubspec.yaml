@@ -12,3 +12,4 @@ workspace:
   - pkgs/lualike_ffi
   - pkgs/lualike_hooks
   - pkgs/lualike_rt
+  - pkgs/lualike_cli

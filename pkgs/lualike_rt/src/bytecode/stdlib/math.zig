@@ -6,7 +6,7 @@ pub fn Library(comptime Core: type) type {
     return struct {
         const std = @import("std");
         const Value = Core.Constant;
-        const Op = enum { abs, floor, ceil, log, type, tointeger, modf, fmod, min, max, ult, sin, cos, tan, asin, acos, atan, deg, rad, sqrt, exp, frexp, ldexp };
+        const Op = enum { abs, floor, ceil, log, type, tointeger, modf, fmod, min, max, ult, sin, cos, tan, asin, acos, atan, deg, rad, sqrt, exp, pow, frexp, ldexp };
 
         fn fail(ctx: *Core.NativeContext) anyerror {
             ctx.environment.setError(.{ .string = "number expected" }) catch |err| return err;
@@ -85,6 +85,7 @@ pub fn Library(comptime Core: type) type {
                 .acos => .{ .number = std.math.acos(try number(ctx, value)) },
                 .atan => .{ .number = std.math.atan2(try number(ctx, value), if (args.len > 1) try number(ctx, args[1]) else 1) },
                 .sqrt => .{ .number = @sqrt(try number(ctx, value)) },
+                .pow => if (args.len < 2) return fail(ctx) else .{ .number = std.math.pow(f64, try number(ctx, value), try number(ctx, args[1])) },
                 .exp => .{ .number = @exp(try number(ctx, value)) },
                 .deg => .{ .number = (try number(ctx, value)) * (180.0 / std.math.pi) },
                 .rad => .{ .number = (try number(ctx, value)) * (std.math.pi / 180.0) },
@@ -172,6 +173,9 @@ pub fn Library(comptime Core: type) type {
                 };
                 try table.set(.{ .string = @tagName(op) }, .{ .native = Function.call });
             }
+            // Lua keeps atan2 as an alias of the two-argument atan.
+            try table.set(.{ .string = "atan2" }, table.get(.{ .string = "atan" }));
+            try env.set("tointeger", table.get(.{ .string = "tointeger" }));
             try table.set(.{ .string = "mininteger" }, .{ .integer = std.math.minInt(i64) });
             try table.set(.{ .string = "maxinteger" }, .{ .integer = std.math.maxInt(i64) });
             try table.set(.{ .string = "huge" }, .{ .number = std.math.inf(f64) });

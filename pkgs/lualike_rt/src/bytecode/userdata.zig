@@ -4,6 +4,20 @@ const std = @import("std");
 pub fn FileUserdata(comptime Table: type) type {
     return struct {
         file: std.Io.File,
+        /// Owned C `FILE*` for files opened by the io library. Process streams
+        /// leave this null until first use and are never closed by scripts.
+        stream: ?*anyopaque = null,
+        closer: ?*const fn (*anyopaque) callconv(.c) c_int = null,
+        pipe: bool = false,
+        closed: bool = false,
         metatable: ?*Table = null,
+        pub fn close(self: *@This()) c_int {
+            const release = self.closer orelse return 0;
+            const status = release(self.stream.?);
+            self.closer = null;
+            self.stream = null;
+            self.closed = true;
+            return status;
+        }
     };
 }

@@ -24,7 +24,8 @@ void main() {
       'return assert(load("probe=function() local n=debug.getinfo(1,\'n\'); return n.name end; local n=probe(); return n"))()=="probe"',
       'return assert(load("local f=function() local n=debug.getinfo(1,\'n\'); return n.name end; local n=f(); return n"))()=="f"',
       'return assert(load("local n=debug.getinfo(0,\'n\'); return n.name"))()=="getinfo"',
-      'local ok,e=pcall(debug.getinfo,1,"S"); return not ok and e=="UnsupportedDebugOptions"',
+      'local info=debug.getinfo(1,"S"); return info.what=="Lua" and type(info.linedefined)=="number"',
+      'local ok,e=pcall(debug.getinfo,1,"?"); return not ok and e=="UnsupportedDebugOptions"',
     ]) {
       expect(session.executeBytecode(compile(source)), isTrue, reason: source);
     }

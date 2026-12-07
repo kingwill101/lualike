@@ -1,0 +1,312 @@
+//! Package library for the typed bytecode VM.
+//!
+//! Owns the module registry helpers (`package.loaded`, `package.preload`),
+//! search paths, searchers, and the `require` implementation. Lua-file loading
+//! uses the shared libc-backed file helper so no host `std.Io` is required.
+const std = @import("std");
+const files = @import("files.zig");
+
+pub fn Library(comptime Core: type) type {
+    return struct {
+        const Value = Core.Constant;
+        const Table = Core.Table;
+        const Context = Core.NativeContext;
+
+        pub const default_path = "?.lua;?/init.lua";
+        pub const default_cpath = "?.so";
+        pub const config = "/\n;\n?\n!\n-\n";
+
+        const Outcome = union(enum) {
+            found: struct { loader: Value, data: Value },
+            missing: []const u8,
+        };
+
+        fn fail(ctx: *Context, message: []const u8) anyerror {
+            ctx.environment.setError(.{ .string = message }) catch |err| return err;
+            return error.LuaError;
+        }
+
+        fn one(ctx: *Context, value: Value) ![]const Value {
+            try ctx.output.append(ctx.environment.heap(), value);
+            return ctx.output.items;
+        }
+
+        fn moduleName(ctx: *Context, args: []const Value) ![]const u8 {
+            if (args.len == 0 or args[0] != .string)
+                return fail(ctx, "bad argument #1 (string expected)");
+            return args[0].string;
+        }
+
+        fn packageTable(ctx: *Context) !*Table {
+            const package = (try ctx.environment.globalTable()).get(.{ .string = "package" });
+            if (package != .table) return error.PackageNotInitialized;
+            return package.table;
+        }
+
+        /// Cached module values keep string identity, but callers that escape a
+        /// result into the execution arena get an owned copy like base require.
+        fn resultValue(ctx: *Context, value: Value) !Value {
+            return if (value == .string) .{ .string = try ctx.allocator.dupe(u8, value.string) } else value;
+        }
+
+        fn preloadSearch(ctx: *Context, name: []const u8) !Outcome {
+            const loader = (try ctx.environment.preloadModules()).get(.{ .string = name });
+            if (loader != .nil)
+                return .{ .found = .{ .loader = loader, .data = .{ .string = ":preload:" } } };
+            return .{ .missing = try std.fmt.allocPrint(
+                ctx.allocator,
+                "no field package.preload['{s}']",
+                .{name},
+            ) };
+        }
+
+        fn searchPathIn(
+            ctx: *Context,
+            name: []const u8,
+            path: []const u8,
+            sep: []const u8,
+            rep: []const u8,
+        ) !struct { found: ?[]const u8, tried: []const u8 } {
+            const allocator = ctx.allocator;
+            const replaced = if (sep.len == 0)
+                try allocator.dupe(u8, name)
+            else
+                try std.mem.replaceOwned(u8, allocator, name, sep, rep);
+            var tried: std.ArrayList(u8) = .empty;
+            errdefer tried.deinit(allocator);
+            var found: ?[]const u8 = null;
+            var templates = std.mem.splitScalar(u8, path, ';');
+            while (templates.next()) |template| {
+                if (template.len == 0) continue;
+                const filename = try std.mem.replaceOwned(u8, allocator, template, "?", replaced);
+                if (files.exists(allocator, filename)) {
+                    found = filename;
+                    break;
+                }
+                try tried.appendSlice(allocator, "\n\tno file '");
+                try tried.appendSlice(allocator, filename);
+                try tried.appendSlice(allocator, "'");
+            }
+            return .{ .found = found, .tried = try tried.toOwnedSlice(allocator) };
+        }
+
+        fn luaSearch(ctx: *Context, name: []const u8) !Outcome {
+            const package = try packageTable(ctx);
+            const path = package.get(.{ .string = "path" });
+            if (path != .string) return .{ .missing = "package.path is not set" };
+            const search = try searchPathIn(ctx, name, path.string, ".", "/");
+            const filename = search.found orelse return .{ .missing = try std.fmt.allocPrint(
+                ctx.allocator,
+                "no file '{s}'{s}",
+                .{ name, search.tried },
+            ) };
+            const source = (files.readFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err|
+                return .{ .missing = try std.fmt.allocPrint(
+                    ctx.allocator,
+                    "error loading module '{s}' from file '{s}': {s}",
+                    .{ name, filename, @errorName(err) },
+                ) }) orelse return .{ .missing = try std.fmt.allocPrint(
+                ctx.allocator,
+                "cannot open '{s}'",
+                .{filename},
+            ) };
+            switch (try @import("base.zig").Library(Core).compileChunk(ctx, source, null)) {
+                .failure => |message| return .{ .missing = try std.fmt.allocPrint(
+                    ctx.allocator,
+                    "error loading module '{s}' from file '{s}':\n\t{s}",
+                    .{ name, filename, message },
+                ) },
+                .function => |loader| return .{ .found = .{
+                    .loader = loader,
+                    .data = .{ .string = filename },
+                } },
+            }
+        }
+
+        fn cSearch(ctx: *Context, name: []const u8) !Outcome {
+            return .{ .missing = try std.fmt.allocPrint(
+                ctx.allocator,
+                "no C module loader implemented for '{s}'",
+                .{name},
+            ) };
+        }
+
+        fn cRootSearch(ctx: *Context, name: []const u8) !Outcome {
+            return .{ .missing = try std.fmt.allocPrint(
+                ctx.allocator,
+                "no all-in-one loader implemented for '{s}'",
+                .{name},
+            ) };
+        }
+
+        fn knownSearcher(searcher: Value) ?*const fn (*Context, []const u8) anyerror!Outcome {
+            if (searcher != .native) return null;
+            if (searcher.native == preloadSearcher) return preloadSearch;
+            if (searcher.native == luaSearcher) return luaSearch;
+            if (searcher.native == cSearcher) return cSearch;
+            if (searcher.native == cRootSearcher) return cRootSearch;
+            return null;
+        }
+
+        fn preloadSearcher(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const name = try moduleName(ctx, args);
+            return switch (try preloadSearch(ctx, name)) {
+                .found => |found| blk: {
+                    try ctx.output.appendSlice(ctx.environment.heap(), &.{ found.loader, found.data });
+                    break :blk ctx.output.items;
+                },
+                .missing => |message| one(ctx, .{ .string = message }),
+            };
+        }
+
+        fn luaSearcher(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const name = try moduleName(ctx, args);
+            return switch (try luaSearch(ctx, name)) {
+                .found => |found| blk: {
+                    try ctx.output.appendSlice(ctx.environment.heap(), &.{ found.loader, found.data });
+                    break :blk ctx.output.items;
+                },
+                .missing => |message| one(ctx, .{ .string = message }),
+            };
+        }
+
+        fn cSearcher(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const name = try moduleName(ctx, args);
+            return switch (try cSearch(ctx, name)) {
+                .missing => |message| one(ctx, .{ .string = message }),
+                .found => unreachable,
+            };
+        }
+
+        fn cRootSearcher(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const name = try moduleName(ctx, args);
+            return switch (try cRootSearch(ctx, name)) {
+                .missing => |message| one(ctx, .{ .string = message }),
+                .found => unreachable,
+            };
+        }
+
+        fn requireModule(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const name = try moduleName(ctx, args);
+            const cache = try ctx.environment.loadedModules();
+            const cached = cache.get(.{ .string = name });
+            if (Core.truthy(cached)) return one(ctx, try resultValue(ctx, cached));
+
+            const package = try packageTable(ctx);
+            const searchers = package.get(.{ .string = "searchers" });
+            if (searchers != .table) return fail(ctx, "'package.searchers' must be a table");
+            const roots = if (ctx.execution != null) try ctx.root(&.{searchers}) else null;
+            defer if (roots) |r| r.deinit();
+            var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
+            defer scratch.deinit();
+            var lookup = ctx.*;
+            lookup.allocator = scratch.allocator();
+            var messages: std.ArrayList(u8) = .empty;
+            defer messages.deinit(ctx.allocator);
+            if (searchers == .table) {
+                var index: i64 = 1;
+                while (true) : (index += 1) {
+                    const searcher = searchers.table.get(.{ .integer = index });
+                    if (searcher == .nil) break;
+                    const outcome: Outcome = if (knownSearcher(searcher)) |search|
+                        try search(&lookup, name)
+                    else blk: {
+                        var results: std.ArrayList(Value) = .empty;
+                        defer results.deinit(ctx.environment.heap());
+                        try ctx.callAll(searcher, &.{args[0]}, &results);
+                        if (results.items.len == 0) continue;
+                        const result = results.items[0];
+                        if (result == .string) break :blk .{ .missing = result.string };
+                        if (result == .function or result == .native)
+                            break :blk .{ .found = .{ .loader = result, .data = if (results.items.len > 1) results.items[1] else .nil } };
+                        continue;
+                    };
+                    switch (outcome) {
+                        .found => |found| {
+                            const held = try ctx.root(&.{ found.loader, found.data });
+                            defer held.deinit();
+                            const returned = try ctx.callOne(found.loader, &.{ args[0], found.data });
+                            if (returned != .nil) try cache.set(.{ .string = name }, returned);
+                            if (cache.get(.{ .string = name }) == .nil)
+                                try cache.set(.{ .string = name }, .{ .boolean = true });
+                            const module = cache.get(.{ .string = name });
+                            try ctx.output.appendSlice(ctx.environment.heap(), &.{
+                                module, try ctx.environment.ownValue(found.data),
+                            });
+                            return ctx.output.items;
+                        },
+                        .missing => |message| {
+                            try messages.appendSlice(ctx.allocator, "\n\t");
+                            try messages.appendSlice(ctx.allocator, message);
+                        },
+                    }
+                }
+            }
+            const message = try std.fmt.allocPrint(
+                scratch.allocator(),
+                "module '{s}' not found:{s}",
+                .{ name, messages.items },
+            );
+            return fail(ctx, message);
+        }
+
+        fn searchPath(ctx: *Context, args: []const Value) anyerror![]const Value {
+            if (args.len < 2 or args[0] != .string or args[1] != .string)
+                return fail(ctx, "bad argument to 'searchpath' (string expected)");
+            const sep = if (args.len > 2 and args[2] == .string) args[2].string else ".";
+            const rep = if (args.len > 3 and args[3] == .string) args[3].string else "/";
+            const search = try searchPathIn(ctx, args[0].string, args[1].string, sep, rep);
+            if (search.found) |filename| return one(ctx, .{ .string = filename });
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{
+                .nil, .{ .string = search.tried },
+            });
+            return ctx.output.items;
+        }
+
+        fn loadLib(ctx: *Context, args: []const Value) anyerror![]const Value {
+            if (args.len < 2 or args[0] != .string or args[1] != .string) return fail(ctx, "loadlib requires a path and symbol name");
+            const exists = files.exists(ctx.allocator, args[0].string);
+            if (exists and std.mem.eql(u8, args[1].string, "*")) return one(ctx, .{ .boolean = true });
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{
+                .nil, .{ .string = if (exists) "dynamic libraries not supported" else try std.fmt.allocPrint(ctx.allocator, "cannot load {s}", .{args[0].string}) }, .{ .string = if (exists) "init" else "absent" },
+            });
+            return ctx.output.items;
+        }
+
+        pub fn install(env: *Core.Environment) !void {
+            _ = try env.loadedModules();
+            const package = (try env.globalTable()).get(.{ .string = "package" });
+            if (package != .table) return error.PackageNotInitialized;
+            const table = package.table;
+            try table.set(.{ .string = "path" }, .{ .string = default_path });
+            try table.set(.{ .string = "cpath" }, .{ .string = default_cpath });
+            try table.set(.{ .string = "config" }, .{ .string = config });
+            const searchers = try env.newTable();
+            try searchers.set(.{ .integer = 1 }, .{ .native = preloadSearcher });
+            try searchers.set(.{ .integer = 2 }, .{ .native = luaSearcher });
+            try searchers.set(.{ .integer = 3 }, .{ .native = cSearcher });
+            try searchers.set(.{ .integer = 4 }, .{ .native = cRootSearcher });
+            try table.set(.{ .string = "searchers" }, .{ .table = searchers });
+            try table.set(.{ .string = "searchpath" }, .{ .native = searchPath });
+            try table.set(.{ .string = "loadlib" }, .{ .native = loadLib });
+            try env.set("require", .{ .native = requireModule });
+        }
+
+        test "package exposes the Lua module registry fields" {
+            const Vm = @import("../vm.zig");
+            const std_test = @import("std");
+            var env: Vm.Environment = .{ .allocator = std_test.testing.allocator };
+            defer env.deinit();
+            try @import("base.zig").Library(Vm).install(&env);
+            try install(&env);
+            const package = (try env.globalTable()).get(.{ .string = "package" });
+            try std_test.testing.expect(package == .table);
+            try std_test.testing.expectEqualStrings(default_path, package.table.get(.{ .string = "path" }).string);
+            try std_test.testing.expectEqualStrings(config, package.table.get(.{ .string = "config" }).string);
+            try std_test.testing.expect(package.table.get(.{ .string = "searchers" }) == .table);
+            try std_test.testing.expect(package.table.get(.{ .string = "searchpath" }) == .native);
+            try std_test.testing.expect(package.table.get(.{ .string = "loadlib" }) == .native);
+            try std_test.testing.expect((try env.globalTable()).get(.{ .string = "require" }) == .native);
+        }
+    };
+}

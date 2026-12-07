@@ -45,7 +45,8 @@ utilities have no dependency on either execution engine. The existing session
 bridge remains in `source/runtime.zig` and explicitly selects source execution
 or the bytecode VM; neither path silently falls back to the other.
 The frontend is shared with the initial bytecode compiler. General source
-compilation and Zig bytecode serialization are still incomplete.
+compilation is still incomplete. `string.dump` serializes Lua closures in
+Lua 5.5 chunk format, with optional stripping of debug information.
 
 ## Host integration and browser direction
 
@@ -71,6 +72,12 @@ capabilities must be explicit (for example, no local process spawning or dynamic
 C-library loading), with separate capability results from language conformance.
 
 ## Toolchain
+
+The native bytecode extensions use ICU (`icu-uc`) for Unicode case mapping
+and OpenSSL (`libcrypto`) for AES-CBC with PKCS7 padding. Install their
+development headers and pkg-config files before running the native build or
+Dart build hook. Byte-oriented extension results are 1-based Lua tables of
+integers; byte-oriented inputs also accept Lua byte strings.
 
 Use Dart 3.13+ and Zig **0.16.0**. With zvm, select it for the current shell:
 
@@ -594,8 +601,10 @@ closure's actual cell. Identities are not numbers and do not keep cells alive.
 `debug.setmetatable` bypasses `__metatable` protection and supports table/userdata
 metatables and shared primitive-type metatables. Primitive metatables remain
 rooted across executions until replaced or removed.
-The Dart scalar-result API does not expose light userdata. Other debug options,
-hooks, and metadata facilities remain unsupported.
+The Dart scalar-result API does not expose light userdata. Lua code can
+inspect hooks, walk a traceback, access active locals and upvalues, and
+inspect the registry. `debug.memtree()` reports native allocation sites
+recorded while `debug.memtrace(true)` was enabled.
 
 The random generator is per-session xoshiro256**, with Lua-compatible explicit
 seeding and unbiased integer intervals. Without host entropy, the initial state
@@ -668,8 +677,7 @@ Incremental/generational collection and other control modes (`step`, `stop`,
 `UnsupportedGarbageCollectionMode`. This is not full Lua garbage-collector
 conformance; in particular, strings and code are not individually traced.
 
-Other standard-library functions (including `xpcall`), full `load` compilation,
-finalization, complete coroutine closing, and yielding across synchronous native
+Full `load` compilation, finalization, complete coroutine closing, and yielding across synchronous native
 callbacks remain unsupported. To-be-closed variables execute through both
 native source lowering and upstream-compiled `TBC` instructions.
 Numeric `for` accepts

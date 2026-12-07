@@ -31,6 +31,13 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         string_store: ?*@import("strings.zig").StringStore = null,
         string_budget: usize = 64 * 1024 * 1024,
         builtins_installed: bool = false,
+        warnings_enabled: bool = true,
+        registry: ?*TableType = null,
+        logging: @import("stdlib/logging.zig").State = .{},
+        file_metatable: ?*TableType = null,
+        /// Default streams for io.input/io.output. They are GC roots while set.
+        io_input: ?*UserdataType = null,
+        io_output: ?*UserdataType = null,
         random: @import("../shared/random.zig").Random = .init(0, 0),
         last_error: ?Value = null,
         /// Borrowed host roots that must remain live across collections.
@@ -76,7 +83,10 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 self.heap().destroy(table);
             }
             self.tables.deinit(self.heap());
-            for (self.userdatas.items) |userdata| self.heap().destroy(userdata);
+            for (self.userdatas.items) |userdata| {
+                _ = userdata.close();
+                self.heap().destroy(userdata);
+            }
             self.userdatas.deinit(self.heap());
             for (self.functions.items) |function| {
                 self.heap().free(function.upvalues);
@@ -95,6 +105,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 self.heap().destroy(store);
             }
             self.string_store = null;
+            self.tracked.trace.deinit(self.allocator);
         }
 
         pub fn newThread(self: *Self, entry: Value) !*ThreadType {
@@ -140,7 +151,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             const allocator = self.heap();
             const userdata = try allocator.create(UserdataType);
             errdefer allocator.destroy(userdata);
-            userdata.* = .{ .file = file };
+            userdata.* = .{ .file = file, .metatable = self.file_metatable };
             try self.userdatas.append(allocator, userdata);
             self.closure_budget -= @sizeOf(UserdataType);
             return userdata;
@@ -277,6 +288,9 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             for (self.external_roots) |value| try marks.value(value);
             for (extra_cells) |cell| try marks.cell(cell);
             if (self.globals) |table| try marks.value(.{ .table = table });
+            if (self.registry) |table| try marks.value(.{ .table = table });
+            if (self.logging.categories) |table| try marks.value(.{ .table = table });
+            if (self.file_metatable) |table| try marks.value(.{ .table = table });
             if (self.loaded_modules) |table| try marks.value(.{ .table = table });
             if (self.preloaded_modules) |table| try marks.value(.{ .table = table });
             if (self.string_metatable) |table| try marks.value(.{ .table = table });
@@ -288,6 +302,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             if (self.thread_metatable) |table| try marks.value(.{ .table = table });
             if (self.main_thread) |thread| try marks.value(.{ .thread = thread });
             if (self.current_thread) |thread| try marks.value(.{ .thread = thread });
+            if (self.io_input) |userdata| try marks.value(.{ .userdata = userdata });
+            if (self.io_output) |userdata| try marks.value(.{ .userdata = userdata });
             if (self.last_error) |value| try marks.value(value);
 
             try marks.trace();
@@ -368,7 +384,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                     ui += 1;
                     continue;
                 }
-                // Userdata owns only its wrapper; borrowed host resources stay open.
+                _ = userdata.close();
                 self.heap().destroy(userdata);
                 self.closure_budget += @sizeOf(UserdataType);
                 _ = self.userdatas.swapRemove(ui);

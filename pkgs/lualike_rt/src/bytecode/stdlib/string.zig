@@ -630,12 +630,20 @@ pub fn Library(comptime Core: type) type {
             for (s, 0..) |b, i| output[s.len - 1 - i] = b;
             return result(ctx, .{ .string = output });
         }
+        fn dump(ctx: *Context, args: []const Value) anyerror![]const Value {
+            if (args.len == 0 or args[0] != .function) return fail(ctx, "unable to dump given function");
+            const bytes = try @import("../dump.zig").encode(ctx.allocator, args[0].function.prototype.*, args.len > 1 and Core.truthy(args[1]));
+            return result(ctx, .{ .string = bytes });
+        }
 
         pub fn install(env: *Core.Environment) !void {
             const table = try env.newTable();
             try table.set(.{ .string = "match" }, .{ .native = matchValues });
             inline for (.{ "sub", "rep", "byte", "char", "find", "len", "upper", "lower", "format", "gsub", "gmatch", "pack", "unpack", "packsize", "reverse" }) |name|
                 try table.set(.{ .string = name }, .{ .native = @field(@This(), name) });
+            // gfind is the historical alias for gmatch.
+            try table.set(.{ .string = "gfind" }, table.get(.{ .string = "gmatch" }));
+            try table.set(.{ .string = "dump" }, .{ .native = dump });
             try env.registerModule("string", table);
             const metatable = try env.newTable();
             try metatable.set(.{ .string = "__index" }, .{ .table = table });

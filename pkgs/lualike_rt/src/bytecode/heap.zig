@@ -5,6 +5,9 @@ const std = @import("std");
 pub const Heap = struct {
     backing: std.mem.Allocator,
     bytes: usize = 0,
+    tracing: bool = false,
+    /// Cumulative allocated bytes grouped by the allocator caller's address.
+    trace: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     /// Allocation pressure since the last successful VM collection. Freeing
     /// objects does not erase pressure; collection resets it at a safe point.
     allocation_debt: usize = 0,
@@ -34,6 +37,12 @@ pub const Heap = struct {
         if (!self.permitSizeChange()) return null;
         const result = self.backing.rawAlloc(len, alignment, ra) orelse return null;
         self.bytes += len;
+        if (self.tracing) {
+            if (self.trace.getOrPut(self.backing, ra)) |site| {
+                if (!site.found_existing) site.value_ptr.* = 0;
+                site.value_ptr.* +|= len;
+            } else |_| {}
+        }
         self.allocation_debt +|= len;
         return result;
     }

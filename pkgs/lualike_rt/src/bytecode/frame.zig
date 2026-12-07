@@ -1,6 +1,25 @@
 //! Reusable VM frames. Open captures address a frame/index, not a movable slot.
 const std = @import("std");
 
+/// An interrupted VM instruction waiting on a Lua metamethod/iterator frame.
+/// Results land in the caller's registers before `finishPendingOp` runs, so
+/// the saved state is only the small amount needed to finish the opcode.
+pub const PendingOp = union(enum) {
+    /// One-result metamethod (arithmetic/unary/length); result in regs[a],
+    /// execution continues at pc + 1.
+    unary: struct { a: u16, pc: u32 },
+    /// Arithmetic/bitwise metamethod; a following MMBIN companion is skipped.
+    binary: struct { a: u16, pc: u32 },
+    /// Comparison metamethod; result in regs[a], then apply the opcode skip.
+    compare: struct { a: u16, pc: u32, k: bool, negate: bool },
+    /// `__concat` chain; accumulator lives in regs[acc].
+    concat: struct { a: u16, count: u16, pc: u32, index: u16, acc: u16 },
+    /// `__index` result already delivered to regs[a].
+    index: struct { a: u16, pc: u32 },
+    /// `__newindex` completed.
+    newindex: struct { pc: u32 },
+};
+
 pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type) type {
     return struct {
         const Self = @This();
@@ -18,9 +37,21 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         // Nested pcall wrappers share one execution boundary. Tail calls carry
         // this count forward instead of recursively entering the host stack.
         protected_prefixes: usize = 0,
+        // Message handler for each protected prefix (outermost first); only
+        // xpcall installs one. Consumed when the boundary recovers an error.
+        protected_handlers: [128]?Value = [_]?Value{null} ** 128,
         // Escaping open cells keep the suspended execution that owns them alive.
         owner: ?@FieldType(Value, "thread") = null,
         to_be_closed: [255]bool = [_]bool{false} ** 255,
+        // Debug hook bookkeeping: last source line executed by this frame and
+        // whether this frame is VM scaffolding that must not emit events.
+        last_line: i32 = -1,
+        hook_suppressed: bool = false,
+        // Synthetic trampoline frames stand in for a native caller so debug
+        // introspection reports them as C frames.
+        native_frame: bool = false,
+        // Set while this frame waits for a metamethod frame it pushed.
+        pending_op: ?PendingOp = null,
 
         pub fn reset(self: *Self, allocator: std.mem.Allocator, function: *const Function, args: []const Value, base: usize, count: ?usize) !void {
             self.function = function;
@@ -29,6 +60,10 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.return_base = base;
             self.return_count = count;
             self.call_pc = null;
+            self.last_line = -1;
+            self.hook_suppressed = false;
+            self.native_frame = false;
+            self.pending_op = null;
             @memset(&self.captures, null);
             @memset(&self.loop_ready, false);
             @memset(&self.to_be_closed, false);

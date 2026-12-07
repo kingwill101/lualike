@@ -1,55 +1,441 @@
-//! Limited bytecode io library: exposes borrowed process streams and io.type.
+//! IO library for the typed bytecode VM.
+//!
+//! File handles are `FILE*` streams owned by userdata, with process streams
+//! borrowed from the host. The C runtime is already linked, so no host
+//! `std.Io` implementation is required.
+const std = @import("std");
+const shared = @import("../../shared/base_operations.zig");
+
+const c = struct {
+    extern fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+    extern fn tmpfile() ?*anyopaque;
+    extern fn lualike_standard_stream(fd: c_int) ?*anyopaque;
+    extern fn fclose(stream: *anyopaque) c_int;
+    extern fn popen(command: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+    extern fn pclose(stream: *anyopaque) c_int;
+    extern fn fread(ptr: [*]u8, size: usize, count: usize, stream: *anyopaque) usize;
+    extern fn fwrite(ptr: [*]const u8, size: usize, count: usize, stream: *anyopaque) usize;
+    extern fn fgetc(stream: *anyopaque) c_int;
+    extern fn ungetc(byte: c_int, stream: *anyopaque) c_int;
+    extern fn fflush(stream: ?*anyopaque) c_int;
+    extern fn fileno(stream: *anyopaque) c_int;
+};
+
 pub fn Library(comptime Core: type) type {
     return struct {
         const Value = Core.Constant;
-        fn typeOf(ctx: *Core.NativeContext, args: []const Value) ![]const Value {
-            const kind: Value = if (args.len != 0 and args[0] == .userdata)
-                .{ .string = "file" }
-            else
-                .nil;
-            try ctx.output.append(ctx.environment.heap(), kind);
+        const Context = Core.NativeContext;
+        const Userdata = @typeInfo(@FieldType(Value, "userdata")).pointer.child;
+
+        fn fail(ctx: *Context, message: []const u8) anyerror {
+            ctx.environment.setError(.{ .string = message }) catch |err| return err;
+            return error.LuaError;
+        }
+
+        fn one(ctx: *Context, value: Value) ![]const Value {
+            try ctx.output.append(ctx.environment.heap(), value);
             return ctx.output.items;
         }
+
+        fn text(ctx: *Context, args: []const Value, index: usize, name: []const u8) ![]const u8 {
+            if (index >= args.len or args[index] != .string)
+                return fail(ctx, try std.fmt.allocPrint(
+                    ctx.allocator,
+                    "bad argument #{d} to '{s}' (string expected)",
+                    .{ index + 1, name },
+                ));
+            return args[index].string;
+        }
+
+        fn fileArg(ctx: *Context, args: []const Value, index: usize, name: []const u8) !*Userdata {
+            if (index >= args.len or args[index] != .userdata)
+                return fail(ctx, try std.fmt.allocPrint(
+                    ctx.allocator,
+                    "bad argument #{d} to '{s}' (FILE* expected)",
+                    .{ index + 1, name },
+                ));
+            return args[index].userdata;
+        }
+
+        fn streamOf(ctx: *Context, userdata: *Userdata) !*anyopaque {
+            if (userdata.closed) return fail(ctx, "attempt to use a closed file");
+            if (userdata.stream) |stream| return stream;
+            const fd: c_int = @intCast(userdata.file.handle);
+            const stream = c.lualike_standard_stream(fd) orelse return fail(ctx, "unknown process stream");
+            userdata.stream = stream;
+            return stream;
+        }
+
+        fn newStream(ctx: *Context, stream: *anyopaque) !*Userdata {
+            return ownedStream(ctx, stream, false);
+        }
+
+        fn ownedStream(ctx: *Context, stream: *anyopaque, pipe: bool) !*Userdata {
+            const closer = if (pipe) &c.pclose else &c.fclose;
+            errdefer _ = closer(stream);
+            const fd = c.fileno(stream);
+            if (fd < 0) return fail(ctx, "cannot determine file descriptor");
+            const userdata = try ctx.environment.newFileUserdata(.{ .handle = fd, .flags = .{ .nonblocking = false } });
+            userdata.stream = stream;
+            userdata.closer = closer;
+            userdata.pipe = pipe;
+            return userdata;
+        }
+
+        fn defaultInput(ctx: *Context) !*Userdata {
+            if (ctx.environment.io_input) |current| return current;
+            const userdata = try ctx.environment.newFileUserdata(std.Io.File.stdin());
+            ctx.environment.io_input = userdata;
+            return userdata;
+        }
+
+        fn defaultOutput(ctx: *Context) !*Userdata {
+            if (ctx.environment.io_output) |current| return current;
+            const userdata = try ctx.environment.newFileUserdata(std.Io.File.stdout());
+            ctx.environment.io_output = userdata;
+            return userdata;
+        }
+
+        fn readLine(ctx: *Context, stream: *anyopaque, keep_newline: bool) !?[]const u8 {
+            var buffer: std.ArrayList(u8) = .empty;
+            errdefer buffer.deinit(ctx.allocator);
+            while (true) {
+                const byte = c.fgetc(stream);
+                if (byte < 0) {
+                    if (buffer.items.len == 0) return null;
+                    break;
+                }
+                if (byte == '\n') {
+                    if (keep_newline) try buffer.append(ctx.allocator, '\n');
+                    break;
+                }
+                try buffer.append(ctx.allocator, @intCast(byte));
+            }
+            return try buffer.toOwnedSlice(ctx.allocator);
+        }
+
+        pub fn debugConsole(ctx: *Context, _: []const Value) anyerror![]const Value {
+            const input_stream = try streamOf(ctx, try defaultInput(ctx));
+            const output_stream = try streamOf(ctx, try defaultOutput(ctx));
+            const prompt = "debug> ";
+            while (true) {
+                if (c.fwrite(prompt, 1, prompt.len, output_stream) != prompt.len or c.fflush(output_stream) != 0)
+                    return fail(ctx, "cannot write debug prompt");
+                const line = try readLine(ctx, input_stream, false) orelse break;
+                defer ctx.allocator.free(line);
+                if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r"), "cont")) break;
+            }
+            return &.{};
+        }
+
+        pub fn writeWarning(ctx: *Context, bytes: []const u8) !void {
+            const stream = try streamOf(ctx, try defaultOutput(ctx));
+            if (c.fwrite(bytes.ptr, 1, bytes.len, stream) != bytes.len or c.fflush(stream) != 0)
+                return fail(ctx, "cannot write warning");
+        }
+
+        fn readAll(ctx: *Context, stream: *anyopaque) ![]const u8 {
+            var buffer: std.ArrayList(u8) = .empty;
+            errdefer buffer.deinit(ctx.allocator);
+            var chunk: [4096]u8 = undefined;
+            while (true) {
+                const count = c.fread(&chunk, 1, chunk.len, stream);
+                if (count == 0) break;
+                try buffer.appendSlice(ctx.allocator, chunk[0..count]);
+            }
+            return try buffer.toOwnedSlice(ctx.allocator);
+        }
+
+        fn isSpace(byte: u8) bool {
+            return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r' or byte == 0x0b or byte == 0x0c;
+        }
+
+        fn readNumber(ctx: *Context, stream: *anyopaque) !?Value {
+            var byte = c.fgetc(stream);
+            while (byte >= 0 and isSpace(@intCast(byte))) byte = c.fgetc(stream);
+            var buffer: std.ArrayList(u8) = .empty;
+            defer buffer.deinit(ctx.allocator);
+            while (byte >= 0) {
+                const character: u8 = @intCast(byte);
+                if (!(std.ascii.isDigit(character) or character == '.' or character == '-' or
+                    character == '+' or character == 'e' or character == 'E' or character == 'x' or
+                    character == 'X' or std.ascii.isHex(character)))
+                {
+                    _ = c.ungetc(byte, stream);
+                    break;
+                }
+                try buffer.append(ctx.allocator, character);
+                byte = c.fgetc(stream);
+            }
+            if (buffer.items.len == 0) return null;
+            const parsed = shared.parseNumber(buffer.items) catch return null;
+            return switch (parsed) {
+                .integer => |n| .{ .integer = n },
+                .number => |n| .{ .number = n },
+            };
+        }
+
+        fn readCount(ctx: *Context, stream: *anyopaque, count: usize) !?[]const u8 {
+            if (count == 0) return "";
+            const buffer = try ctx.allocator.alloc(u8, count);
+            const received = c.fread(buffer.ptr, 1, count, stream);
+            if (received == 0) return null;
+            return buffer[0..received];
+        }
+
+        fn read(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const userdata = if (args.len > 0 and args[0] == .userdata)
+                args[0].userdata
+            else
+                try defaultInput(ctx);
+            const stream = try streamOf(ctx, userdata);
+            const start: usize = if (args.len > 0 and args[0] == .userdata) 1 else 0;
+            if (args.len == start) {
+                const line = try readLine(ctx, stream, false);
+                return one(ctx, if (line) |value| .{ .string = value } else .nil);
+            }
+            var results: usize = 0;
+            for (args[start..]) |format| {
+                const value: Value = switch (format) {
+                    .string => |spec| blk: {
+                        const kind = if (spec.len > 0 and spec[0] == '*') spec[1..] else spec;
+                        if (std.mem.eql(u8, kind, "l")) break :blk if (try readLine(ctx, stream, false)) |line| .{ .string = line } else .nil;
+                        if (std.mem.eql(u8, kind, "L")) break :blk if (try readLine(ctx, stream, true)) |line| .{ .string = line } else .nil;
+                        if (std.mem.eql(u8, kind, "a")) break :blk .{ .string = try readAll(ctx, stream) };
+                        if (std.mem.eql(u8, kind, "n")) break :blk (try readNumber(ctx, stream)) orelse .nil;
+                        return fail(ctx, "invalid format");
+                    },
+                    .integer, .number => blk: {
+                        const count: i64 = switch (format) {
+                            .integer => |n| n,
+                            .number => |n| shared.integerFromFloat(n) catch return fail(ctx, "number has no integer representation"),
+                            else => unreachable,
+                        };
+                        if (count < 0) return fail(ctx, "invalid format");
+                        break :blk if (try readCount(ctx, stream, @intCast(count))) |bytes| .{ .string = bytes } else .nil;
+                    },
+                    else => return fail(ctx, "invalid format"),
+                };
+                try ctx.output.append(ctx.environment.heap(), value);
+                results += 1;
+                if (value == .nil) break;
+            }
+            if (results == 0) return one(ctx, .nil);
+            return ctx.output.items;
+        }
+
+        fn writeValues(stream: *anyopaque, values: []const Value) !usize {
+            var written: usize = 0;
+            for (values) |value| {
+                switch (value) {
+                    .string => |bytes| written += c.fwrite(bytes.ptr, 1, bytes.len, stream),
+                    .integer => |n| {
+                        var buffer: [64]u8 = undefined;
+                        const digits = try std.fmt.bufPrint(&buffer, "{d}", .{n});
+                        written += c.fwrite(digits.ptr, 1, digits.len, stream);
+                    },
+                    .number => |n| {
+                        var buffer: [64]u8 = undefined;
+                        const digits = try std.fmt.bufPrint(&buffer, "{d}", .{n});
+                        written += c.fwrite(digits.ptr, 1, digits.len, stream);
+                    },
+                    else => return error.ExpectedStringOrNumber,
+                }
+            }
+            return written;
+        }
+
+        fn write(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const userdata = if (args.len > 0 and args[0] == .userdata)
+                args[0].userdata
+            else
+                try defaultOutput(ctx);
+            const stream = try streamOf(ctx, userdata);
+            const start: usize = if (args.len > 0 and args[0] == .userdata) 1 else 0;
+            const written = writeValues(stream, args[start..]) catch |err|
+                return fail(ctx, @errorName(err));
+            if (args.len > 0 and args[0] == .userdata)
+                return one(ctx, args[0]);
+            return one(ctx, .{ .integer = @intCast(written) });
+        }
+
+        fn open(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const path = try text(ctx, args, 0, "open");
+            const mode = if (args.len > 1) try text(ctx, args, 1, "open") else "r";
+            const path_z = try ctx.allocator.dupeZ(u8, path);
+            const mode_z = try ctx.allocator.dupeZ(u8, mode);
+            if (c.fopen(path_z, mode_z)) |stream| {
+                const userdata = try newStream(ctx, stream);
+                return one(ctx, .{ .userdata = userdata });
+            }
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{
+                .nil,
+                .{ .string = try std.fmt.allocPrint(ctx.allocator, "{s}: cannot open file", .{path}) },
+                .{ .integer = 0 },
+            });
+            return ctx.output.items;
+        }
+
+        fn close(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const userdata = if (args.len > 0 and args[0] == .userdata)
+                args[0].userdata
+            else
+                try defaultOutput(ctx);
+            if (userdata.closed) return fail(ctx, "attempt to use a closed file");
+            if (userdata.closer == null) {
+                try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, .{ .string = "cannot close standard file" } });
+                return ctx.output.items;
+            }
+            const status = userdata.close();
+            if (status < 0) return fail(ctx, "close failed");
+            if (userdata.pipe) {
+                const signal = status & 127;
+                try ctx.output.appendSlice(ctx.environment.heap(), &.{
+                    if (status == 0) .{ .boolean = true } else .nil,
+                    .{ .string = if (signal == 0) "exit" else "signal" },
+                    .{ .integer = if (signal == 0) status >> 8 else signal },
+                });
+                return ctx.output.items;
+            }
+            return one(ctx, .{ .boolean = true });
+        }
+
+        fn flush(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const userdata = if (args.len > 0 and args[0] == .userdata)
+                args[0].userdata
+            else
+                try defaultOutput(ctx);
+            const stream = try streamOf(ctx, userdata);
+            if (c.fflush(stream) != 0) return fail(ctx, "flush failed");
+            return one(ctx, .{ .boolean = true });
+        }
+
+        fn typeOf(ctx: *Context, args: []const Value) anyerror![]const Value {
+            if (args.len == 0 or args[0] != .userdata) return one(ctx, .nil);
+            return one(ctx, .{ .string = if (args[0].userdata.closed) "closed file" else "file" });
+        }
+
+        fn input(ctx: *Context, args: []const Value) anyerror![]const Value {
+            if (args.len > 0) {
+                if (args[0] == .userdata) {
+                    ctx.environment.io_input = args[0].userdata;
+                } else if (args[0] == .string) {
+                    const path = args[0].string;
+                    const path_z = try ctx.allocator.dupeZ(u8, path);
+                    const stream = c.fopen(path_z, "r") orelse return fail(ctx, "cannot open file");
+                    ctx.environment.io_input = try newStream(ctx, stream);
+                } else return fail(ctx, "bad argument #1 to 'input' (string or FILE* expected)");
+            }
+            return one(ctx, .{ .userdata = try defaultInput(ctx) });
+        }
+
+        fn output(ctx: *Context, args: []const Value) anyerror![]const Value {
+            if (args.len > 0) {
+                if (args[0] == .userdata) {
+                    ctx.environment.io_output = args[0].userdata;
+                } else if (args[0] == .string) {
+                    const path = args[0].string;
+                    const path_z = try ctx.allocator.dupeZ(u8, path);
+                    const stream = c.fopen(path_z, "w") orelse return fail(ctx, "cannot open file");
+                    ctx.environment.io_output = try newStream(ctx, stream);
+                } else return fail(ctx, "bad argument #1 to 'output' (string or FILE* expected)");
+            }
+            return one(ctx, .{ .userdata = try defaultOutput(ctx) });
+        }
+
+        fn nextLine(ctx: *Context, args: []const Value) anyerror![]const Value {
+            if (args.len == 0 or args[0] != .table) return error.InvalidIteratorState;
+            const file = args[0].table.get(.{ .integer = 1 });
+            if (file != .userdata) return error.InvalidIteratorState;
+            const userdata = file.userdata;
+            if (userdata.closed) return fail(ctx, "attempt to use a closed file");
+            const stream = try streamOf(ctx, userdata);
+            const line = try readLine(ctx, stream, false);
+            if (line) |value| return one(ctx, .{ .string = value });
+            // The iterator owns the file it opened; close it at EOF.
+            if (Core.truthy(args[0].table.get(.{ .integer = 2 }))) _ = userdata.close();
+            return one(ctx, .nil);
+        }
+
+        fn lines(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const userdata: *Userdata = if (args.len > 0 and args[0] == .userdata)
+                args[0].userdata
+            else if (args.len > 0 and args[0] == .string) blk: {
+                const path_z = try ctx.allocator.dupeZ(u8, args[0].string);
+                const stream = c.fopen(path_z, "r") orelse return fail(ctx, "cannot open file");
+                break :blk try newStream(ctx, stream);
+            } else try defaultInput(ctx);
+            const state = try ctx.environment.newTable();
+            try state.set(.{ .integer = 1 }, .{ .userdata = userdata });
+            try state.set(.{ .integer = 2 }, .{ .boolean = args.len > 0 and args[0] == .string });
+            return one(ctx, try Core.statefulIterator(ctx, nextLine, .{ .table = state }));
+        }
+
+        fn tmpfile(ctx: *Context, _: []const Value) anyerror![]const Value {
+            const stream = c.tmpfile() orelse return one(ctx, .nil);
+            return one(ctx, .{ .userdata = try newStream(ctx, stream) });
+        }
+
+        fn popen(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const command = try text(ctx, args, 0, "popen");
+            if (std.mem.indexOfScalar(u8, command, 0) != null) return fail(ctx, "command contains a NUL byte");
+            const mode = if (args.len > 1 and args[1] != .nil) try text(ctx, args, 1, "popen") else "r";
+            const mode_z: [*:0]const u8 = if (std.mem.eql(u8, mode, "r")) "r" else if (std.mem.eql(u8, mode, "w")) "w" else return fail(ctx, "invalid popen mode");
+            const command_z = try ctx.allocator.dupeZ(u8, command);
+            defer ctx.allocator.free(command_z);
+            const stream = c.popen(command_z, mode_z) orelse {
+                try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, .{ .string = "popen failed" } });
+                return ctx.output.items;
+            };
+            return one(ctx, .{ .userdata = try ownedStream(ctx, stream, true) });
+        }
+
         pub fn install(env: *Core.Environment) !void {
             const table = try env.newTable();
-            const stdin = try env.newFileUserdata(@import("std").Io.File.stdin());
+            const methods = try env.newTable();
+            inline for (.{ "read", "write", "flush", "lines", "close" }) |name|
+                try methods.set(.{ .string = name }, .{ .native = @field(@This(), name) });
+            const meta = try env.newTable();
+            try meta.set(.{ .string = "__index" }, .{ .table = methods });
+            env.file_metatable = meta;
+            const stdin = try env.newFileUserdata(std.Io.File.stdin());
+            const stdout = try env.newFileUserdata(std.Io.File.stdout());
+            const stderr = try env.newFileUserdata(std.Io.File.stderr());
+            env.io_input = stdin;
+            env.io_output = stdout;
             try table.set(.{ .string = "stdin" }, .{ .userdata = stdin });
+            try table.set(.{ .string = "stdout" }, .{ .userdata = stdout });
+            try table.set(.{ .string = "stderr" }, .{ .userdata = stderr });
+            try table.set(.{ .string = "open" }, .{ .native = open });
+            try table.set(.{ .string = "close" }, .{ .native = close });
+            try table.set(.{ .string = "read" }, .{ .native = read });
+            try table.set(.{ .string = "write" }, .{ .native = write });
+            try table.set(.{ .string = "flush" }, .{ .native = flush });
+            try table.set(.{ .string = "lines" }, .{ .native = lines });
+            try table.set(.{ .string = "input" }, .{ .native = input });
+            try table.set(.{ .string = "output" }, .{ .native = output });
+            try table.set(.{ .string = "tmpfile" }, .{ .native = tmpfile });
+            try table.set(.{ .string = "popen" }, .{ .native = popen });
             try table.set(.{ .string = "type" }, .{ .native = typeOf });
             try env.registerModule("io", table);
         }
+
+        test "io exposes process streams as stable userdata identity" {
+            const Vm = @import("../vm.zig");
+            var env: Vm.Environment = .{ .allocator = std.testing.allocator };
+            defer env.deinit();
+            try Library(Vm).install(&env);
+            const io = (try env.globalTable()).get(.{ .string = "io" });
+            try std.testing.expect(io == .table);
+            const first = io.table.get(.{ .string = "stdin" });
+            try std.testing.expect(first == .userdata);
+            try std.testing.expect(first.userdata.file.handle == std.Io.File.stdin().handle);
+            try std.testing.expect(first.userdata == io.table.get(.{ .string = "stdin" }).userdata);
+            var results: std.ArrayList(Vm.Constant) = .empty;
+            defer results.deinit(env.heap());
+            var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = env.heap(), .output = &results };
+            _ = try Library(Vm).typeOf(&ctx, &.{first});
+            try std.testing.expectEqualStrings("file", results.items[0].string);
+        }
     };
-}
-
-test "io exposes the process stdin as stable userdata identity" {
-    const Core = @import("../vm.zig");
-    var env: Core.Environment = .{ .allocator = @import("std").testing.allocator };
-    defer env.deinit();
-    try Library(Core).install(&env);
-    const io = (try env.globalTable()).get(.{ .string = "io" });
-    try @import("std").testing.expect(io == .table);
-    const first = io.table.get(.{ .string = "stdin" });
-    try @import("std").testing.expect(first == .userdata);
-    try @import("std").testing.expect(first.userdata.file.handle == @import("std").Io.File.stdin().handle);
-    try @import("std").testing.expect(first.userdata == io.table.get(.{ .string = "stdin" }).userdata);
-    var output: @import("std").ArrayList(Core.Constant) = .empty;
-    defer output.deinit(env.heap());
-    var ctx: Core.NativeContext = .{ .environment = &env, .allocator = env.heap(), .output = &output };
-    _ = try Library(Core).typeOf(&ctx, &.{first});
-    try @import("std").testing.expectEqualStrings("file", output.items[0].string);
-}
-
-test "userdata metatables remain traced and unreachable userdata is swept" {
-    const Core = @import("../vm.zig");
-    const std = @import("std");
-    var env: Core.Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    const file = try env.newFileUserdata(std.Io.File.stdin());
-    const metatable = try env.newTable();
-    file.metatable = metatable;
-    try env.collect(&.{.{ .userdata = file }}, &.{});
-    try std.testing.expectEqual(@as(usize, 1), env.userdatas.items.len);
-    try std.testing.expectEqual(@as(usize, 1), env.tables.items.len);
-    try env.collect(&.{}, &.{});
-    try std.testing.expectEqual(@as(usize, 0), env.userdatas.items.len);
-    try std.testing.expectEqual(@as(usize, 0), env.tables.items.len);
 }

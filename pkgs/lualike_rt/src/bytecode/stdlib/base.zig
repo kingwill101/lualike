@@ -1,5 +1,6 @@
 //! Base library for the typed bytecode VM.
 const std = @import("std");
+const files = @import("files.zig");
 const shared = @import("../../shared/base_operations.zig");
 
 pub fn Library(comptime Core: type) type {
@@ -68,34 +69,6 @@ pub fn Library(comptime Core: type) type {
             const bytes = ctx.environment.tracked.bytes;
             ctx.output.items[ctx.output.items.len - 1] = .{ .number = @as(f64, @floatFromInt(bytes)) / 1024.0 };
             return ctx.output.items;
-        }
-        fn requireLoaded(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
-            if (args.len == 0 or args[0] != .string)
-                return Adapter.fail(ctx, null, "bad argument #1 to 'require' (string expected)");
-            const value = (try ctx.environment.loadedModules()).get(args[0]);
-            if (Core.truthy(value)) return Adapter.one(ctx, if (value == .string)
-                .{ .string = try ctx.allocator.dupe(u8, value.string) }
-            else
-                value);
-            const loader = (try ctx.environment.preloadModules()).get(args[0]);
-            if (loader != .nil) {
-                const data: Core.Constant = .{ .string = ":preload:" };
-                const returned = try ctx.callOne(loader, &.{ args[0], data });
-                const loaded = try ctx.environment.loadedModules();
-                if (returned != .nil) try loaded.set(args[0], returned);
-                if (loaded.get(args[0]) == .nil)
-                    try loaded.set(args[0], .{ .boolean = true });
-                const module = loaded.get(args[0]);
-                const owned = if (module == .string)
-                    Core.Constant{ .string = try ctx.allocator.dupe(u8, module.string) }
-                else
-                    module;
-                try ctx.output.appendSlice(ctx.environment.heap(), &.{ owned, data });
-                return ctx.output.items;
-            }
-            const message = try std.fmt.allocPrint(ctx.allocator, "module '{s}' not found (native bytecode loaders are not installed)", .{args[0].string});
-            defer ctx.allocator.free(message);
-            return Adapter.fail(ctx, null, message);
         }
         fn toNumber(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0) return Adapter.fail(ctx, null, "value expected");
@@ -204,6 +177,52 @@ pub fn Library(comptime Core: type) type {
             });
             return ctx.output.items;
         }
+        pub const CompiledChunk = union(enum) {
+            function: Core.Constant,
+            failure: []const u8,
+        };
+
+        /// Compiles source or a binary chunk into a closure. Failure text is
+        /// allocated in `ctx.allocator` so callers can report it Lua-style.
+        pub fn compileChunk(ctx: *Core.NativeContext, source: []const u8, env_value: ?Core.Constant) anyerror!CompiledChunk {
+            const binary = source.len != 0 and source[0] == 0x1b;
+            // The arena's backing slabs are tracked once; transferring the
+            // arena to the environment changes ownership, not accounting.
+            var arena = std.heap.ArenaAllocator.init(ctx.environment.heap());
+            defer arena.deinit();
+            const allocator = arena.allocator();
+            var diagnostic: @import("../compiler.zig").Diagnostic = .{};
+            const prototype = if (binary) blk: {
+                const bytes = try allocator.dupe(u8, source);
+                const p = try allocator.create(Core.Prototype);
+                p.* = Core.parse(allocator, bytes) catch |err|
+                    return .{ .failure = try ctx.allocator.dupe(u8, @errorName(err)) };
+                break :blk p;
+            } else @import("../compiler.zig").compileDiagnosed(allocator, source, &diagnostic) catch |err|
+                return .{ .failure = try ctx.allocator.dupe(u8, diagnostic.message orelse @errorName(err)) };
+            _ = Core.prepare(allocator, prototype.*) catch |err|
+                return .{ .failure = try ctx.allocator.dupe(u8, @errorName(err)) };
+            const strings = try ctx.environment.strings();
+            const checkpoint = strings.checkpoint();
+            Core.ownLiterals(ctx.environment, prototype.*) catch |err| {
+                strings.rollback(checkpoint);
+                return .{ .failure = try ctx.allocator.dupe(u8, @errorName(err)) };
+            };
+            ctx.environment.retainCode(&arena) catch |err| {
+                strings.rollback(checkpoint);
+                return .{ .failure = try ctx.allocator.dupe(u8, @errorName(err)) };
+            };
+            const closure = try ctx.environment.newFunction(prototype);
+            for (closure.upvalues, 0..) |*slot, index| {
+                const cell = try ctx.environment.newCell();
+                if (index == 0) {
+                    const value = env_value orelse Core.Constant{ .table = try ctx.environment.globalTable() };
+                    cell.closed = try ctx.environment.ownCapture(value);
+                }
+                slot.* = cell;
+            }
+            return .{ .function = .{ .function = closure } };
+        }
         fn loadChunk(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0 or args[0] != .string)
                 return Adapter.fail(ctx, null, "load currently requires a source or binary string");
@@ -214,40 +233,63 @@ pub fn Library(comptime Core: type) type {
                 return Adapter.fail(ctx, null, "load mode must be a string") else "bt";
             if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
                 return loadFailure(ctx, "chunk type is not permitted by load mode");
-            // The arena's backing slabs are tracked once; transferring the
-            // arena to the environment changes ownership, not accounting.
-            var arena = std.heap.ArenaAllocator.init(ctx.environment.heap());
-            defer arena.deinit();
-            const allocator = arena.allocator();
-            var diagnostic: @import("../compiler.zig").Diagnostic = .{};
-            const prototype = if (binary) blk: {
-                const bytes = try allocator.dupe(u8, source);
-                const p = try allocator.create(Core.Prototype);
-                p.* = Core.parse(allocator, bytes) catch |err| return loadFailure(ctx, @errorName(err));
-                break :blk p;
-            } else @import("../compiler.zig").compileDiagnosed(allocator, source, &diagnostic) catch |err|
-                return loadFailure(ctx, diagnostic.message orelse @errorName(err));
-            _ = Core.prepare(allocator, prototype.*) catch |err| return loadFailure(ctx, @errorName(err));
-            const strings = try ctx.environment.strings();
-            const checkpoint = strings.checkpoint();
-            Core.ownLiterals(ctx.environment, prototype.*) catch |err| {
-                strings.rollback(checkpoint);
-                return loadFailure(ctx, @errorName(err));
+            const chunk = try compileChunk(ctx, source, if (args.len > 3) args[3] else null);
+            return switch (chunk) {
+                .function => |value| Adapter.one(ctx, value),
+                .failure => |message| loadFailure(ctx, message),
             };
-            ctx.environment.retainCode(&arena) catch |err| {
-                strings.rollback(checkpoint);
-                return loadFailure(ctx, @errorName(err));
+        }
+        fn loadFile(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0 or args[0] != .string)
+                return Adapter.fail(ctx, null, "bad argument #1 to 'loadfile' (string expected)");
+            const path = args[0].string;
+            const source = (files.readFile(ctx.allocator, path, Core.max_chunk_bytes) catch |err|
+                return loadFailure(ctx, @errorName(err))) orelse
+                return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "cannot open {s}", .{path}));
+            const binary = source.len != 0 and source[0] == 0x1b;
+            const mode = if (args.len > 1 and args[1] != .nil) Adapter.text(args[1]) orelse
+                return Adapter.fail(ctx, null, "loadfile mode must be a string") else "bt";
+            if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
+                return loadFailure(ctx, "chunk type is not permitted by load mode");
+            const chunk = try compileChunk(ctx, source, if (args.len > 2) args[2] else null);
+            return switch (chunk) {
+                .function => |value| Adapter.one(ctx, value),
+                .failure => |message| loadFailure(ctx, message),
             };
-            const closure = try ctx.environment.newFunction(prototype);
-            for (closure.upvalues, 0..) |*slot, index| {
-                const cell = try ctx.environment.newCell();
-                if (index == 0) {
-                    const value = if (args.len > 3) args[3] else Core.Constant{ .table = try ctx.environment.globalTable() };
-                    cell.closed = try ctx.environment.ownCapture(value);
-                }
-                slot.* = cell;
+        }
+        fn doFile(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            const loaded = try loadFile(ctx, args[0..@min(args.len, 1)]);
+            const first = loaded[0];
+            if (first == .nil) {
+                const message = if (loaded.len > 1 and loaded[1] == .string) loaded[1].string else "cannot load file";
+                return Adapter.fail(ctx, null, message);
             }
-            return Adapter.one(ctx, .{ .function = closure });
+            ctx.output.clearRetainingCapacity();
+            try ctx.callAll(first, &.{}, ctx.output);
+            return ctx.output.items;
+        }
+        fn warn(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0) return &.{};
+            if (args[0] == .string) {
+                const first = args[0].string;
+                if (std.mem.eql(u8, first, "@off") or std.mem.eql(u8, first, "@on")) {
+                    ctx.environment.warnings_enabled = std.mem.eql(u8, first, "@on");
+                    return &.{};
+                }
+            }
+            if (ctx.environment.warnings_enabled) {
+                var message = std.Io.Writer.Allocating.init(ctx.allocator);
+                defer message.deinit();
+                try message.writer.writeAll("Lua warning: ");
+                for (args, 0..) |value, i| {
+                    if (i != 0) try message.writer.writeByte('\t');
+                    var buf: [64]u8 = undefined;
+                    try message.writer.writeAll(try Core.valueText(&buf, value));
+                }
+                try message.writer.writeByte('\n');
+                try @import("io.zig").Library(Core).writeWarning(ctx, message.written());
+            }
+            return &.{};
         }
         pub fn install(env: *Core.Environment) !void {
             try env.set("rawget", .{ .native = rawGet });
@@ -256,14 +298,16 @@ pub fn Library(comptime Core: type) type {
             try env.set("getmetatable", .{ .native = getMetatable });
             try env.set("setmetatable", .{ .native = setMetatable });
             try env.set("load", .{ .native = loadChunk });
+            try env.set("loadfile", .{ .native = loadFile });
+            try env.set("dofile", .{ .native = doFile });
             try env.set("tonumber", .{ .native = toNumber });
             try env.set("tostring", .{ .native = toString });
             try env.set("next", .{ .native = nextValue });
             try env.set("pairs", .{ .native = Core.pairsCall });
             try env.set("ipairs", .{ .native = ipairsValues });
             try env.set("rawset", .{ .native = rawSet });
-            try env.set("require", .{ .native = requireLoaded });
             try env.set("print", .{ .native = printValues });
+            try env.set("warn", .{ .native = warn });
             try env.set("collectgarbage", .{ .native = collectGarbage });
             try env.set("assert", .{ .native = Common.assertValues });
             try env.set("type", .{ .native = Common.typeValues });
