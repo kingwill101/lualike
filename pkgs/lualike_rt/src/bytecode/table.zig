@@ -1,6 +1,8 @@
 //! Typed raw table storage for the bytecode VM, without metamethod dispatch.
 const std = @import("std");
 
+const insert_tripwire = @import("../testing/tripwire.zig").module(enum { copy_value, publish_entry }, error{OutOfMemory});
+
 pub fn Table(comptime Value: type) type {
     return struct {
         const Self = @This();
@@ -201,8 +203,10 @@ pub fn Table(comptime Value: type) type {
                 if (cost > self.budget.* + self.removed_bytes) return error.TableMemoryLimit;
                 const owned_key = try self.copy(key);
                 errdefer self.free(owned_key);
+                try insert_tripwire.check(.copy_value);
                 const owned_value = try self.copy(value);
                 errdefer self.free(owned_value);
+                try insert_tripwire.check(.publish_entry);
                 try self.entries.put(self.allocator, owned_key, owned_value);
                 // Lua does not promise traversal stability when new keys are
                 // added. Discard cursors before a future entries relocation.
@@ -237,4 +241,37 @@ pub fn Table(comptime Value: type) type {
             return low;
         }
     };
+}
+
+test "failed insertion preserves table credits and removed-key cursors" {
+    const V = @import("vm.zig").Constant;
+    var budget: usize = 4096;
+    var table: Table(V) = .{ .allocator = std.testing.allocator, .budget = &budget };
+    defer table.deinit();
+    try table.reserve(3);
+    const old: V = .{ .string = "removed" };
+    const keep: V = .{ .string = "live" };
+    const key: V = .{ .string = "new" };
+    const value: V = .{ .string = "value" };
+    try table.set(old, value);
+    try table.set(keep, value);
+    try table.set(old, .nil);
+    const credit = budget;
+    const slots = table.reserved_slots;
+    const cursor = try table.next(old);
+    inline for (std.meta.tags(insert_tripwire.FailPoint)) |point| {
+        insert_tripwire.errorAlways(point, error.OutOfMemory);
+        defer insert_tripwire.reset();
+        try std.testing.expectError(error.OutOfMemory, table.set(key, value));
+        try insert_tripwire.end(.reset);
+        try std.testing.expectEqualDeep(cursor, try table.next(old));
+        try std.testing.expectEqualDeep(value, table.get(keep));
+        try std.testing.expect(table.get(key) == .nil);
+        try std.testing.expectEqual(credit, budget);
+        try std.testing.expectEqual(slots, table.reserved_slots);
+    }
+    try table.set(key, value);
+    try std.testing.expectEqualDeep(value, table.get(key));
+    try std.testing.expectEqual(slots - 1, table.reserved_slots);
+    try std.testing.expectError(error.InvalidNextKey, table.next(old));
 }

@@ -3,6 +3,8 @@ const std = @import("std");
 
 const closure_tripwire = @import("../testing/tripwire.zig").module(enum { upvalue_slots, register_function }, error{OutOfMemory});
 
+const collection_tripwire = @import("../testing/tripwire.zig").module(enum { finalizer_queue, sweep_queue }, error{OutOfMemory});
+
 pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell: type) type {
     return struct {
         const Self = @This();
@@ -477,6 +479,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             for (self.finalizers.items) |table| {
                 if (!marks.tables.contains(table)) try candidates.append(allocator, table);
             }
+            if (candidates.items.len != 0) try collection_tripwire.check(.finalizer_queue);
             try self.pending_finalizers.ensureUnusedCapacity(self.heap(), candidates.items.len);
             // Weak values disappear before resurrection. Weak keys survive
             // while their objects await finalization.
@@ -511,6 +514,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 try table.prepareRemovals(@intCast(removals.items.len - before));
             }
             const count = self.threads.items.len + self.tables.items.len + self.functions.items.len + self.cells.items.len + self.userdatas.items.len;
+            try collection_tripwire.check(.sweep_queue);
             try self.sweep_queue.ensureUnusedCapacity(allocator, count);
             for (removals.items) |entry| try entry.table.set(entry.key, .nil);
 
@@ -604,4 +608,41 @@ test "closure allocation rolls back heap ownership and budget at each tripwire" 
     }
     const second = try env.newFunction(&proto);
     try std.testing.expectEqualSlices(*vm.Closure, &.{ first, second }, env.functions.items);
+}
+
+test "collection preflight preserves weak entries and pending finalizer order on failure" {
+    const vm = @import("vm.zig");
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const weak = try env.newTable();
+    const mode = try env.newTable();
+    try mode.set(.{ .string = "__mode" }, .{ .string = "v" });
+    try env.setTableMetatable(weak, mode);
+    const victim = try env.newTable();
+    const meta = try env.newTable();
+    try meta.set(.{ .string = "__gc" }, .{ .native = struct {
+        fn finalize(_: *vm.NativeContext, _: []const vm.Constant) anyerror![]const vm.Constant {
+            return &.{};
+        }
+    }.finalize });
+    try env.setTableMetatable(victim, meta);
+    const key: vm.Constant = .{ .string = "victim" };
+    try weak.set(key, .{ .table = victim });
+    const roots = [_]vm.Constant{.{ .table = weak }};
+    inline for (std.meta.tags(collection_tripwire.FailPoint)) |point| {
+        collection_tripwire.errorAlways(point, error.OutOfMemory);
+        defer collection_tripwire.reset();
+        try std.testing.expectError(error.OutOfMemory, env.collect(&roots, &.{}));
+        try collection_tripwire.end(.reset);
+        try std.testing.expectEqual(victim, weak.get(key).table);
+        try std.testing.expectEqualSlices(*vm.Table, &.{victim}, env.finalizers.items);
+        try std.testing.expectEqual(0, env.pending_finalizers.items.len);
+        try std.testing.expectEqual(0, env.sweep_queue.items.len);
+    }
+    for (0..2) |_| {
+        try env.collect(&roots, &.{});
+        try std.testing.expect(weak.get(key) == .nil);
+        try std.testing.expectEqual(0, env.finalizers.items.len);
+        try std.testing.expectEqualSlices(*vm.Table, &.{victim}, env.pending_finalizers.items);
+    }
 }

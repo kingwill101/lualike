@@ -1,6 +1,8 @@
 //! Reusable VM frames. Open captures address a frame/index, not a movable slot.
 const std = @import("std");
 
+const reset_tripwire = @import("../testing/tripwire.zig").module(enum { register_storage, vararg_storage }, error{OutOfMemory});
+
 /// An interrupted VM instruction waiting on a Lua metamethod/iterator frame.
 /// Results land in the caller's registers before `finishPendingOp` runs, so
 /// the saved state is only the small amount needed to finish the opcode.
@@ -60,6 +62,18 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         unwind_reason: ?Value = null,
 
         pub fn reset(self: *Self, allocator: std.mem.Allocator, function: *const Function, args: []const Value, base: usize, count: ?usize) !void {
+            const proto = function.prototype;
+            const extra = if (proto.flags & 3 != 0) args.len -| proto.parameter_count else 0;
+            // A tail call reuses a live frame. Reserve both buffers before
+            // replacing the old function, registers or unwind state.
+            if (proto.max_stack > self.registers.capacity) {
+                try reset_tripwire.check(.register_storage);
+                try self.registers.ensureTotalCapacity(allocator, proto.max_stack);
+            }
+            if (extra > self.varargs.capacity) {
+                try reset_tripwire.check(.vararg_storage);
+                try self.varargs.ensureTotalCapacity(allocator, extra);
+            }
             self.function = function;
             self.pc = 0;
             self.open_top = null;
@@ -77,14 +91,12 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.captures.clearRetainingCapacity();
             @memset(&self.loop_ready, false);
             @memset(&self.to_be_closed, false);
-            const proto = function.prototype;
-            try self.registers.resize(allocator, proto.max_stack);
+            self.registers.items.len = proto.max_stack;
             @memset(self.registers.items, null);
             for (0..proto.parameter_count) |index|
                 self.registers.items[index] = if (index < args.len) args[index] else .nil;
             self.varargs.clearRetainingCapacity();
-            if (proto.flags & 3 != 0 and args.len > proto.parameter_count)
-                try self.varargs.appendSlice(allocator, args[proto.parameter_count..]);
+            if (extra != 0) self.varargs.appendSliceAssumeCapacity(args[proto.parameter_count..]);
             self.extra_args = self.varargs.items.len;
             self.protected_prefixes = 0;
         }
@@ -119,4 +131,36 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.varargs.deinit(allocator);
         }
     };
+}
+
+test "frame reset allocation failure preserves the active invocation for unwinding" {
+    const vm = @import("vm.zig");
+    const allocator = std.testing.allocator;
+    const old_proto: vm.Prototype = .{ .code = &.{}, .constants = &.{}, .parameter_count = 1, .max_stack = 2, .flags = 1, .upvalue_count = 0, .child_count = 0 };
+    var new_proto = old_proto;
+    new_proto.max_stack = 64;
+    const old: vm.Closure = .{ .prototype = &old_proto, .upvalues = &.{} };
+    const new: vm.Closure = .{ .prototype = &new_proto, .upvalues = &.{} };
+    var frame: Frame(vm.Constant, vm.Closure, vm.Upvalue) = .{ .function = &old };
+    defer frame.deinit(allocator);
+    try frame.reset(allocator, &old, &.{ .{ .integer = 4 }, .{ .integer = 9 } }, 2, 1);
+    frame.pc = 7;
+    frame.to_be_closed[0] = true;
+    const args = [_]vm.Constant{.{ .integer = 33 }} ** 100;
+    inline for (std.meta.tags(reset_tripwire.FailPoint)) |point| {
+        reset_tripwire.errorAlways(point, error.OutOfMemory);
+        defer reset_tripwire.reset();
+        try std.testing.expectError(error.OutOfMemory, frame.reset(allocator, &new, &args, 1, null));
+        try reset_tripwire.end(.reset);
+        try std.testing.expectEqual(&old, frame.function);
+        try std.testing.expectEqual(7, frame.pc);
+        try std.testing.expect(frame.to_be_closed[0]);
+        try std.testing.expectEqual(2, frame.registers.items.len);
+        try std.testing.expectEqual(4, frame.registers.items[0].?.integer);
+        try std.testing.expectEqual(9, frame.varargs.items[0].integer);
+    }
+    try frame.reset(allocator, &new, &args, 1, null);
+    try std.testing.expectEqual(&new, frame.function);
+    try std.testing.expect(!frame.to_be_closed[0]);
+    try std.testing.expectEqualSlices(vm.Constant, args[1..], frame.varargs.items);
 }

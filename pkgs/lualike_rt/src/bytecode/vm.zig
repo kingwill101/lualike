@@ -2769,6 +2769,8 @@ test {
     _ = @import("collector_tests.zig");
     _ = @import("../testing/tripwire.zig");
     _ = @import("environment.zig");
+    _ = @import("frame.zig");
+    _ = @import("table.zig");
     _ = @import("reader.zig");
     _ = @import("opcodes.zig");
     _ = @import("validation.zig");
