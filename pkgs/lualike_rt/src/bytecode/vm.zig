@@ -2536,17 +2536,6 @@ const Execution = struct {
                 caller.failed_close_trace = trace;
             }
         }
-        if (@import("builtin").is_test and self.native_depth == 0 and self.parent == null) {
-            for (self.stack.items[self.stack.items.len -| 8..]) |frame| {
-                std.debug.print("Uncaught {s}: PC {d}, parameters={d}\n", .{ @errorName(err), frame.pc, frame.function.prototype.parameter_count });
-                for (frame.registers.items[0..frame.function.prototype.parameter_count]) |slot| {
-                    if (slot) |value| {
-                        var buffer: [64]u8 = undefined;
-                        std.debug.print("  argument: {s}\n", .{valueText(&buffer, value) catch "?"});
-                    }
-                }
-            }
-        }
         if (self.env.current_thread) |thread| {
             if (active == error.LuaError and thread.state != null and self.stack == &thread.state.?.stack) return active;
         }

@@ -308,6 +308,9 @@ pub fn Library(comptime Core: type) type {
                 };
                 if (ctx.environment.output != null and userdata.closer == null and userdata.file.handle == std.Io.File.stdout().handle) {
                     try ctx.environment.writeOutput(bytes);
+                } else if (ctx.environment.stderr != null and userdata.closer == null and userdata.file.handle == std.Io.File.stderr().handle) {
+                    const sink = ctx.environment.stderr.?;
+                    try sink.write(sink.context, bytes);
                 } else if (c.fwrite(bytes.ptr, 1, bytes.len, stream) != bytes.len) {
                     return ioError(ctx, c.lualike_errno());
                 }

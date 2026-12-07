@@ -387,6 +387,9 @@ fn runPinnedSuiteResult(
     defer environment.deinit();
     var output: TestOutput = .{};
     defer output.deinit();
+    var stderr: TestOutput = .{};
+    defer stderr.deinit();
+    environment.stderr = .{ .context = &stderr, .write = TestOutput.write };
     environment.output = .{ .context = &output, .write = TestOutput.write };
     try vm.openLibraries(&environment);
     try environment.set("_soft", .{ .boolean = true });
@@ -410,6 +413,7 @@ fn runPinnedSuiteResult(
     }
     const prototype = try vm.parse(arena.allocator(), bytes);
     try vm.ownLiterals(&environment, prototype);
+    errdefer if (stderr.bytes.items.len > 0) std.debug.print("Suite stderr:\n{s}\n", .{stderr.bytes.items});
     const result = vm.executeWithEnvironment(arena.allocator(), prototype, &environment) catch |err| {
         std.debug.print("Suite output before failure:\n{s}\n", .{output.bytes.items});
         if (environment.last_error) |value| {

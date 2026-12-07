@@ -216,11 +216,7 @@ fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
                     return error.InvalidRegister;
                 }
             },
-            else => {
-                if (@import("builtin").is_test)
-                    std.debug.print("Unsupported bytecode opcode {d} at PC {d} (parameters={d})\n", .{ op, pc, proto.parameter_count });
-                return error.UnsupportedOpcode;
-            },
+            else => return error.UnsupportedOpcode,
         }
     }
     // No branch may land in an EXTRAARG or arithmetic companion word. Check all

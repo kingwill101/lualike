@@ -2911,6 +2911,16 @@ test "load — print call" {
     defer lualike_freestate(L);
     lualike_openlibs(L);
 
+    const Capture = struct {
+        var output: std.Io.Writer.Allocating = undefined;
+        fn write(_: *State, bytes: [*:0]u8) callconv(.c) void {
+            output.writer.writeAll(mem.span(bytes)) catch unreachable;
+        }
+    };
+    Capture.output = .init(testing.allocator);
+    defer Capture.output.deinit();
+    L.print_fn = &Capture.write;
+
     const src_str = String.init("print(\"hello\")") catch return error.NoMem;
     var fn_args: [1]Value = .{Value{ .type = .string, ._pad = undefined, .payload = .{ .s = src_str } }};
     var r: [1]Value = @splat(nilV());
@@ -2920,6 +2930,7 @@ test "load — print call" {
 
     var call_result: [1]Value = @splat(nilV());
     lualike_call(L, &call_result[0], &r[0], undefined, 0);
+    try testing.expectEqualStrings("hello\n", Capture.output.written());
     // print returns nil
     try testing.expectEqual(Type.nil, call_result[0].type);
 }

@@ -62,10 +62,12 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         last_error: ?Value = null,
         /// Borrowed host roots that must remain live across collections.
         external_roots: []const Value = &.{},
-        output: ?struct {
+        output: ?OutputSink = null,
+        stderr: ?OutputSink = null,
+        const OutputSink = struct {
             context: *anyopaque,
             write: *const fn (*anyopaque, []const u8) anyerror!void,
-        } = null,
+        };
         pub const GcMode = enum { incremental, generational };
         pub const GcParams = struct { pause: usize = 250, stepmul: usize = 200, stepsize: usize = 9600, minormul: usize = 20, majorminor: usize = 50, minormajor: usize = 68 };
         const Cohort = struct { old: usize = 0, survival: usize = 0 };
