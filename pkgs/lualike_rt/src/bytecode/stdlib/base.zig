@@ -225,6 +225,14 @@ pub fn Library(comptime Core: type) type {
             });
             return ctx.output.items;
         }
+        fn loadError(ctx: *Core.NativeContext, err: anyerror) ![]const Core.Constant {
+            if (err == error.LuaError) {
+                var buffer: [64]u8 = undefined;
+                if (ctx.environment.last_error) |reason| return loadFailure(ctx, try Core.valueText(&buffer, reason));
+            }
+            return loadFailure(ctx, @errorName(err));
+        }
+
         pub const CompiledChunk = union(enum) {
             function: Core.Constant,
             failure: []const u8,
@@ -313,12 +321,7 @@ pub fn Library(comptime Core: type) type {
                 .string, .integer, .number => try Core.valueText(&number_buffer, args[0]),
                 .function, .native => blk: {
                     while (true) {
-                        const part = ctx.callOne(args[0], &.{}) catch |err| {
-                            if (err == error.LuaError) {
-                                if (ctx.environment.last_error) |reason| return loadFailure(ctx, try Core.valueText(&number_buffer, reason));
-                            }
-                            return loadFailure(ctx, @errorName(err));
-                        };
+                        const part = ctx.callOne(args[0], &.{}) catch |err| return loadError(ctx, err);
                         const bytes = switch (part) {
                             .nil => break,
                             .string, .integer, .number => try Core.valueText(&number_buffer, part),
@@ -373,10 +376,10 @@ pub fn Library(comptime Core: type) type {
             const mode = try loadMode(ctx, args, 1, "loadfile");
             const bytes = if (path) |filename| blk: {
                 const virtual = ctx.environment.readHostFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err|
-                    return loadFailure(ctx, @errorName(err));
-                const resolved = virtual orelse if (ctx.environment.provides(.module_file)) null else files.readFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err| return loadFailure(ctx, @errorName(err));
+                    return loadError(ctx, err);
+                const resolved = virtual orelse if (ctx.environment.provides(.module_file)) null else files.readFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err| return loadError(ctx, err);
                 break :blk resolved orelse return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "cannot open {s}", .{filename}));
-            } else readStdin(ctx, Core.max_chunk_bytes) catch |err| return loadFailure(ctx, @errorName(err));
+            } else readStdin(ctx, Core.max_chunk_bytes) catch |err| return loadError(ctx, err);
             const source = files.chunkBody(bytes);
             const binary = source.len != 0 and source[0] == 0x1b;
             if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)

@@ -23,6 +23,12 @@ class DelayedFiles extends FileManager {
 
 class RejectingStream extends RecordingDevice {
   @override
+  Future<ReadResult> read([String format = 'l']) async {
+    await Future<void>.delayed(Duration.zero);
+    return ReadResult(null, 'device read rejected');
+  }
+
+  @override
   Future<WriteResult> writeBytes(List<int> value) async =>
       WriteResult(false, 'device write rejected');
 
@@ -841,6 +847,23 @@ void main() {
     input.chunks.addAll([utf8.encode('return '), utf8.encode('42')]);
     expect(await lua.execute('return dofile()'), 42);
     expect(input.reads.length, 6);
+  });
+
+  test('stdin load errors preserve the asynchronous device message', () async {
+    final lua = LuaLike(runtime: ZigLuaRuntime(input: RejectingStream()));
+    addTearDown(lua.close);
+    expect(
+      await lua.execute(
+        'local f, msg = loadfile(); assert(f == nil); return msg:find("device read rejected", 1, true) ~= nil',
+      ),
+      true,
+    );
+    expect(
+      await lua.execute(
+        'local ok, msg = pcall(dofile); assert(not ok); return msg:find("device read rejected", 1, true) ~= nil',
+      ),
+      true,
+    );
   });
 
   test('facade and binary entry point share a bytecode session', () async {
