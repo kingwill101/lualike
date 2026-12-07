@@ -51,8 +51,8 @@ pub fn Library(comptime Core: type) type {
             if (index >= args.len or args[index] != .userdata)
                 return fail(ctx, try std.fmt.allocPrint(
                     ctx.allocator,
-                    "bad argument #{d} to '{s}' (FILE* expected)",
-                    .{ index + 1, name },
+                    "bad argument #{d} to '{s}' (FILE* expected, got {s})",
+                    .{ index + 1, name, if (index >= args.len) "no value" else shared.typeName(std.meta.activeTag(args[index])) },
                 ));
             return args[index].userdata;
         }
@@ -259,9 +259,16 @@ pub fn Library(comptime Core: type) type {
             return one(ctx, .{ .integer = @intCast(written) });
         }
 
+        fn validMode(mode: []const u8) bool {
+            if (mode.len == 0 or std.mem.indexOfScalar(u8, "rwa", mode[0]) == null) return false;
+            const start: usize = if (mode.len > 1 and mode[1] == '+') 2 else 1;
+            return std.mem.allEqual(u8, mode[start..], 'b');
+        }
+
         fn open(ctx: *Context, args: []const Value) anyerror![]const Value {
             const path = try text(ctx, args, 0, "open");
             const mode = if (args.len > 1) try text(ctx, args, 1, "open") else "r";
+            if (!validMode(std.mem.sliceTo(mode, 0))) return fail(ctx, "bad argument #2 to 'io.open' (invalid mode)");
             const path_z = try ctx.allocator.dupeZ(u8, path);
             const mode_z = try ctx.allocator.dupeZ(u8, mode);
             if (c.fopen(path_z, mode_z)) |stream| {
@@ -277,10 +284,15 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn close(ctx: *Context, args: []const Value) anyerror![]const Value {
-            const userdata = if (args.len > 0 and args[0] == .userdata)
-                args[0].userdata
-            else
-                try defaultOutput(ctx);
+            const userdata = if (args.len == 0 or args[0] == .nil) try defaultOutput(ctx) else try fileArg(ctx, args, 0, "close");
+            return closeFile(ctx, userdata);
+        }
+
+        fn methodClose(ctx: *Context, args: []const Value) anyerror![]const Value {
+            return closeFile(ctx, try fileArg(ctx, args, 0, "close"));
+        }
+
+        fn closeFile(ctx: *Context, userdata: *Userdata) anyerror![]const Value {
             if (userdata.closed) return fail(ctx, "attempt to use a closed file");
             if (userdata.closer == null) {
                 try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, .{ .string = "cannot close standard file" } });
@@ -393,10 +405,12 @@ pub fn Library(comptime Core: type) type {
         pub fn install(env: *Core.Environment) !void {
             const table = try env.newTable();
             const methods = try env.newTable();
-            inline for (.{ "read", "write", "flush", "lines", "close" }) |name|
+            try methods.set(.{ .string = "close" }, .{ .native = methodClose });
+            inline for (.{ "read", "write", "flush", "lines" }) |name|
                 try methods.set(.{ .string = name }, .{ .native = @field(@This(), name) });
             const meta = try env.newTable();
             try meta.set(.{ .string = "__index" }, .{ .table = methods });
+            try meta.set(.{ .string = "__name" }, .{ .string = "FILE*" });
             env.file_metatable = meta;
             const stdin = try env.newFileUserdata(std.Io.File.stdin());
             const stdout = try env.newFileUserdata(std.Io.File.stdout());
@@ -419,23 +433,36 @@ pub fn Library(comptime Core: type) type {
             try table.set(.{ .string = "type" }, .{ .native = typeOf });
             try env.registerModule("io", table);
         }
-
-        test "io exposes process streams as stable userdata identity" {
-            const Vm = @import("../vm.zig");
-            var env: Vm.Environment = .{ .allocator = std.testing.allocator };
-            defer env.deinit();
-            try Library(Vm).install(&env);
-            const io = (try env.globalTable()).get(.{ .string = "io" });
-            try std.testing.expect(io == .table);
-            const first = io.table.get(.{ .string = "stdin" });
-            try std.testing.expect(first == .userdata);
-            try std.testing.expect(first.userdata.file.handle == std.Io.File.stdin().handle);
-            try std.testing.expect(first.userdata == io.table.get(.{ .string = "stdin" }).userdata);
-            var results: std.ArrayList(Vm.Constant) = .empty;
-            defer results.deinit(env.heap());
-            var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = env.heap(), .output = &results };
-            _ = try Library(Vm).typeOf(&ctx, &.{first});
-            try std.testing.expectEqualStrings("file", results.items[0].string);
-        }
     };
+}
+
+test "io exposes process streams as stable userdata identity" {
+    const Vm = @import("../vm.zig");
+    var env: Vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try Library(Vm).install(&env);
+    const io = (try env.globalTable()).get(.{ .string = "io" });
+    try std.testing.expect(io == .table);
+    const first = io.table.get(.{ .string = "stdin" });
+    try std.testing.expect(first == .userdata);
+    try std.testing.expect(first.userdata.file.handle == std.Io.File.stdin().handle);
+    try std.testing.expect(first.userdata == io.table.get(.{ .string = "stdin" }).userdata);
+    var results: std.ArrayList(Vm.Constant) = .empty;
+    defer results.deinit(env.heap());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &results };
+    try std.testing.expectEqualStrings("FILE*", first.userdata.metatable.?.get(.{ .string = "__name" }).string);
+    try std.testing.expectError(error.LuaError, Library(Vm).methodClose(&ctx, &.{}));
+    try std.testing.expect(std.mem.endsWith(u8, env.last_error.?.string, "got no value)"));
+    try std.testing.expectError(error.LuaError, Library(Vm).close(&ctx, &.{.{ .integer = 42 }}));
+    try std.testing.expect(std.mem.endsWith(u8, env.last_error.?.string, "got number)"));
+    _ = try Library(Vm).typeOf(&ctx, &.{first});
+    try std.testing.expectEqualStrings("file", results.items[0].string);
+}
+
+test "io.open validates Lua mode ordering" {
+    const Io = Library(@import("../vm.zig"));
+    for ([_][]const u8{ "r", "r+", "wb", "a+b", "r+bb" }) |mode| try std.testing.expect(Io.validMode(mode));
+    for ([_][]const u8{ "", "+", "rw", "rb+", "r+bk", "b" }) |mode| try std.testing.expect(!Io.validMode(mode));
 }
