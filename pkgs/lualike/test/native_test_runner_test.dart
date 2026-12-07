@@ -21,27 +21,21 @@ void main() {
     expect(runner.testFiles, isNot(contains('all.lua')));
   });
 
-  test('native-rt is an explicit existing-runner mode', () {
-    final options = runner.TestRunner().argParser.parse(['--native-rt']);
-    expect(options['native-rt'], isTrue);
-    expect(options['all-engines'], isFalse);
-  });
-
-  test('native-rt rejects incompatible engine flags before compiling', () {
+  test('runner rejects the removed source interpreter flag', () {
     expect(
-      () => runner.TestRunner().run(['--native-rt', '--ir']),
-      throwsArgumentError,
+      () => runner.TestRunner().argParser.parse(['--native-rt']),
+      throwsFormatException,
     );
   });
 
   test('native-bytecode parses as a separate runner mode', () {
     final options = runner.TestRunner().argParser.parse(['--native-bytecode']);
     expect(options['native-bytecode'], isTrue);
-    expect(options['native-rt'], isFalse);
+    expect(options['all-engines'], isFalse);
   });
 
   test('native-bytecode rejects incompatible modes before compiling', () {
-    for (final flag in ['--native-rt', '--ir', '--lua-bytecode', '--debug']) {
+    for (final flag in ['--all-engines', '--ir', '--lua-bytecode', '--debug']) {
       expect(
         () => runner.TestRunner().run(['--native-bytecode', flag]),
         throwsArgumentError,
@@ -102,34 +96,16 @@ void main() {
       },
     );
 
-    test('passes source path without calling stub dofile', () async {
-      final results = await runner.runTests(
-        tests: [script.path],
-        lualikeBinaryPath: executable.path,
-        nativeRt: true,
-        soft: false,
-        port: false,
-        timeoutSeconds: 5,
-      );
-      expect(results.single.passed, isTrue);
-      expect(results.single.output, [
-        '-e',
-        '_port = false; _soft = false',
-        script.path,
-      ]);
-    });
-
     test('inline code uses the same result and timeout machinery', () async {
       final results = await runner.runTests(
         inlineCode: 'assert(2 + 2 == 4)',
         lualikeBinaryPath: executable.path,
-        nativeRt: true,
         timeoutSeconds: 5,
       );
       expect(results.single.passed, isTrue);
       expect(results.single.output, [
         '-e',
-        '_port = true; _soft = true',
+        "_port = true; _soft = true; package.path = 'luascripts/test/?.lua;' .. package.path",
         '-e',
         'assert(2 + 2 == 4)',
       ]);
@@ -209,13 +185,12 @@ void main() {
       final results = await runner.runTests(
         tests: ['api.lua'],
         lualikeBinaryPath: executable.path,
-        nativeRt: true,
         timeoutSeconds: 5,
       );
       expect(results.single.passed, isTrue);
       expect(
         results.single.output.last,
-        File('luascripts/test/api.lua').absolute.path,
+        contains(File('luascripts/test/api.lua').absolute.path),
       );
     });
   }, skip: Platform.isWindows ? 'POSIX argv fixture' : false);

@@ -226,18 +226,15 @@ Future<SmartCompileResult> compile({
   String? dartPath,
   String? binaryPath,
   String cacheDir = '.build_cache',
-  bool nativeRt = false,
   bool nativeBytecode = false,
 }) async {
   final compiler = SmartCompiler(
-    projectRoot: nativeRt || nativeBytecode
-        ? path.absolute('../lualike_rt')
-        : '.',
+    projectRoot: nativeBytecode ? path.absolute('../lualike_rt') : '.',
     dartPath: dartPath ?? getExecutableName('dart'),
     cacheDir: path.absolute(cacheDir),
     binaryName: binaryPath ?? 'lualike',
     target: nativeBytecode ? 'bin/bytecode.dart' : 'bin/main.dart',
-    sourceDirectories: nativeRt || nativeBytecode
+    sourceDirectories: nativeBytecode
         ? const [
             'bin',
             'lib',
@@ -410,7 +407,6 @@ Future<List<TestResult>> runTests({
   bool debug = false, // new debug parameter
   bool ir = false,
   bool luaBytecode = false,
-  bool nativeRt = false,
   bool nativeBytecode = false,
   int? timeoutSeconds,
 }) async {
@@ -432,9 +428,7 @@ Future<List<TestResult>> runTests({
     final initParts = <String>[];
     initParts.add(port ? '_port = true' : '_port = false');
     initParts.add(soft ? '_soft = true' : '_soft = false');
-    if (!nativeRt) {
-      initParts.add("package.path = 'luascripts/test/?.lua;' .. package.path");
-    }
+    initParts.add("package.path = 'luascripts/test/?.lua;' .. package.path");
     final initCode = initParts.join('; ');
 
     // Resolve lualike binary and target test path
@@ -484,7 +478,7 @@ Future<List<TestResult>> runTests({
       if (luaBytecode) {
         processArgs.add('--lua-bytecode');
       }
-      final initSnippet = inlineCode == null && !nativeRt && !nativeBytecode
+      final initSnippet = inlineCode == null && !nativeBytecode
           ? "$initCode; dofile('$targetPath')"
           : initCode;
       File? serializedChunk;
@@ -517,9 +511,6 @@ Future<List<TestResult>> runTests({
       if (inlineCode != null && !nativeBytecode) {
         processArgs.add('-e');
         processArgs.add(inlineCode);
-      } else if (nativeRt) {
-        // The native CLI loads the file; never route through a stub dofile().
-        processArgs.add(targetPath!);
       }
 
       final childTimer = Stopwatch()..start();
@@ -783,7 +774,7 @@ class TestRunner extends CommandRunner {
       ..addOption(
         'timeout-seconds',
         help:
-            'Per-test timeout in seconds. Defaults to 45 for native-rt or '
+            'Per-test timeout in seconds. Defaults to 45 for native-bytecode or '
             'when reusing a binary; set to 0 to disable.',
       )
       ..addFlag(
@@ -860,13 +851,6 @@ class TestRunner extends CommandRunner {
             'Run tests using the lua_bytecode engine (passes --lua-bytecode).',
       )
       ..addFlag(
-        'native-rt',
-        negatable: false,
-        help:
-            'Run the same suite in the direct Zig interpreter. '
-            'Builds the optional lualike_rt CLI with native assets.',
-      )
-      ..addFlag(
         'native-bytecode',
         negatable: false,
         help:
@@ -905,18 +889,14 @@ class TestRunner extends CommandRunner {
       dartPath = _getDartExecutablePath();
     }
     final configuredBinary = r['lualike-bin'] as String?;
-    final nativeRt = r['native-rt'] as bool;
     final nativeBytecode = r['native-bytecode'] as bool;
-    if (nativeRt && nativeBytecode) {
-      throw ArgumentError('--native-rt and --native-bytecode are exclusive');
-    }
-    if ((nativeRt || nativeBytecode) &&
+    if (nativeBytecode &&
         ((r['all-engines'] as bool) ||
             (r['ir'] as bool) ||
             (r['lua-bytecode'] as bool) ||
             (r['debug'] as bool))) {
       throw ArgumentError(
-        '--native-rt/--native-bytecode cannot be combined with Dart '
+        '--native-bytecode cannot be combined with Dart '
         'engine/debug flags',
       );
     }
@@ -924,11 +904,7 @@ class TestRunner extends CommandRunner {
         ? path.join(
             Directory.current.path,
             getExecutableName(
-              nativeBytecode
-                  ? 'lualike_rt_bytecode'
-                  : nativeRt
-                  ? 'lualike_rt'
-                  : 'lualike',
+              nativeBytecode ? 'lualike_rt_bytecode' : 'lualike',
             ),
           )
         : path.normalize(
@@ -968,7 +944,6 @@ class TestRunner extends CommandRunner {
             dartPath: dartPath,
             binaryPath: lualikeBinaryPath,
             cacheDir: lualikeCacheDir,
-            nativeRt: nativeRt,
             nativeBytecode: nativeBytecode,
           );
     lualikeBinaryPath = compileResult.executablePath ?? lualikeBinaryPath;
@@ -994,9 +969,7 @@ class TestRunner extends CommandRunner {
       }
       timeoutSeconds = parsedTimeout == 0 ? null : parsedTimeout;
     } else {
-      timeoutSeconds = nativeRt || nativeBytecode || !compileResult.recompiled
-          ? 45
-          : null;
+      timeoutSeconds = nativeBytecode || !compileResult.recompiled ? 45 : null;
     }
 
     if (timeoutSeconds != null) {
@@ -1147,7 +1120,6 @@ class TestRunner extends CommandRunner {
         debug: debugEnabled,
         ir: r['ir'] as bool,
         luaBytecode: r['lua-bytecode'] as bool,
-        nativeRt: nativeRt,
         nativeBytecode: nativeBytecode,
         timeoutSeconds: timeoutSeconds,
       );

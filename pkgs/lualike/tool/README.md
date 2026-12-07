@@ -12,11 +12,11 @@ The main test runner for executing Lua test suites against the Lualike interpret
 # Run all tests
 dart run tool/test.dart
 
-# Run the same tests with the direct Zig runtime (Zig 0.16.0 on PATH)
-dart run tool/test.dart --native-rt
+# Run the same tests with the Zig bytecode VM (Zig 0.16.0 on PATH)
+dart run tool/test.dart --native-bytecode
 
 # Diagnose one checked-in test at a time, using the usual suite defaults
-dart run tool/test.dart --native-rt --test api.lua --verbose
+dart run tool/test.dart --native-bytecode --test api.lua --verbose
 
 # Run with verbose output
 dart run tool/test.dart --verbose

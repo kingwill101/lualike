@@ -929,30 +929,16 @@ Neither test set proves compatibility or a performance advantage.
 Use the existing runner from `pkgs/lualike`, with Zig 0.16.0 on `PATH`:
 
 ```sh
-dart run tool/test.dart --native-rt
-dart run tool/test.dart --native-rt --exec 'assert(2 + 2 == 4)'
-dart run tool/test.dart --native-rt --test api.lua --verbose
-dart run tool/test.dart --native-rt --test literals.lua --verbose
+dart run tool/test.dart --native-bytecode
+dart run tool/test.dart --native-bytecode --exec 'assert(2 + 2 == 4)'
+dart run tool/test.dart --native-bytecode --test api.lua --verbose
+dart run tool/test.dart --native-bytecode --test literals.lua --verbose
 ```
 
-The runner builds the native package's small execution adapter using its existing
-compiler/cache, then reuses the same test selection, subprocess timeout, output
-capture, and summary. It does not add native dependencies to the core package.
-The authoritative inputs are the repository's `pkgs/lualike/luascripts/test/`
-files. The existing `testFiles` list selects individual files and launches each
-in its own process; it does not execute `all.lua`. Native mode uses that same list,
-path resolution, `_soft`/`_port` defaults, and test-selection options. No download
-or alternate suite directory is needed.
-`--skip-compile` and `--lualike-bin` can reuse an existing bundled adapter.
-The adapter runs source files directly rather than calling the runtime's current
-`dofile` placeholder.
-
-### Native bytecode mode
-
-From `pkgs/lualike`, use `dart run tool/test.dart --native-bytecode` to
-compile each selected source file to Lua 5.5 bytecode and execute it in Zig.
-Selection, `_soft`/`_port` defaults, subprocess timeouts, and reporting reuse
-the existing runner. `--native-rt` continues to run the source interpreter.
+The runner compiles each selected fixture to Lua 5.5 bytecode and executes the
+serialized chunk in Zig. It uses the standard fixture list, suite flags, and
+per-test timeout. Use `--skip-compile` and `--lualike-bin` to reuse an existing
+bundled bytecode adapter.
 The bytecode mode never falls back to source execution. Temporary chunks are
 removed even when compilation, process startup, or execution fails.
 
