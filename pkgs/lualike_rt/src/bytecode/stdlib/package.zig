@@ -4,7 +4,7 @@
 //! search paths, searchers, and the `require` implementation. Lua-file loading
 //! uses the configured module provider or the standalone Zig filesystem.
 const std = @import("std");
-const wire = @import("../../testing/tripwire.zig").module(enum { require_results }, error{OutOfMemory});
+const wire = @import("../../testing/tripwire.zig").module(enum { require_results, loadlib_results }, error{OutOfMemory});
 const files = @import("files.zig");
 
 pub fn Library(comptime Core: type) type {
@@ -273,12 +273,65 @@ pub fn Library(comptime Core: type) type {
 
         fn loadLib(ctx: *Context, args: []const Value) anyerror![]const Value {
             if (args.len < 2 or args[0] != .string or args[1] != .string) return fail(ctx, "loadlib requires a path and symbol name");
-            const exists = files.exists(ctx.allocator, args[0].string);
+            try wire.check(.loadlib_results);
+            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), 3);
+            const env = ctx.environment;
+            const contents = try env.readHostFile(ctx.allocator, args[0].string, Core.max_chunk_bytes);
+            defer if (contents) |bytes| ctx.allocator.free(bytes);
+            const exists = contents != null or (!env.provides(.module_file) and files.exists(ctx.allocator, args[0].string));
             if (exists and std.mem.eql(u8, args[1].string, "*")) return one(ctx, .{ .boolean = true });
             try ctx.output.appendSlice(ctx.environment.heap(), &.{
                 .nil, .{ .string = if (exists) "dynamic libraries not supported" else try std.fmt.allocPrint(ctx.allocator, "cannot load {s}", .{args[0].string}) }, .{ .string = if (exists) "init" else "absent" },
             });
             return ctx.output.items;
+        }
+
+        test "loadlib probes the module provider before considering native files" {
+            const Provider = struct {
+                calls: usize = 0,
+                fn call(raw: *anyopaque, op: Core.Environment.Service, args: []const Value) anyerror!Value {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.calls += 1;
+                    try std.testing.expectEqual(Core.Environment.Service.module_file, op);
+                    return if (std.mem.eql(u8, args[0].string, "virtual.so")) .{ .string = "" } else .nil;
+                }
+            };
+            var host: Provider = .{};
+            var env: Core.Environment = .{
+                .allocator = std.testing.allocator,
+                .host = .{ .context = &host },
+                .service_call = Provider.call,
+                .service_mask = @as(u32, 1) << @intFromEnum(Core.Environment.Service.module_file),
+            };
+            defer env.deinit();
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var output: std.ArrayList(Value) = .empty;
+            defer output.deinit(env.heap());
+            var ctx: Context = .{ .environment = &env, .allocator = arena.allocator(), .output = &output };
+            const probe = [_]Value{ .{ .string = "virtual.so" }, .{ .string = "*" } };
+            defer wire.reset();
+            wire.errorAlways(.loadlib_results, error.OutOfMemory);
+            try std.testing.expectError(error.OutOfMemory, loadLib(&ctx, &probe));
+            try wire.end(.reset);
+            try std.testing.expectEqual(0, host.calls);
+            try std.testing.expect((try loadLib(&ctx, &probe))[0].boolean);
+            output.clearRetainingCapacity();
+            const symbol = try loadLib(&ctx, &.{ probe[0], .{ .string = "symbol" } });
+            try std.testing.expect(symbol[0] == .nil);
+            try std.testing.expectEqualStrings("init", symbol[2].string);
+            output.clearRetainingCapacity();
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "local.so", .data = "" });
+            const local: Value = .{ .string = try tmp.dir.realPathFileAlloc(std.testing.io, "local.so", ctx.allocator) };
+            const miss = try loadLib(&ctx, &.{ local, probe[1] });
+            try std.testing.expect(miss[0] == .nil);
+            try std.testing.expectEqualStrings("absent", miss[2].string);
+            env.service_mask = 0;
+            output.clearRetainingCapacity();
+            try std.testing.expect((try loadLib(&ctx, &.{ local, probe[1] }))[0].boolean);
+            try std.testing.expectEqual(3, host.calls);
         }
 
         test "require reserves results before provider lookup and reads a virtual module once" {
