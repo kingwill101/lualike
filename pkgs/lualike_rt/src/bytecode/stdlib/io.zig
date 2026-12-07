@@ -4,7 +4,7 @@
 //! borrowed from the host. The C runtime is already linked, so no host
 //! `std.Io` implementation is required.
 const std = @import("std");
-const stream_tripwire = @import("../../testing/tripwire.zig").module(enum { publish_result, line_iterator, read_results, read_buffer }, error{OutOfMemory});
+const stream_tripwire = @import("../../testing/tripwire.zig").module(enum { publish_result, line_iterator, read_results, read_buffer, operation_results }, error{OutOfMemory});
 
 const shared = @import("../../shared/base_operations.zig");
 
@@ -343,8 +343,15 @@ pub fn Library(comptime Core: type) type {
             return ctx.output.items;
         }
 
+        fn reserveOperationResults(ctx: *Context) !void {
+            // A device operation can return a handle or a three-value Lua I/O error.
+            try stream_tripwire.check(.operation_results);
+            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), 3);
+        }
+
         fn writeFile(ctx: *Context, userdata: *Userdata, values: []const Value, name: []const u8) ![]const Value {
             if (userdata.closed) return fail(ctx, "attempt to use a closed file");
+            try reserveOperationResults(ctx);
             for (values, 1..) |value, index| {
                 var buffer: [64]u8 = undefined;
                 const bytes = switch (value) {
@@ -392,6 +399,7 @@ pub fn Library(comptime Core: type) type {
                 .string => |s| shared.integerFromString(s) catch return fail(ctx, "buffer size must be an integer"),
                 else => return fail(ctx, "buffer size must be an integer"),
             };
+            try reserveOperationResults(ctx);
             if (file.host_id) |id| {
                 const result = try ctx.environment.service(.file_buffer, &.{ .{ .integer = id }, .{ .string = name }, if (default_size) .nil else .{ .integer = size } });
                 if (result == .string) return fileError(ctx, result);
@@ -424,6 +432,7 @@ pub fn Library(comptime Core: type) type {
                 .string => |s| shared.integerFromString(s) catch return fail(ctx, "offset must be an integer"),
                 else => return fail(ctx, "offset must be an integer"),
             };
+            try reserveOperationResults(ctx);
             if (file.host_id) |id| {
                 const result = try ctx.environment.service(.file_seek, &.{ .{ .integer = id }, .{ .integer = origin }, .{ .integer = offset } });
                 if (result == .string) return fileError(ctx, result);
@@ -475,10 +484,15 @@ pub fn Library(comptime Core: type) type {
             return closeFile(ctx, try fileArg(ctx, args, 0, "close"));
         }
 
+        fn closeHostFile(ctx: *Context, file: *Userdata, id: i64) !Value {
+            file.closed = true;
+            return ctx.environment.service(.file_close, &.{.{ .integer = id }});
+        }
+
         fn scopeClose(ctx: *Context, args: []const Value) anyerror![]const Value {
             const file = try fileArg(ctx, args, 0, "__close");
             if (!file.closed and file.host_id != null) {
-                _ = try closeFile(ctx, file);
+                _ = try closeHostFile(ctx, file, file.host_id.?);
                 ctx.output.clearRetainingCapacity();
             } else if (!file.closed) _ = file.close();
             return ctx.output.items;
@@ -492,9 +506,9 @@ pub fn Library(comptime Core: type) type {
 
         fn closeFile(ctx: *Context, userdata: *Userdata) anyerror![]const Value {
             if (userdata.closed) return fail(ctx, "attempt to use a closed file");
+            try reserveOperationResults(ctx);
             if (userdata.host_id) |id| {
-                userdata.closed = true;
-                const result = try ctx.environment.service(.file_close, &.{.{ .integer = id }});
+                const result = try closeHostFile(ctx, userdata, id);
                 if (result == .string) return fileError(ctx, result);
                 return one(ctx, .{ .boolean = true });
             }
@@ -522,6 +536,7 @@ pub fn Library(comptime Core: type) type {
             else
                 try defaultOutput(ctx);
             if (userdata.closed) return fail(ctx, "attempt to use a closed file");
+            try reserveOperationResults(ctx);
             if (userdata.host_id) |id| {
                 const result = try ctx.environment.service(.file_flush, &.{.{ .integer = id }});
                 if (result == .string) return fileError(ctx, result);
@@ -804,6 +819,58 @@ test "host input dispatch starts only after read results can be stored" {
     try std.testing.expectEqual(0, calls);
     try std.testing.expectEqualStrings("first line", (try Io.read(&ctx, &.{}))[0].string);
     try std.testing.expectEqual(1, calls);
+}
+
+test "device operations reserve Lua results before changing a host file" {
+    const Vm = @import("../vm.zig");
+    const Io = Library(Vm);
+    const Provider = struct {
+        fn call(raw: *anyopaque, op: Vm.Environment.Service, _: []const Vm.Constant) anyerror!Vm.Constant {
+            const calls: *usize = @ptrCast(@alignCast(raw));
+            calls.* += 1;
+            return switch (op) {
+                .file_tmp, .file_seek => .{ .integer = 1 },
+                .file_buffer, .file_flush, .file_write, .file_close => .{ .boolean = true },
+                else => error.UnexpectedService,
+            };
+        }
+    };
+    var calls: usize = 0;
+    var env: Vm.Environment = .{ .allocator = std.testing.allocator, .host = .{ .context = &calls }, .service_call = Provider.call, .service_mask = std.math.maxInt(u32) };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var results: std.ArrayList(Vm.Constant) = .empty;
+    defer results.deinit(env.heap());
+    var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &results };
+    const file = (try Io.tmpfile(&ctx, &.{}))[0];
+    results.clearRetainingCapacity();
+    defer stream_tripwire.reset();
+    inline for (.{ Io.methodWrite, Io.setvbuf, Io.seek, Io.flush, Io.methodClose }, [_][]const Vm.Constant{
+        &.{ file, .{ .string = "abc" } }, &.{ file, .{ .string = "line" } }, &.{file}, &.{file}, &.{file},
+    }) |operation, args| {
+        const before = calls;
+        stream_tripwire.errorAlways(.operation_results, error.OutOfMemory);
+        try std.testing.expectError(error.OutOfMemory, operation(&ctx, args));
+        try stream_tripwire.end(.reset);
+        try std.testing.expectEqual(before, calls);
+        try std.testing.expect(!file.userdata.closed);
+        try std.testing.expectEqual(0, results.items.len);
+        _ = try operation(&ctx, args);
+        try std.testing.expectEqual(before + 1, calls);
+        results.clearRetainingCapacity();
+    }
+    try std.testing.expect(file.userdata.closed);
+    const scoped = (try Io.tmpfile(&ctx, &.{}))[0];
+    results.clearRetainingCapacity();
+    stream_tripwire.errorAlways(.operation_results, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, Io.methodClose(&ctx, &.{scoped}));
+    const before = calls;
+    _ = try Io.scopeClose(&ctx, &.{scoped});
+    _ = try Io.scopeClose(&ctx, &.{scoped});
+    try stream_tripwire.end(.reset);
+    try std.testing.expectEqual(before + 1, calls);
+    try std.testing.expect(scoped.userdata.closed);
 }
 
 test "numeric reads preserve delimiters, bound tokens and probe EOF" {
