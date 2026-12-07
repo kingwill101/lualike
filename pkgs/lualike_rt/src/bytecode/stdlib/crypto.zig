@@ -39,8 +39,7 @@ pub fn randomBytes(ctx: *Context, args: []const Value) !Value {
     try std.Io.Threaded.global_single_threaded.io().randomSecure(output);
     return ext.byteTable(ctx, output);
 }
-extern fn lualike_aes_cbc(c_int, [*]const u8, c_int, [*]const u8, [*]const u8, c_int, [*]u8) c_int;
-fn aes(encrypt: bool, ctx: *Context, args: []const Value) !Value {
+fn aes(comptime encrypt: bool, ctx: *Context, args: []const Value) !Value {
     const key = try ext.bytes(ctx, args, 0);
     const iv = try ext.bytes(ctx, args, 1);
     const data = try ext.bytes(ctx, args, 2);
@@ -48,9 +47,8 @@ fn aes(encrypt: bool, ctx: *Context, args: []const Value) !Value {
     if (iv.len != 16 or data.len > ext.limit) return error.InvalidCipherInput;
     const output = try ctx.allocator.alloc(u8, data.len + 16);
     defer ctx.allocator.free(output);
-    const len = lualike_aes_cbc(@intFromBool(encrypt), key.ptr, @intCast(key.len), iv.ptr, data.ptr, @intCast(data.len), output.ptr);
-    if (len < 0) return error.InvalidCipherInput;
-    return ext.byteTable(ctx, output[0..@intCast(len)]);
+    const result = try @import("../../shared/aes_cbc.zig").transform(encrypt, key, iv[0..16], data, output);
+    return ext.byteTable(ctx, result);
 }
 pub fn aesEncrypt(ctx: *Context, args: []const Value) !Value {
     return aes(true, ctx, args);
