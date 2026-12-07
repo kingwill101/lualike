@@ -3222,6 +3222,9 @@ const HostRun = struct {
 
     fn entry(raw: *anyopaque) void {
         const self: *HostRun = @ptrCast(@alignCast(raw));
+        const previous = active;
+        active = self;
+        defer active = previous;
         self.result = if (self.is_call) rt_session_call(self.session, self.input.ptr, self.input.len) else executeSessionBytecode(self.session, self.input.ptr, self.input.len, true);
     }
 
@@ -3379,10 +3382,13 @@ export fn rt_session_take_retired_file(handle: *anyopaque) i64 {
 test "a host reply belongs to one suspended request and resumes it once" {
     if (!@import("../bytecode/host_continuation.zig").supported) return error.SkipZigTest;
     const Host = struct {
+        threadlocal var caller = false;
         fn dispatch(_: i64, _: usize) callconv(.c) i32 {
-            return 2;
+            return if (caller) 2 else 1;
         }
     };
+    Host.caller = true;
+    defer Host.caller = false;
     const session = rt_session_create() orelse return error.OutOfMemory;
     defer rt_session_destroy(session);
     try testing.expectEqual(0, rt_session_bind_function(session, "later", 5, 1, @ptrCast(&Host.dispatch)));
@@ -3402,4 +3408,7 @@ test "a host reply belongs to one suspended request and resumes it once" {
     try testing.expectEqual(1, rt_session_reply(session, first, 2, "stale", 5));
     try testing.expectEqual(1, rt_session_reply(session, next, 2, "provider failed", 15));
     try testing.expectEqualStrings("provider failed", std.mem.span(rt_session_error(session)));
+
+    // Destroying the session must also unwind a pending host call.
+    try testing.expectEqual(3, rt_session_start(session, "later", 5, true));
 }

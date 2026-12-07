@@ -99,9 +99,11 @@ stack while awaiting a provider or function, then resumes the original Lua
 call with the reply. A failed future raises a Lua error. Closing the session
 cancels a pending execution and discards late replies.
 
-The same-thread continuation currently supports x86-64, AArch64 and RISC-V64
-on non-Windows native targets. The browser/Wasm backend and adaptation of
-process operations remain open. Standalone native execution uses the native filesystem and stream implementations.
+On x86-64, AArch64 and RISC-V64 Unix targets, the VM suspends on a separate
+stack on the calling thread. On multithreaded Windows builds, a worker owns
+the VM stack and waits while the caller handles a request. Both implementations
+invoke embedder callbacks on the thread driving the session. The browser/Wasm
+backend and adaptation of process operations remain open. Standalone native execution uses the native filesystem and stream implementations.
 
 Zig applications can import the `lualike_bytecode` module from the
 `lualike_rt` build dependency. It exposes the register VM, compiler and host

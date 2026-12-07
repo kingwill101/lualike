@@ -1,11 +1,12 @@
-//! A same-thread execution stack for suspending a host operation. The driver
+//! An execution stack for suspending a host operation. The driver
 //! always runs embedder callbacks on its original stack. A suspended VM owns
 //! its frames, native callback locals and cleanup scopes until the next resume.
 const std = @import("std");
 const builtin = @import("builtin");
 const fiber = std.Io.fiber;
-pub const supported = fiber.supported and builtin.os.tag != .windows;
-pub const Continuation = if (supported) struct {
+const windows_worker = builtin.os.tag == .windows and !builtin.single_threaded;
+pub const supported = windows_worker or (fiber.supported and builtin.os.tag != .windows);
+pub const Continuation = if (windows_worker) @import("windows_continuation.zig") else if (supported) struct {
     const Self = @This();
     const State = enum { fresh, running, waiting, finished };
     // Match the native interpreter's bounded recursion and nested C calls.
