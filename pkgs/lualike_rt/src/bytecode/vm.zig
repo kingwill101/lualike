@@ -10,6 +10,7 @@ const validateTree = @import("validation.zig").validateTree;
 pub const resolveCallName = @import("call_names.zig").resolveCallName;
 const registerName = @import("call_names.zig").registerName;
 const numeric_for = @import("numeric_for.zig");
+const call_results = @import("call_results.zig");
 const register_ops = @import("registers.zig");
 const readRegister = register_ops.read;
 const transferRegisters = register_ops.transfer;
@@ -2350,8 +2351,8 @@ const Execution = struct {
             errdefer site.frame.protected_prefixes = inherited;
             return finishFrame(heap, self.env, self.stack, self.pool, self.protected_output, self.transfer, returned, self);
         }
-        const values = try prefixResults(heap, self.protected_output, self.transfer, prefixes, returned, site.expected);
-        try storeResults(heap, site.frame, site.base, site.expected, values);
+        const values = try call_results.prefix(heap, self.protected_output, self.transfer, prefixes, returned, site.expected);
+        try call_results.store(heap, site.frame, site.base, site.expected, values);
         const first_unused = site.base + (site.expected orelse values.len);
         if (first_unused < site.argument_end)
             @memset(site.frame.registers.items[first_unused..site.argument_end], null);
@@ -2590,36 +2591,10 @@ fn rootResult(value: ?Constant, environment: ?*Environment) !?Constant {
     return value;
 }
 
-fn storeResults(heap: std.mem.Allocator, frame: *Frame, base: usize, expected: ?usize, returned: []const Constant) !void {
-    const wanted = expected orelse returned.len;
-    try frame.ensureRegisters(heap, base + wanted);
-    for (0..wanted) |index|
-        frame.registers.items[base + index] = if (index < returned.len) returned[index] else .nil;
-    frame.open_top = if (expected == null) base + wanted else null;
-}
-
-fn prefixResults(heap: std.mem.Allocator, output: *std.ArrayList(Constant), scratch: *std.ArrayList(Constant), prefixes: usize, returned: []const Constant, expected: ?usize) ![]const Constant {
-    const count = @min(expected orelse max_values + 1, prefixes + returned.len);
-    if (count > max_values) return error.ResultLimitExceeded;
-    if (prefixes == 0) return returned[0..count];
-    const used_prefixes = @min(count, prefixes);
-    var values = returned[0 .. count - used_prefixes];
-    if (values.len != 0 and output.items.len != 0 and values.ptr == output.items.ptr) {
-        scratch.clearRetainingCapacity();
-        try scratch.appendSlice(heap, values);
-        values = scratch.items;
-    }
-    output.clearRetainingCapacity();
-    try output.ensureTotalCapacity(heap, count);
-    for (0..used_prefixes) |_| output.appendAssumeCapacity(.{ .boolean = true });
-    output.appendSliceAssumeCapacity(values);
-    return output.items;
-}
-
 fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), output: *std.ArrayList(Constant), scratch: *std.ArrayList(Constant), returned: []const Constant, execution: *Execution) !Completion {
     const frame = stack.items[stack.items.len - 1];
     const expected = frame.return_count;
-    const values = try prefixResults(heap, output, scratch, frame.protected_prefixes, returned, expected);
+    const values = try call_results.prefix(heap, output, scratch, frame.protected_prefixes, returned, expected);
     _ = env;
     try execution.closeFrame(frame, 0, null);
     if (!frame.hook_suppressed and !(execution.has_callback_dispatch and stack.items.len == 1)) {
@@ -2629,7 +2604,7 @@ fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList
     }
     // Keep the callee (and its protected boundary) alive until delivery succeeds.
     if (stack.items.len > 1)
-        try storeResults(heap, stack.items[stack.items.len - 2], frame.return_base, expected, values);
+        try call_results.store(heap, stack.items[stack.items.len - 2], frame.return_base, expected, values);
     if (stack.items.len == 1) {
         if (values.ptr != scratch.items.ptr) {
             try scratch.ensureTotalCapacity(heap, values.len);
