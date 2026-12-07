@@ -562,13 +562,20 @@ pub export fn lualike_print(L: ?*State, s: [*:0]u8) void {
     printBytes(L, mem.sliceTo(s, 0));
 }
 
+const print_tripwire = @import("../testing/tripwire.zig").module(enum { terminate_callback_bytes }, error{OutOfMemory});
+
+fn callbackBytes(bytes: []const u8) ![:0]u8 {
+    try print_tripwire.check(.terminate_callback_bytes);
+    return Alloc.dupeZ(u8, bytes);
+}
+
 /// Print length-delimited Lua bytes without reading beyond the string.
 pub fn printBytes(L: ?*State, bytes: []const u8) void {
     if (L) |st| {
         if (st.print_fn) |pf| {
             // The legacy callback ABI requires a sentinel. Do not cast a Lua
             // byte string to that ABI: its allocation has no trailing zero.
-            const terminated = Alloc.dupeZ(u8, bytes) catch {
+            const terminated = callbackBytes(bytes) catch {
                 setErrorBytes(st, "out of memory");
                 return;
             };
@@ -577,7 +584,10 @@ pub fn printBytes(L: ?*State, bytes: []const u8) void {
             return;
         }
     }
-    std.debug.print("{s}", .{bytes});
+    const count = @import("stdlib/file_output.zig").writeProcess(.stdout(), bytes) catch 0;
+    if (count != bytes.len) {
+        if (L) |state| setErrorBytes(state, "failed to write stdout");
+    }
 }
 
 test "print slices respect length at the legacy callback boundary" {
@@ -590,6 +600,13 @@ test "print slices respect length at the legacy callback boundary" {
     const state = lualike_newstate() orelse return error.NoState;
     defer lualike_freestate(state);
     state.print_fn = &Capture.write;
+    defer print_tripwire.reset();
+    print_tripwire.errorAlways(.terminate_callback_bytes, error.OutOfMemory);
+    printBytes(state, "unused");
+    try print_tripwire.end(.reset);
+    try testing.expectEqualStrings("out of memory", mem.sliceTo(&state.msg, 0));
+    try testing.expectEqual(@as(usize, 0), Capture.length);
+    state.err = 0;
     printBytes(state, "AB"[0..1]);
     try testing.expectEqual(@as(usize, 1), Capture.length);
 }

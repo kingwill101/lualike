@@ -48,14 +48,28 @@ pub fn create(allocator: std.mem.Allocator, path: []const u8, mode: Mode) !*Outp
 
 /// Return the number of Lua bytes accepted, including when a later chunk fails.
 pub fn write(output: *Output, bytes: []const u8) usize {
+    return writeText(&output.writer.interface, bytes);
+}
+
+/// Write to a borrowed process handle and drain our local buffer before returning.
+pub fn writeProcess(file: std.Io.File, bytes: []const u8) !usize {
+    var buffer: [4096]u8 = undefined;
+    var writer = file.writerStreaming(std.Io.Threaded.global_single_threaded.io(), &buffer);
+    const count = writeText(&writer.interface, bytes);
+    try tripwire.check(.flush);
+    try writer.interface.flush();
+    return count;
+}
+
+fn writeText(writer: *std.Io.Writer, bytes: []const u8) usize {
     var consumed: usize = 0;
     while (consumed < bytes.len) {
         const rest = bytes[consumed..];
-        const chunk = rest[0..@min(rest.len, output.buffer.len)];
+        const chunk = rest[0..@min(rest.len, writer.buffer.len)];
         const end = if (windows) std.mem.indexOfScalar(u8, chunk, '\n') orelse chunk.len else chunk.len;
         const translated = if (end == 0) "\r\n" else chunk[0..end];
         tripwire.check(.buffer_write) catch break;
-        const dest = output.writer.interface.writableSlice(translated.len) catch break;
+        const dest = writer.writableSlice(translated.len) catch break;
         @memcpy(dest, translated);
         consumed += if (end == 0) 1 else end;
     }
@@ -131,4 +145,19 @@ test "source append creates a missing file and honors EOF for each writer" {
     const contents = try tmp.dir.readFileAlloc(std.testing.io, "append-東京", allocator, .limited(16));
     defer allocator.free(contents);
     try std.testing.expectEqualStrings("ABC", contents);
+}
+
+test "source process output releases its buffer and leaves the borrowed file usable" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "out", .{});
+    defer file.close(std.testing.io);
+    defer tripwire.reset();
+    tripwire.errorAlways(.flush, error.WriteFailed);
+    try std.testing.expectError(error.WriteFailed, writeProcess(file, "discarded"));
+    try tripwire.end(.reset);
+    try std.testing.expectEqual(4, try writeProcess(file, "a\x00b\n"));
+    const actual = try tmp.dir.readFileAlloc(std.testing.io, "out", std.testing.allocator, .limited(16));
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings(if (windows) "a\x00b\r\n" else "a\x00b\n", actual);
 }

@@ -7,7 +7,8 @@ const Output = @import("file_output.zig");
 const Stream = union(enum) {
     input: *Input,
     output: *Output,
-    stdio: *anyopaque,
+    stdin: *anyopaque,
+    process_output: std.Io.File,
 };
 
 pub const Files = struct {
@@ -16,17 +17,17 @@ pub const Files = struct {
 };
 
 fn streamForHandle(context: ?*Files, id: u32) ?Stream {
-    if (id <= 2) return .{ .stdio = platform.standardStream(@intCast(id)) orelse return null };
+    if (id == 0) return .{ .stdin = platform.standardStream(0) orelse return null };
+    if (id == 1) return .{ .process_output = .stdout() };
+    if (id == 2) return .{ .process_output = .stderr() };
     const files = context orelse return null;
     return files.streams.get(id);
 }
 
 test "source standard handles reuse the process stream" {
-    for (0..3) |fd| {
-        const stream = platform.standardStream(@intCast(fd)) orelse return error.MissingStandardStream;
-        try std.testing.expectEqual(stream, streamForHandle(null, @intCast(fd)).?.stdio);
-        try std.testing.expectEqual(stream, streamForHandle(null, @intCast(fd)).?.stdio);
-    }
+    try std.testing.expectEqual(platform.standardStream(0).?, streamForHandle(null, 0).?.stdin);
+    try std.testing.expectEqual(std.Io.File.stdout().handle, streamForHandle(null, 1).?.process_output.handle);
+    try std.testing.expectEqual(std.Io.File.stderr().handle, streamForHandle(null, 2).?.process_output.handle);
 }
 
 pub fn Library(comptime Core: type) type {
@@ -43,7 +44,7 @@ pub fn Library(comptime Core: type) type {
             switch (stream) {
                 .input => |input| input.close(),
                 .output => |output| output.close() catch return false,
-                .stdio => return false, // Process streams are borrowed.
+                .stdin, .process_output => return false, // Process streams are borrowed.
             }
             return true;
         }
@@ -56,9 +57,6 @@ pub fn Library(comptime Core: type) type {
             Core.Alloc.destroy(files);
             state.io_context = null;
         }
-
-        const c_fwrite = @extern(*const fn ([*]const u8, usize, usize, *anyopaque) callconv(.c) usize, .{ .name = "fwrite" });
-        const c_fflush = @extern(*const fn (*anyopaque) callconv(.c) i32, .{ .name = "fflush" });
 
         fn nilResult(r: [*]Value, nr: *i32) void {
             Core.lualike_pushnil(&r[0]);
@@ -125,8 +123,8 @@ pub fn Library(comptime Core: type) type {
             const h = streamForHandle(state.io_context, if (n >= 1 and args[0].type == .number) handle(args[0].payload.n) orelse return nilResult(r, nr) else state.default_input) orelse return nilResult(r, nr);
             const line = switch (h) {
                 .input => |input| input.readLine(),
-                .output => return nilResult(r, nr),
-                .stdio => |stream| platform.readLine(Core.Alloc, stream, false),
+                .output, .process_output => return nilResult(r, nr),
+                .stdin => |stream| platform.readLine(Core.Alloc, stream, false),
             } catch return nilResult(r, nr);
             if (line) |bytes| {
                 defer Core.Alloc.free(bytes);
@@ -151,8 +149,8 @@ pub fn Library(comptime Core: type) type {
                 };
                 const count = switch (dest) {
                     .output => |output| output.write(bytes),
-                    .stdio => |stream| c_fwrite(bytes.ptr, 1, bytes.len, stream),
-                    .input => 0,
+                    .process_output => |file| Output.writeProcess(file, bytes) catch return nilResult(r, nr),
+                    .input, .stdin => 0,
                 };
                 written += count;
                 if (count != bytes.len) break;
@@ -164,8 +162,7 @@ pub fn Library(comptime Core: type) type {
             const h = streamForHandle(state.io_context, if (n >= 1 and args[0].type == .number) handle(args[0].payload.n) orelse return nilResult(r, nr) else state.default_output) orelse return nilResult(r, nr);
             switch (h) {
                 .output => |output| output.flush() catch return nilResult(r, nr),
-                .stdio => |stream| if (c_fflush(stream) != 0) return nilResult(r, nr),
-                .input => {},
+                .process_output, .stdin, .input => {},
             }
             Core.lualike_pushboolean(&r[0], true);
             nr.* = 1;

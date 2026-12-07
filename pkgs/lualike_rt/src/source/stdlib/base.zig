@@ -236,8 +236,7 @@ pub fn Library(comptime Core: type) type {
                     .number => {
                         var buf: [128]u8 = undefined;
                         const f = std.fmt.bufPrint(&buf, "{d}", .{args[i].payload.n}) catch "?";
-                        buf[f.len] = 0;
-                        Core.lualike_print(L, @ptrCast(&buf));
+                        Core.printBytes(L, f);
                     },
                     .boolean => Core.lualike_print(L, if (args[i].payload.b) @ptrCast(@constCast("true")) else @ptrCast(@constCast("false"))),
                     .nil => Core.lualike_print(L, @ptrCast(@constCast("nil"))),
