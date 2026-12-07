@@ -49,6 +49,7 @@ pub const String = extern struct {
     data: [*]u8,
     fn init(bytes: []const u8) !*String {
         const s = try Alloc.create(String);
+        errdefer Alloc.destroy(s);
         const buf = try Alloc.dupe(u8, bytes);
         s.* = .{ .refcount = 1, .len = @intCast(bytes.len), .data = buf.ptr };
         _gc_alloc_bytes +%= @sizeOf(String) + bytes.len;
@@ -59,8 +60,8 @@ pub const String = extern struct {
         s.refcount = s.refcount -% 1;
         if (s.refcount == 0) {
             Alloc.free(s.data[0..s.len]);
-            Alloc.destroy(s);
             _gc_alloc_bytes -%= @sizeOf(String) + s.len;
+            Alloc.destroy(s);
             _gc_alloc_count -%= 1;
         }
     }
@@ -85,6 +86,7 @@ pub const Table = struct {
     map: std.StringHashMapUnmanaged(Value),
     fn init() !*Table {
         const t = try Alloc.create(Table);
+        errdefer Alloc.destroy(t);
         t.* = .{ .refcount = 1, .map = .{} };
         try t.map.ensureTotalCapacity(Alloc, 16);
         _gc_alloc_bytes +%= @sizeOf(Table) + 64;
@@ -137,27 +139,6 @@ fn retain(v: Value) void {
 /// Decrements the reference count of the heap-allocated object held by `v`,
 /// freeing it when the count reaches zero.
 ///
-/// Release a reference to a String — decrement refcount, free data + struct at 0.
-fn releaseString(s: *String) void {
-    s.refcount -%= 1;
-    if (s.refcount == 0) {
-        Alloc.free(s.data[0..s.len]);
-        Alloc.destroy(s);
-    }
-}
-/// Release a reference to a Table — decrement refcount, free keys/values/map/struct at 0.
-fn releaseTable(t: *Table) void {
-    t.refcount -%= 1;
-    if (t.refcount == 0) {
-        var it = t.map.iterator();
-        while (it.next()) |e| {
-            Alloc.free(e.key_ptr.*);
-            release(e.value_ptr.*);
-        }
-        t.map.deinit(Alloc);
-        Alloc.destroy(t);
-    }
-}
 /// Release a reference to a Closure — decrement refcount, release upvalues + name + struct at 0.
 fn releaseClosure(c: *Closure) void {
     c.refcount -%= 1;
@@ -171,13 +152,13 @@ fn releaseClosure(c: *Closure) void {
         _gc_alloc_count -%= 1;
     }
 }
-/// Release a Value — dispatch to releaseString/releaseTable/releaseClosure based on type tag.
+/// Release one reference held by a value.
 pub fn release(v: Value) void {
     const tag = @as(u32, @intFromEnum(v.type));
     if (tag == @intFromEnum(Type.string)) {
-        if (v.payload.s) |s| releaseString(s);
+        if (v.payload.s) |s| s.deref();
     } else if (tag == @intFromEnum(Type.table)) {
-        if (v.payload.t != 0) releaseTable(@ptrFromInt(v.payload.t));
+        if (v.payload.t != 0) @as(*Table, @ptrFromInt(v.payload.t)).deref();
     } else if (tag == @intFromEnum(Type.function_)) {
         if (v.payload.fn_ptr != 0) releaseClosure(@ptrFromInt(v.payload.fn_ptr));
     }
@@ -343,45 +324,25 @@ pub export fn lualike_copy(d: *Value, s: *const Value) void {
         // The source may be a field of the table held by d.
         const incoming = s.*;
         retain(incoming);
-        // Inline release to avoid deep stack
-        const ot = @as(u32, @intFromEnum(d.type));
-        if (ot == @intFromEnum(Type.string)) {
-            if (d.payload.s) |sd| {
-                sd.refcount -%= 1;
-                if (sd.refcount == 0) {
-                    Alloc.free(sd.data[0..sd.len]);
-                    Alloc.destroy(sd);
-                }
-            }
-        } else if (ot == @intFromEnum(Type.table)) {
-            if (d.payload.t != 0) {
-                const tp: *Table = @ptrFromInt(d.payload.t);
-                tp.refcount -%= 1;
-                if (tp.refcount == 0) {
-                    var it = tp.map.iterator();
-                    while (it.next()) |e| {
-                        Alloc.free(e.key_ptr.*);
-                        release(e.value_ptr.*);
-                    }
-                    tp.map.deinit(Alloc);
-                    Alloc.destroy(tp);
-                }
-            }
-        } else if (ot == @intFromEnum(Type.function_)) {
-            if (d.payload.fn_ptr != 0) {
-                const cp: *Closure = @ptrFromInt(d.payload.fn_ptr);
-                cp.refcount -%= 1;
-                if (cp.refcount == 0) {
-                    const n_up = @as(usize, @intCast(cp.nupvals));
-                    for (0..n_up) |ui| release(cp.upvals[ui]);
-                    Alloc.free(cp.upvals[0..n_up]);
-                    if (cp.name) |nm| Alloc.free(nm[0..std.mem.len(nm)]);
-                    Alloc.destroy(cp);
-                }
-            }
-        }
+        release(d.*);
         d.* = incoming;
     }
+}
+
+test "source copy and release balance heap accounting for nested values" {
+    const before = readAllocBytes();
+    const count = _gc_alloc_count;
+    var table = nilV();
+    lualike_newtable(&table);
+    var text = nilV();
+    pushStr(&text, "shared");
+    lualike_setfield_c(null, &table, @constCast("field"), &text);
+    lualike_copy(&text, &table);
+    lualike_pushnil(&table);
+    try testing.expect(readAllocBytes() > before);
+    lualike_pushnil(&text);
+    try testing.expectEqual(before, readAllocBytes());
+    try testing.expectEqual(count, _gc_alloc_count);
 }
 
 // Arithmetic
