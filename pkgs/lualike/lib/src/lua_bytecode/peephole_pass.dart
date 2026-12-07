@@ -29,6 +29,12 @@ import 'package:lualike/src/lua_bytecode/instruction.dart';
 import 'package:lualike/src/lua_bytecode/instruction_analysis.dart';
 import 'package:lualike/src/lua_bytecode/opcode.dart' show Opcode;
 
+typedef _PeepholeResult = ({
+  List<LuaBytecodeInstructionWord> code,
+  Set<int> removePcs,
+  List<int> oldToNewPc,
+});
+
 /// Applies peephole optimizations to a Lua 5.5 chunk after emission.
 class LuaBytecodePeepholePass {
   /// Optimize [chunk] and return a new chunk.
@@ -63,16 +69,14 @@ class LuaBytecodePeepholePass {
       source: proto.source,
       lineInfo: _remapLineInfo(proto.lineInfo, peepholed.removePcs),
       absoluteLineInfo: proto.absoluteLineInfo,
-      localVariables: _remapLocals(proto.localVariables, peepholed.removePcs),
+      localVariables: _remapLocals(proto.localVariables, peepholed.oldToNewPc),
       upvalueNames: proto.upvalueNames,
     );
   }
 
-  ({List<LuaBytecodeInstructionWord> code, Set<int> removePcs}) _peephole(
-    List<LuaBytecodeInstructionWord> code,
-  ) {
+  _PeepholeResult _peephole(List<LuaBytecodeInstructionWord> code) {
     if (code.length < 2) {
-      return (code: code, removePcs: const <int>{});
+      return (code: code, removePcs: const <int>{}, oldToNewPc: const <int>[]);
     }
 
     final result = List<LuaBytecodeInstructionWord>.of(code);
@@ -206,12 +210,9 @@ class LuaBytecodePeepholePass {
     }
 
     if (removePcs.isEmpty) {
-      return (code: code, removePcs: const <int>{});
+      return (code: code, removePcs: const <int>{}, oldToNewPc: const <int>[]);
     }
-    return (
-      code: _compactBytecodeInstructions(result, removePcs),
-      removePcs: removePcs,
-    );
+    return _compactBytecodeInstructions(result, removePcs);
   }
 
   int? _nextKept(int start, int length, Set<int> removePcs) {
@@ -617,14 +618,10 @@ int _tightMaxStack(
 /// - FORPREP: `bx = target - pc - 2`
 /// - FORLOOP / TFORLOOP: `bx = pc + 1 - target`
 /// - TFORPREP: `bx = target - pc - 1`
-List<LuaBytecodeInstructionWord> _compactBytecodeInstructions(
+_PeepholeResult _compactBytecodeInstructions(
   List<LuaBytecodeInstructionWord> instructions,
   Set<int> removePcs,
 ) {
-  if (removePcs.isEmpty) {
-    return instructions;
-  }
-
   final map = List<int>.filled(instructions.length + 1, 0, growable: false);
   var newPc = 0;
   for (var oldPc = 0; oldPc < instructions.length; oldPc++) {
@@ -709,28 +706,21 @@ List<LuaBytecodeInstructionWord> _compactBytecodeInstructions(
         result.add(inst);
     }
   }
-  return result;
+  return (code: result, removePcs: removePcs, oldToNewPc: map);
 }
 
 List<LuaBytecodeLocalVariableDebugInfo> _remapLocals(
   List<LuaBytecodeLocalVariableDebugInfo> locals,
-  Set<int> removePcs,
+  List<int> oldToNewPc,
 ) {
-  if (removePcs.isEmpty || locals.isEmpty) {
-    return locals;
-  }
+  if (oldToNewPc.isEmpty || locals.isEmpty) return locals;
+
   int mapPc(int pc) {
-    if (pc < 0) {
-      return 0;
-    }
-    var kept = 0;
-    for (var old = 0; old < pc; old++) {
-      if (!removePcs.contains(old)) {
-        kept++;
-      }
-    }
-    // If pc itself was removed, land on the next kept slot (same as compact).
-    return kept;
+    if (pc < 0) return 0;
+    final oldEnd = oldToNewPc.length - 1;
+    // Preserve the distance beyond the code for out-of-range debug endpoints.
+    if (pc > oldEnd) return oldToNewPc.last + (pc - oldEnd);
+    return oldToNewPc[pc];
   }
 
   return [
