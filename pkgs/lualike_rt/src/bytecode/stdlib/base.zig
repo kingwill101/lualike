@@ -233,14 +233,38 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn loadChunk(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
-            if (args.len == 0 or args[0] != .string)
-                return Adapter.fail(ctx, null, "load currently requires a source or binary string");
+            if (args.len == 0) return Adapter.fail(ctx, null, "bad argument #1 to 'load' (function expected, got no value)");
             const mode = try loadMode(ctx, args, 2, "load");
-            const source = args[0].string;
+            var chunks: std.ArrayList(u8) = .empty;
+            defer chunks.deinit(ctx.allocator);
+            var number_buffer: [64]u8 = undefined;
+            const source = switch (args[0]) {
+                .string, .integer, .number => try Core.valueText(&number_buffer, args[0]),
+                .function, .native => blk: {
+                    while (true) {
+                        const part = ctx.callOne(args[0], &.{}) catch |err| {
+                            if (err == error.LuaError) {
+                                if (ctx.environment.last_error) |reason| return loadFailure(ctx, try Core.valueText(&number_buffer, reason));
+                            }
+                            return loadFailure(ctx, @errorName(err));
+                        };
+                        const bytes = switch (part) {
+                            .nil => break,
+                            .string, .integer, .number => try Core.valueText(&number_buffer, part),
+                            else => return loadFailure(ctx, "reader function must return a string"),
+                        };
+                        if (bytes.len == 0) break;
+                        if (bytes.len > Core.max_chunk_bytes - chunks.items.len) return loadFailure(ctx, "ChunkLimitExceeded");
+                        try chunks.appendSlice(ctx.allocator, bytes);
+                    }
+                    break :blk chunks.items;
+                },
+                else => return Adapter.fail(ctx, null, "bad argument #1 to 'load' (function expected)"),
+            };
             if (source.len > Core.max_chunk_bytes) return loadFailure(ctx, "ChunkLimitExceeded");
             const binary = source.len != 0 and source[0] == 0x1b;
             if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
-                return loadFailure(ctx, "chunk type is not permitted by load mode");
+                return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "attempt to load a {s} chunk (mode is '{s}')", .{ if (binary) "binary" else "text", mode }));
             const chunk = try compileChunk(ctx, source, if (args.len > 3) args[3] else null);
             return switch (chunk) {
                 .function => |value| Adapter.one(ctx, value),

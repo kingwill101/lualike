@@ -3750,6 +3750,26 @@ test "file handles close at scope exit and tolerate earlier explicit close" {
     try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
 }
 
+test "load accepts reader fragments and returns reader failures to Lua" {
+    const source =
+        \\parts = {"ret", "urn ", 42, ""}
+        \\local reader = function() collectgarbage(); return table.remove(parts, 1) end
+        \\assert(assert(load(reader))() == 42)
+        \\local chunk, message = load(function() error("reader stopped") end)
+        \\assert(chunk == nil and string.find(message, "reader stopped"))
+        \\local invalid, reason = load(function() return false end)
+        \\return invalid == nil and string.find(reason, "reader function must return a string") ~= nil
+    ;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
 test "compiled calls expose their source lines in nested functions" {
     const source =
         \\local f = function()
