@@ -5,23 +5,18 @@ pub fn Library(comptime Core: type) type {
         const State = Core.State;
         const Value = Core.Value;
 
-        const std_c_getenv: *const fn ([*:0]u8) callconv(.c) ?[*:0]u8 =
-            @ptrCast(&@extern(*anyopaque, .{ .name = "getenv" }).*);
+        const std_c_getenv = @extern(*const fn ([*:0]u8) callconv(.c) ?[*:0]u8, .{ .name = "getenv" });
 
         pub fn stdOsClock(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-            var ts: std.c.timespec = undefined;
-            _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
-            const sec = @as(f64, @floatFromInt(ts.sec));
-            const nsec = @as(f64, @floatFromInt(ts.nsec));
-            Core.lualike_pushnumber(&r[0], sec + nsec / 1000000000.0);
+            const elapsed = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
+            Core.lualike_pushnumber(&r[0], @as(f64, @floatFromInt(elapsed.nanoseconds)) / std.time.ns_per_s);
             nr.* = 1;
         }
 
         pub fn stdOsDate(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-            var ts: std.c.timespec = undefined;
-            _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.REALTIME, &ts);
+            const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io());
             var buf: [64]u8 = undefined;
-            const s = std.fmt.bufPrint(&buf, "{}", .{ts.sec}) catch {
+            const s = std.fmt.bufPrint(&buf, "{}", .{now.toSeconds()}) catch {
                 Core.lualike_pushnil(&r[0]);
                 nr.* = 1;
                 return;
@@ -31,9 +26,8 @@ pub fn Library(comptime Core: type) type {
         }
 
         pub fn stdOsTime(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-            var ts: std.c.timespec = undefined;
-            _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.REALTIME, &ts);
-            Core.lualike_pushnumber(&r[0], @as(f64, @floatFromInt(ts.sec)));
+            const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io());
+            Core.lualike_pushnumber(&r[0], @as(f64, @floatFromInt(now.toSeconds())));
             nr.* = 1;
         }
 
@@ -105,8 +99,7 @@ pub fn Library(comptime Core: type) type {
             const cmd_len = @min(s.len, buf.len - 1);
             @memcpy(buf[0..cmd_len], s.data[0..cmd_len]);
             buf[cmd_len] = 0;
-            const std_c_system: *const fn ([*:0]u8) callconv(.c) i32 =
-                @ptrCast(&@extern(*anyopaque, .{ .name = "system" }).*);
+            const std_c_system = @extern(*const fn ([*:0]u8) callconv(.c) i32, .{ .name = "system" });
             const result = std_c_system(@ptrCast(&buf));
             Core.lualike_pushnumber(&r[0], @as(f64, @floatFromInt(result)));
             nr.* = 1;

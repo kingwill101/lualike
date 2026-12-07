@@ -6,11 +6,17 @@ const c = @cImport({
     @cInclude("errno.h");
 });
 
+// Some target headers declare a variable, others define a macro that
+// translate-c exposes as an inline accessor.
+fn streamPointer(stream: anytype) ?*anyopaque {
+    return @ptrCast(if (@typeInfo(@TypeOf(stream)) == .@"fn") stream() else stream);
+}
+
 pub fn standardStream(fd: c_int) ?*anyopaque {
     return switch (fd) {
-        0 => @ptrCast(c.stdin),
-        1 => @ptrCast(c.stdout),
-        2 => @ptrCast(c.stderr),
+        0 => streamPointer(c.stdin),
+        1 => streamPointer(c.stdout),
+        2 => streamPointer(c.stderr),
         else => null,
     };
 }

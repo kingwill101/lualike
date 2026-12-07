@@ -3025,7 +3025,7 @@ test "load — string.gmatch" {
 
 export fn rt_session_set_virtual_file(handle: *anyopaque, callback: ?*const anyopaque) void {
     const session: *RtSession = @ptrCast(@alignCast(handle));
-    session.bytecode_globals.host.virtual_file = @ptrCast(callback);
+    session.bytecode_globals.host.virtual_file = @ptrCast(@alignCast(callback));
 }
 
 export fn rt_session_release_handle(handle: *anyopaque, id: i64) void {
@@ -3126,7 +3126,7 @@ fn invokeHost(session: *RtSession, id: i64, args: []const bytecode.Constant) !by
 export fn rt_session_bind_function(handle: *anyopaque, key: [*]const u8, len: usize, id: i64, callback: *const anyopaque) i32 {
     const session: *RtSession = @ptrCast(@alignCast(handle));
     session.bytecode_globals.host.context = handle;
-    session.host_dispatch = @ptrCast(callback);
+    session.host_dispatch = @ptrCast(@alignCast(callback));
     const function = bytecode.boundNative(&session.bytecode_globals, dispatchHost, .{ .integer = id }, true) catch |err| {
         session.setError(@errorName(err));
         return 1;
@@ -3202,7 +3202,7 @@ export fn rt_session_call(handle: *anyopaque, key: [*]const u8, len: usize) i32 
 
 export fn rt_session_set_case_map(handle: *anyopaque, callback: ?*const anyopaque) void {
     const session: *RtSession = @ptrCast(@alignCast(handle));
-    session.bytecode_globals.host.case_map = @ptrCast(callback);
+    session.bytecode_globals.host.case_map = @ptrCast(@alignCast(callback));
 }
 
 const HostRun = struct {
@@ -3365,7 +3365,7 @@ export fn rt_session_reply(handle: *anyopaque, id: i64, kind: u32, bytes: [*]con
 
 export fn rt_session_services(handle: *anyopaque, mask: u32, callback: *const anyopaque) void {
     const session: *RtSession = @ptrCast(@alignCast(handle));
-    session.host_dispatch = @ptrCast(callback);
+    session.host_dispatch = @ptrCast(@alignCast(callback));
     session.bytecode_globals.host.context = handle;
     session.bytecode_globals.service_mask = mask;
     session.bytecode_globals.service_call = serviceCall;

@@ -8,20 +8,13 @@ pub fn Library(comptime Core: type) type {
         var default_input: usize = 0;
         var default_output: usize = 1;
 
-        const c_fopen: *const fn ([*:0]u8, [*:0]u8) callconv(.c) ?*anyopaque =
-            @ptrCast(&@extern(*anyopaque, .{ .name = "fopen" }).*);
-        const c_fclose: *const fn (*anyopaque) callconv(.c) i32 =
-            @ptrCast(&@extern(*anyopaque, .{ .name = "fclose" }).*);
-        const c_fgets: *const fn ([*]u8, i32, *anyopaque) callconv(.c) ?[*]u8 =
-            @ptrCast(&@extern(*anyopaque, .{ .name = "fgets" }).*);
-        const c_fwrite: *const fn ([*]u8, usize, usize, *anyopaque) callconv(.c) usize =
-            @ptrCast(&@extern(*anyopaque, .{ .name = "fwrite" }).*);
-        const c_fprintf: *const fn (*anyopaque, [*:0]u8, ...) callconv(.c) i32 =
-            @ptrCast(&@extern(*anyopaque, .{ .name = "fprintf" }).*);
-        const c_fflush: *const fn (*anyopaque) callconv(.c) i32 =
-            @ptrCast(&@extern(*anyopaque, .{ .name = "fflush" }).*);
-        const c_fdopen: *const fn (i32, [*:0]u8) callconv(.c) ?*anyopaque =
-            @ptrCast(&@extern(*anyopaque, .{ .name = "fdopen" }).*);
+        const c_fopen = @extern(*const fn ([*:0]u8, [*:0]u8) callconv(.c) ?*anyopaque, .{ .name = "fopen" });
+        const c_fclose = @extern(*const fn (*anyopaque) callconv(.c) i32, .{ .name = "fclose" });
+        const c_fgets = @extern(*const fn ([*]u8, i32, *anyopaque) callconv(.c) ?[*]u8, .{ .name = "fgets" });
+        const c_fwrite = @extern(*const fn ([*]u8, usize, usize, *anyopaque) callconv(.c) usize, .{ .name = "fwrite" });
+        const c_fprintf = @extern(*const fn (*anyopaque, [*:0]u8, ...) callconv(.c) i32, .{ .name = "fprintf" });
+        const c_fflush = @extern(*const fn (*anyopaque) callconv(.c) i32, .{ .name = "fflush" });
+        const c_fdopen = @extern(*const fn (i32, [*:0]u8) callconv(.c) ?*anyopaque, .{ .name = "fdopen" });
 
         fn fdopen(fd: i32) *anyopaque {
             const mode: [*:0]u8 = if (fd == 0) @ptrCast(@constCast("r")) else @ptrCast(@constCast("w"));
