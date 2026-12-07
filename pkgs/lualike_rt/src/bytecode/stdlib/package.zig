@@ -107,7 +107,7 @@ pub fn Library(comptime Core: type) type {
                 "cannot open '{s}'",
                 .{filename},
             ) };
-            switch (try @import("base.zig").Library(Core).compileChunk(ctx, source, null)) {
+            switch (try @import("base.zig").Library(Core).compileChunk(ctx, files.chunkBody(source), null)) {
                 .failure => |message| return .{ .missing = try std.fmt.allocPrint(
                     ctx.allocator,
                     "error loading module '{s}' from file '{s}':\n\t{s}",

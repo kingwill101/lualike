@@ -37,6 +37,22 @@ pub fn readFile(allocator: std.mem.Allocator, path: []const u8, limit: usize) !?
     return try buffer.toOwnedSlice(allocator);
 }
 
+/// Remove file-only prefixes while retaining the first line for text debug info.
+pub fn chunkBody(bytes: []const u8) []const u8 {
+    const body = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    if (body.len == 0 or body[0] != '#') return body;
+    const newline = std.mem.indexOfScalar(u8, body, '\n') orelse return "";
+    if (std.mem.startsWith(u8, body[newline + 1 ..], "\x1b")) return body[newline + 1 ..];
+    return body[newline..];
+}
+
+test "file prefixes preserve text line numbers and binary signatures" {
+    try std.testing.expectEqualStrings("\nreturn 1", chunkBody("\xef\xbb\xbf#!/bin/lua\nreturn 1"));
+    try std.testing.expectEqualStrings("return 1", chunkBody("\xef\xbb\xbfreturn 1"));
+    try std.testing.expectEqualStrings("\x1bLua", chunkBody("#comment\x00\n\x1bLua"));
+    try std.testing.expectEqualStrings("", chunkBody("#!/bin/lua"));
+}
+
 /// Reports whether `path` can be opened for reading.
 pub fn exists(allocator: std.mem.Allocator, path: []const u8) bool {
     if (std.mem.indexOfScalar(u8, path, 0) != null) return false;

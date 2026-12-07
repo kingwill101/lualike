@@ -276,12 +276,13 @@ pub fn Library(comptime Core: type) type {
                 return Adapter.fail(ctx, null, "bad argument #1 to 'loadfile' (string expected)");
             const mode = try loadMode(ctx, args, 1, "loadfile");
             const path = args[0].string;
-            const source = (files.readFile(ctx.allocator, path, Core.max_chunk_bytes) catch |err|
+            const bytes = (files.readFile(ctx.allocator, path, Core.max_chunk_bytes) catch |err|
                 return loadFailure(ctx, @errorName(err))) orelse
                 return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "cannot open {s}", .{path}));
+            const source = files.chunkBody(bytes);
             const binary = source.len != 0 and source[0] == 0x1b;
             if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
-                return loadFailure(ctx, "chunk type is not permitted by load mode");
+                return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "attempt to load a {s} chunk (mode is '{s}')", .{ if (binary) "binary" else "text", mode }));
             const chunk = try compileChunk(ctx, source, if (args.len > 2) args[2] else null);
             return switch (chunk) {
                 .function => |value| Adapter.one(ctx, value),
