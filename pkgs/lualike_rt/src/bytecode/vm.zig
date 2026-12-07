@@ -2291,19 +2291,21 @@ const Execution = struct {
 
     fn startYieldableClose(self: *Execution, frame: *Frame, base: usize, top: ?usize, cause: ?anyerror) anyerror!bool {
         const thread = self.thread_state_owner orelse return false;
-        if (thread.status != .running or std.mem.indexOfScalar(bool, frame.to_be_closed[base..], true) == null) return false;
+        if (thread.status != .running) return false;
+        const last = frame.to_be_closed.findLastSet() orelse return false;
+        if (last < base) return false;
         try frame.close(self.env, base);
-        var index = frame.to_be_closed.len;
+        var index = last + 1;
         while (index > base) {
             index -= 1;
-            if (!frame.to_be_closed[index]) continue;
+            if (!frame.to_be_closed.isSet(index)) continue;
             const value = try readRegister(frame.registers.items, index);
             const method = metamethod(self.env, value, "__close");
             const reason = if (cause) |err| try self.errorValue(err) else null;
             const args = [_]Constant{ value, reason orelse .nil };
             const count: usize = if (reason == null) 1 else 2;
             if (method == .native and method.native == coroutineYield) {
-                frame.to_be_closed[index] = false;
+                frame.to_be_closed.unset(index);
                 frame.open_top = top;
                 self.transfer.clearRetainingCapacity();
                 try self.transfer.appendSlice(self.env.heap(), args[0..count]);
@@ -2311,7 +2313,7 @@ const Execution = struct {
                 return error.CoroutineYield;
             }
             if (method != .function) return false;
-            frame.to_be_closed[index] = false;
+            frame.to_be_closed.unset(index);
             frame.unwind_reason = reason;
             _ = try self.invokeOrPush(frame, 0, 0, "__close", method, args[0..count], .{ .closing = .{ .pc = frame.pc, .top = top } });
             return true;
@@ -2329,7 +2331,7 @@ const Execution = struct {
             defer self.allocator.free(detail);
             return self.locatedError(proto, frame.pc, detail);
         }
-        frame.to_be_closed[index] = true;
+        frame.to_be_closed.set(index);
     }
 
     fn errorValue(self: *Execution, err: anyerror) !Constant {
@@ -2344,7 +2346,8 @@ const Execution = struct {
         frame.close(self.env, base) catch |err| {
             failure = err;
         };
-        if (std.mem.indexOfScalar(bool, frame.to_be_closed[base..], true) == null) {
+        const end = if (frame.to_be_closed.findLastSet()) |last| last + 1 else 0;
+        if (end <= base) {
             if (failure) |err| return err;
             return;
         }
@@ -2353,11 +2356,11 @@ const Execution = struct {
         const start = self.native_roots.items.len;
         try self.native_roots.append(self.env.heap(), reason);
         defer self.native_roots.shrinkRetainingCapacity(start);
-        var index = frame.to_be_closed.len;
+        var index = end;
         while (index > base) {
             index -= 1;
-            if (!frame.to_be_closed[index]) continue;
-            frame.to_be_closed[index] = false;
+            if (!frame.to_be_closed.isSet(index)) continue;
+            frame.to_be_closed.unset(index);
             const value = try readRegister(frame.registers.items, index);
             const arguments = [_]Constant{ value, reason };
             const count: usize = if (cause != null or failure != null) 2 else 1;

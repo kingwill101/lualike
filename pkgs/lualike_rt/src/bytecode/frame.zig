@@ -60,7 +60,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         protected_handlers: std.ArrayList(?Value) = .empty,
         // Escaping open cells keep the suspended execution that owns them alive.
         owner: ?@FieldType(Value, "thread") = null,
-        to_be_closed: [255]bool = [_]bool{false} ** 255,
+        to_be_closed: std.StaticBitSet(255) = .empty,
         // Debug hook bookkeeping: last source line executed by this frame and
         // whether this frame is VM scaffolding that must not emit events.
         last_line: i32 = -1,
@@ -110,7 +110,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.unwind_reason = null;
             self.captures.clearRetainingCapacity();
             @memset(&self.loop_ready, false);
-            @memset(&self.to_be_closed, false);
+            self.to_be_closed = .empty;
             self.registers.items.len = proto.max_stack;
             @memset(self.registers.items, null);
             for (0..proto.parameter_count) |index|
@@ -173,7 +173,7 @@ test "frame reset allocation failure preserves the active invocation for unwindi
     defer frame.deinit(allocator);
     try frame.reset(allocator, &old, &.{ .{ .integer = 4 }, .{ .integer = 9 } }, 2, 1);
     frame.pc = 7;
-    frame.to_be_closed[0] = true;
+    frame.to_be_closed.set(0);
     const args = [_]vm.Constant{.{ .integer = 33 }} ** 100;
     inline for (std.meta.tags(reset_tripwire.FailPoint)) |point| {
         reset_tripwire.errorAlways(point, error.OutOfMemory);
@@ -182,13 +182,13 @@ test "frame reset allocation failure preserves the active invocation for unwindi
         try reset_tripwire.end(.reset);
         try std.testing.expectEqual(&old, frame.function);
         try std.testing.expectEqual(7, frame.pc);
-        try std.testing.expect(frame.to_be_closed[0]);
+        try std.testing.expect(frame.to_be_closed.isSet(0));
         try std.testing.expectEqual(2, frame.registers.items.len);
         try std.testing.expectEqual(4, frame.registers.items[0].?.integer);
         try std.testing.expectEqual(9, frame.varargs.items[0].integer);
     }
     try frame.reset(allocator, &new, &args, 1, null);
     try std.testing.expectEqual(&new, frame.function);
-    try std.testing.expect(!frame.to_be_closed[0]);
+    try std.testing.expect(!frame.to_be_closed.isSet(0));
     try std.testing.expectEqualSlices(vm.Constant, args[1..], frame.varargs.items);
 }
