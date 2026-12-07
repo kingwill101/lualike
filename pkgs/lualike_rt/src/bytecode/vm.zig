@@ -9,6 +9,7 @@ pub const deinit = @import("reader.zig").deinit;
 const validateTree = @import("validation.zig").validateTree;
 pub const resolveCallName = @import("call_names.zig").resolveCallName;
 const registerName = @import("call_names.zig").registerName;
+const numeric_for = @import("numeric_for.zig");
 const register_ops = @import("registers.zig");
 const readRegister = register_ops.read;
 const transferRegisters = register_ops.transfer;
@@ -1452,12 +1453,17 @@ const Execution = struct {
                     }
                 },
                 opcodes.for_prep => {
-                    const skip = forPrep(self, registers, a) catch |err| {
-                        if (err == error.LuaError) {
-                            if (self.env.last_error) |message| if (message == .string)
-                                return self.locatedError(proto, pc, message.string);
-                        }
-                        return err;
+                    const slots = registers[a..][0..3];
+                    const skip = numeric_for.prepare(slots) catch |err| {
+                        const operand: struct { name: []const u8, index: usize } = switch (err) {
+                            error.InvalidInitial => .{ .name = "initial value", .index = 0 },
+                            error.InvalidLimit => .{ .name = "limit", .index = 1 },
+                            error.InvalidStep => .{ .name = "step", .index = 2 },
+                            else => return err,
+                        };
+                        const detail = try std.fmt.allocPrint(self.allocator, "bad 'for' {s} (number expected, got {s})", .{ operand.name, diagnosticType(self.env, slots[operand.index].?) });
+                        defer self.allocator.free(detail);
+                        return self.locatedError(proto, pc, detail);
                     };
                     frame.loop_ready[a] = !skip;
                     if (skip) {
@@ -1467,7 +1473,7 @@ const Execution = struct {
                 },
                 opcodes.for_loop => {
                     if (!frame.loop_ready[a]) return error.InvalidForState;
-                    if (try forLoop(registers, a)) {
+                    if (try numeric_for.advance(registers[a..][0..3])) {
                         frame.pc = try jumpTarget(pc, -@as(i64, @intCast(word >> 15)), proto.code.len);
                         continue;
                     }
@@ -2671,69 +2677,6 @@ fn requireTable(value: Constant) !*Table {
     return if (value == .table) value.table else error.TableTypeError;
 }
 
-// Lua 5.5 forprep/forloop use three slots: count-or-limit, step, and index.
-fn forPrep(execution: *Execution, registers: []?Constant, a: usize) !bool {
-    const initial = try readRegister(registers, a);
-    const limit = try readRegister(registers, a + 1);
-    const step = try readRegister(registers, a + 2);
-    if (initial == .integer and step == .integer) {
-        const start = initial.integer;
-        const increment = step.integer;
-        if (increment == 0) return error.ForStepZero;
-        const end: i64 = if (limit == .integer) limit.integer else blk: {
-            const n = scalar.numericFloat(limit) catch return execution.typeFailure("bad 'for' limit (number expected, got {s})", .{diagnosticType(execution.env, limit)});
-            const rounded = if (increment > 0) @floor(n) else @ceil(n);
-            if (rounded >= -0x1p63 and rounded < 0x1p63) break :blk @intFromFloat(rounded);
-            if (n > 0) {
-                if (increment < 0) return true;
-                break :blk std.math.maxInt(i64);
-            } else {
-                if (increment > 0) return true;
-                break :blk std.math.minInt(i64);
-            }
-        };
-        if (if (increment > 0) start > end else start < end) return true;
-        const count: u64 = if (increment > 0)
-            (@as(u64, @bitCast(end)) -% @as(u64, @bitCast(start))) / @as(u64, @intCast(increment))
-        else
-            (@as(u64, @bitCast(start)) -% @as(u64, @bitCast(end))) / (0 -% @as(u64, @bitCast(increment)));
-        registers[a] = .{ .integer = @bitCast(count) };
-        registers[a + 1] = step;
-        registers[a + 2] = initial;
-    } else {
-        const start = scalar.numericFloat(initial) catch return execution.typeFailure("bad 'for' initial value (number expected, got {s})", .{diagnosticType(execution.env, initial)});
-        const end = scalar.numericFloat(limit) catch return execution.typeFailure("bad 'for' limit (number expected, got {s})", .{diagnosticType(execution.env, limit)});
-        const increment = scalar.numericFloat(step) catch return execution.typeFailure("bad 'for' step (number expected, got {s})", .{diagnosticType(execution.env, step)});
-        if (increment == 0) return error.ForStepZero;
-        if (if (increment > 0) end < start else start < end) return true;
-        registers[a] = .{ .number = end };
-        registers[a + 1] = .{ .number = increment };
-        registers[a + 2] = .{ .number = start };
-    }
-    return false;
-}
-
-fn forLoop(registers: []?Constant, a: usize) !bool {
-    const count = try readRegister(registers, a);
-    const step = try readRegister(registers, a + 1);
-    const index = try readRegister(registers, a + 2);
-    if (step == .integer) {
-        if (count != .integer or index != .integer or step.integer == 0) return error.InvalidForState;
-        const remaining: u64 = @bitCast(count.integer);
-        if (remaining == 0) return false;
-        registers[a] = .{ .integer = @bitCast(remaining - 1) };
-        registers[a + 2] = .{ .integer = index.integer +% step.integer };
-        return true;
-    }
-    if (step != .number or count != .number or index != .number or step.number == 0) return error.InvalidForState;
-    const next = index.number + step.number;
-    if (if (step.number > 0) next <= count.number else next >= count.number) {
-        registers[a + 2] = .{ .number = next };
-        return true;
-    }
-    return false;
-}
-
 test {
     _ = @import("heap.zig");
     _ = @import("stdlib/io.zig");
@@ -2743,6 +2686,7 @@ test {
     _ = @import("environment.zig");
     _ = @import("frame.zig");
     _ = @import("registers.zig");
+    _ = numeric_for;
     _ = @import("table.zig");
     _ = @import("reader.zig");
     _ = @import("opcodes.zig");
