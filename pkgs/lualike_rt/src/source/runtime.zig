@@ -3561,6 +3561,10 @@ export fn rt_session_request_id(handle: *anyopaque) i64 {
     return session.request_id;
 }
 export fn rt_session_resume(handle: *anyopaque, id: i64, failed: bool) i32 {
+    return resumeWithReason(handle, id, failed, null);
+}
+
+fn resumeWithReason(handle: *anyopaque, id: i64, failed: bool, reason: ?[]const u8) i32 {
     const session: *RtSession = @ptrCast(@alignCast(handle));
     const run = session.run orelse return 1;
     if (session.request_id != id or !run.awaiting_reply or session.callback_args == null) return 1;
@@ -3569,6 +3573,9 @@ export fn rt_session_resume(handle: *anyopaque, id: i64, failed: bool) i32 {
         return 1;
     };
     defer driver.leave();
+    if (reason) |message| {
+        if (rt_session_callback_result(handle, 3, 0, 0, message.ptr, message.len) != 0) return 1;
+    }
     run.awaiting_reply = false;
     run.reply = @intFromBool(failed);
     return run.drive();
@@ -3589,11 +3596,8 @@ export fn rt_session_reply(handle: *anyopaque, id: i64, kind: u32, bytes: [*]con
             if ((tag == 0 and body.len != 0) or (tag != 0 and tag != 3 and body.len != 8)) return 1;
             return rt_session_callback_result(handle, tag, integer, @bitCast(integer), body.ptr, body.len);
         },
-        1 => return rt_session_resume(handle, id, false),
-        2, 3 => {
-            if (rt_session_callback_result(handle, 3, 0, 0, bytes, len) != 0) return 1;
-            return rt_session_resume(handle, id, true);
-        },
+        1 => return if (len == 0) rt_session_resume(handle, id, false) else 1,
+        2, 3 => return resumeWithReason(handle, id, true, bytes[0..len]),
         else => return 1,
     }
 }
@@ -3634,6 +3638,12 @@ test "a host reply belongs to one suspended request and resumes it once" {
     try testing.expectEqual(1, rt_session_reply(session, first + 1, 0, &integer, integer.len));
     try testing.expectEqual(1, rt_session_reply(session, first, 0, &integer, 2));
     try testing.expectEqual(0, rt_session_reply(session, first, 0, &integer, integer.len));
+    try testing.expectEqual(1, rt_session_reply(session, first, 1, "extra", 5));
+    for ([_]u32{ 2, 3 }) |kind| {
+        HostRun.driver_failure.errorAlways(.enter, error.SystemResources);
+        try testing.expectEqual(1, rt_session_reply(session, first, kind, "discarded", 9));
+        try HostRun.driver_failure.end(.reset);
+    }
     HostRun.driver_failure.errorAlways(.enter, error.SystemResources);
     try testing.expectEqual(1, rt_session_reply(session, first, 1, "", 0));
     try HostRun.driver_failure.end(.reset);
