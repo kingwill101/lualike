@@ -13,13 +13,12 @@ test "exported C ABI regressions" {
         if (comptime std.mem.startsWith(u8, decl.name, "test_")) {
             total += 1;
             const result = @field(@This(), decl.name)();
-            std.debug.print("{s}: {s} (code {d})\n", .{
-                decl.name, if (result == 0) "PASS" else "FAIL", result,
-            });
-            if (result != 0) failures += 1;
+            if (result != 0) {
+                std.debug.print("{s} failed (code {d})\n", .{ decl.name, result });
+                failures += 1;
+            }
         }
     }
-    std.debug.print("{d}/{d} C ABI regressions passed\n", .{ total - failures, total });
     try testing.expect(total > 0);
     try testing.expectEqual(@as(usize, 0), failures);
 }
@@ -680,6 +679,15 @@ pub export fn test_stdlib_print() i32 {
     
     var fn_val: Value = nilV();
     const st: *State = @ptrCast(@alignCast(L));
+    const Capture = struct {
+        threadlocal var output: std.Io.Writer = undefined;
+        fn write(_: *State, bytes: [*:0]u8) callconv(.c) void {
+            output.writeAll(std.mem.span(bytes)) catch return;
+        }
+    };
+    var buffer: [7]u8 = undefined;
+    Capture.output = .fixed(&buffer);
+    st.print_fn = @intFromPtr(&Capture.write);
     lualike_getfield_c(null, @ptrCast(&fn_val), &st.globals, @ptrCast(@constCast("print")));
     defer lualike_release(@ptrCast(&fn_val));
     if (fn_val.type != .nativefn) return 1;
@@ -689,8 +697,9 @@ pub export fn test_stdlib_print() i32 {
     var result: Value = nilV();
     lualike_call(L, @ptrCast(&result), @ptrCast(&fn_val), @ptrCast(&str), 1);
     lualike_release(@ptrCast(&str));
-    // print returns nil
-    lualike_release(@ptrCast(&result));
+    defer lualike_release(@ptrCast(&result));
+    if (result.type != .nil) return 2;
+    if (!std.mem.eql(u8, Capture.output.buffered(), "hello\n")) return 3;
     return 0;
 }
 
