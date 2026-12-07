@@ -79,14 +79,7 @@ pub const Thread = struct {
             for (pending.handlers[0..pending.prefixes]) |handler| if (handler) |value| try collector.value(value);
         }
         if (self.state) |state| {
-            for (state.stack.items) |frame| {
-                try collector.value(.{ .function = @constCast(frame.function) });
-                if (frame.unwind_reason) |reason| try collector.value(reason);
-                for (frame.registers.items) |slot| if (slot) |value| try collector.value(value);
-                for (frame.varargs.items) |value| try collector.value(value);
-                for (frame.protected_handlers.items[0..frame.protected_prefixes]) |handler| if (handler) |value| try collector.value(value);
-                for (frame.captures.items) |slot| if (slot) |cell| try collector.cell(cell);
-            }
+            for (state.stack.items) |frame| try frame_roots.trace(frame, collector);
             for (state.transfer.items) |value| try collector.value(value);
             for (state.native_output.items) |value| try collector.value(value);
             for (state.protected_output.items) |value| try collector.value(value);
@@ -633,6 +626,7 @@ pub const boundNative = @import("native_binding.zig").boundNative;
 
 pub const Table = @import("table.zig").Table(Constant);
 pub const Environment = @import("environment.zig").Environment(Constant, Closure, Upvalue);
+const frame_roots = @import("frame_roots.zig");
 const Frame = @import("frame.zig").Frame(Constant, Closure, Upvalue);
 const pushFrame = @import("frame_pool.zig").push;
 const recycleFrame = @import("frame_pool.zig").recycle;
@@ -876,17 +870,8 @@ const Execution = struct {
                 try values.append(allocator, .{ .thread = thread });
                 continue;
             }
-            for (execution.stack.items) |frame| {
-                try values.append(allocator, .{ .function = @constCast(frame.function) });
-                for (frame.registers.items) |slot| {
-                    if (slot) |value| try values.append(allocator, value);
-                }
-                try values.appendSlice(allocator, frame.varargs.items);
-                for (frame.protected_handlers.items[0..frame.protected_prefixes]) |handler| if (handler) |value| try values.append(allocator, value);
-                for (frame.captures.items) |cell| {
-                    if (cell) |open| try cells.append(allocator, open);
-                }
-            }
+            const roots: frame_roots.Buffer = .{ .allocator = allocator, .values = &values, .cells = &cells };
+            for (execution.stack.items) |frame| try frame_roots.trace(frame, roots);
             try values.appendSlice(allocator, execution.transfer.items);
             try values.appendSlice(allocator, execution.native_output.items);
             try values.appendSlice(allocator, execution.protected_output.items);
