@@ -1,7 +1,7 @@
 //! Optional providers owned by the embedder for the lifetime of its VM.
 const std = @import("std");
 
-pub const Service = enum(u5) { module_file, stdout_write, stdout_flush, stdin_read, wall_clock, stdin_seek, stdout_seek, stderr_write, stderr_flush, stderr_seek, file_open, file_tmp, file_read, file_write, file_flush, file_seek, file_buffer, file_close, stdin_buffer, stdout_buffer, stderr_buffer };
+pub const Service = enum(u5) { module_file, stdout_write, stdout_flush, stdin_read, wall_clock, stdin_seek, stdout_seek, stderr_write, stderr_flush, stderr_seek, file_open, file_tmp, file_read, file_write, file_flush, file_seek, file_buffer, file_close, stdin_buffer, stdout_buffer, stderr_buffer, path_remove, path_rename };
 pub const HostServices = struct {
     cancelled: bool = false,
     context: ?*anyopaque = null,

@@ -193,8 +193,24 @@ pub fn Library(comptime Core: type) type {
             std.c.exit(code);
         }
 
+        fn hostPathResult(ctx: *Context, op: @import("../host_services.zig").Service, args: []const Value) !?[]const Value {
+            if (!ctx.environment.provides(op)) return null;
+            const reply = try ctx.environment.service(op, args);
+            switch (reply) {
+                .nil => return null, // No backend was configured for this runtime.
+                .boolean => |ok| if (ok) return try one(ctx, reply),
+                .string => {
+                    try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, reply, .{ .integer = 0 } });
+                    return ctx.output.items;
+                },
+                else => {},
+            }
+            return error.InvalidHostResult;
+        }
+
         fn remove(ctx: *Context, args: []const Value) anyerror![]const Value {
             const path = try text(ctx, args, 0, "remove");
+            if (try hostPathResult(ctx, .path_remove, &.{.{ .string = path }})) |result| return result;
             files.remove(.cwd(), std.Io.Threaded.global_single_threaded.io(), path) catch |err| {
                 try ctx.output.appendSlice(ctx.environment.heap(), &.{
                     .nil, .{ .string = try std.fmt.allocPrint(ctx.allocator, "cannot remove '{s}': {s}", .{ path, @errorName(err) }) }, .{ .integer = files.errorCode(err) },
@@ -207,6 +223,7 @@ pub fn Library(comptime Core: type) type {
         fn rename(ctx: *Context, args: []const Value) anyerror![]const Value {
             const from = try text(ctx, args, 0, "rename");
             const to = try text(ctx, args, 1, "rename");
+            if (try hostPathResult(ctx, .path_rename, &.{ .{ .string = from }, .{ .string = to } })) |result| return result;
             files.rename(.cwd(), std.Io.Threaded.global_single_threaded.io(), from, to) catch |err| {
                 try ctx.output.appendSlice(ctx.environment.heap(), &.{
                     .nil, .{ .string = try std.fmt.allocPrint(ctx.allocator, "cannot rename '{s}' to '{s}': {s}", .{ from, to, @errorName(err) }) }, .{ .integer = files.errorCode(err) },

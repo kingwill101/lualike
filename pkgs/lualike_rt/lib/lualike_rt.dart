@@ -590,6 +590,8 @@ enum NativeHostService {
   stdinBuffer,
   stdoutBuffer,
   stderrBuffer,
+  pathRemove,
+  pathRename,
 }
 
 enum NativeLuaKind { table, function, userdata, thread }

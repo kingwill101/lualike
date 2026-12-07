@@ -67,6 +67,34 @@ class RecordingDevice implements IODevice {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class MemoryPaths implements FileSystemBackend {
+  final files = <String, String>{};
+  final removals = <(String, bool)>[];
+
+  @override
+  Future<bool> fileExists(String path) async => files.containsKey(path);
+
+  @override
+  Future<List<int>?> readFileAsBytes(String path) async =>
+      files.containsKey(path) ? utf8.encode(files[path]!) : null;
+
+  @override
+  Future<bool> deletePath(String path, {bool recursive = true}) async {
+    removals.add((path, recursive));
+    return files.remove(path) != null;
+  }
+
+  @override
+  Future<void> renameFile(String oldPath, String newPath) async {
+    final contents = files.remove(oldPath);
+    if (contents == null) throw StateError('missing source');
+    files[newPath] = contents;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class LineDevice extends RecordingDevice {
   final lines = ['one', 'two'];
   @override
@@ -118,6 +146,48 @@ void main() {
       await LuaLike(runtime: runtime).execute('return #dofile("greeting")'),
       5,
     );
+  });
+
+  test('file loading and path mutations use the runtime-scoped backend', () async {
+    final dir = await Directory.systemTemp.createTemp();
+    addTearDown(() => dir.delete(recursive: true));
+    final real = File('${dir.path}/owned.lua');
+    await real.writeAsString('return 99');
+    final path = jsonEncode(real.path);
+    final moved = '${dir.path}/renamed.lua';
+    final renamed = jsonEncode(moved);
+    final native = ZigLuaRuntime();
+    final lua = LuaLike(runtime: native);
+    addTearDown(lua.close);
+    final backend = MemoryPaths()..files[real.path] = 'return 42';
+    setFileSystemBackend(backend, interpreter: native);
+
+    final independent = LuaLike(runtime: ZigLuaRuntime());
+    addTearDown(independent.close);
+    expect(await independent.execute('return dofile($path)'), 99);
+    expect(await lua.execute('return dofile($path)'), 42);
+    expect(await lua.execute('return os.rename($path, $renamed)'), true);
+    expect(await lua.execute('return dofile($renamed)'), 42);
+    expect(await lua.execute('return os.remove($renamed)'), true);
+    expect(
+      await lua.execute(
+        'local ok, err, n = os.remove($path); return ok == nil and type(err) == "string" and n == 0',
+      ),
+      true,
+    );
+    expect(
+      await lua.execute(
+        'local ok, err = os.rename($path, $renamed); return ok == nil and err:find("missing source") ~= nil',
+      ),
+      true,
+    );
+    expect(backend.removals, [(moved, false), (real.path, false)]);
+    expect(await real.readAsString(), 'return 99');
+
+    setFileSystemBackend(null, interpreter: native);
+    expect(await lua.execute('return dofile($path)'), 99);
+    expect(await lua.execute('return os.remove($path)'), true);
+    expect(await real.exists(), false);
   });
 
   test('opened devices support file methods, GC and session cleanup', () async {

@@ -91,7 +91,10 @@ persistent native session. The adapter also compiles supported Lua source to
 bytecode. It validates the requested engine mode and owns its globals,
 retained handles and host callbacks.
 
-The adapter uses `FileManager` for module and chunk reads. Its constructor
+The adapter uses `FileManager` for module and chunk reads. Use
+`setFileSystemBackend(backend, interpreter: runtime)` to route the default
+file manager, `os.remove` and `os.rename` to a runtime-specific filesystem.
+Removal requests are nonrecursive. The runtime constructor
 accepts a `FileSystemProvider` for Lua file handles, Dart `IODevice` instances
 for stdin, stdout and stderr, and a clock for `os.time()`. A registered Dart function can return a value immediately or
 return a `Future`. On supported native targets the VM suspends its execution

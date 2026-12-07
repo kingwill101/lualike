@@ -7,7 +7,9 @@ import '../lualike_rt.dart' show NativeHostService;
 
 /// Owns the devices opened by one native Lua session.
 final class FileServices {
-  FileServices(this.provider);
+  FileServices(this.provider, this.runtime);
+
+  final LuaRuntimeBackend runtime;
 
   final FileSystemProvider provider;
   final _devices = <int, IODevice>{};
@@ -15,6 +17,25 @@ final class FileServices {
   bool _closed = false;
 
   Map<NativeHostService, Object? Function(List<Object?>)> get services => {
+    NativeHostService.pathRemove: (args) {
+      final backend = currentFileSystemBackendFor(runtime);
+      if (backend == null) return null;
+      return _operation(() async {
+        final path = _text(args.single);
+        if (!await backend.deletePath(path, recursive: false)) {
+          return "cannot remove '$path'";
+        }
+        return true;
+      });
+    },
+    NativeHostService.pathRename: (args) {
+      final backend = currentFileSystemBackendFor(runtime);
+      if (backend == null) return null;
+      return _operation(() async {
+        await backend.renameFile(_text(args[0]), _text(args[1]));
+        return true;
+      });
+    },
     NativeHostService.fileOpen: (args) =>
         _open(provider.openFile(_text(args[0]), _text(args[1]))),
     NativeHostService.fileTmp: (_) => _open(provider.createTempFile('lua')),

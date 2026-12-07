@@ -26,9 +26,10 @@ final class ZigLuaRuntime
     IODevice? output,
     IODevice? errorOutput,
     DateTime Function()? clock,
-  }) : fileManager = fileManager ?? FileManager() {
+  }) {
     validateMode(mode);
-    _files = FileServices(filesystem ?? FileSystemProvider());
+    this.fileManager = fileManager ?? FileManager(filesystemRuntime: this);
+    _files = FileServices(filesystem ?? FileSystemProvider(), this);
     _session = NativeLuaSession()
       ..releaseFile = _files.release
       ..useDartUnicode()
@@ -106,7 +107,7 @@ final class ZigLuaRuntime
   @override
   final EngineMode mode;
   @override
-  final FileManager fileManager;
+  late final FileManager fileManager;
   late final FileServices _files;
   late final NativeLuaSession _session;
 

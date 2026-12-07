@@ -24,6 +24,8 @@ class FileManager {
 
   /// Reference to the runtime (may be null)
   LuaRuntime? _interpreter;
+  final LuaRuntimeBackend? _filesystemOwner;
+  LuaRuntimeBackend? get _filesystemRuntime => _filesystemOwner ?? _interpreter;
 
   /// Tracks resolved globs and their absolute paths for debugging
   final List<Map<String, String>> _resolvedGlobs = [];
@@ -37,7 +39,10 @@ class FileManager {
   /// Creates a new FileManager instance.
   ///
   /// [interpreter] - Optional reference to the runtime for accessing script paths
-  FileManager({LuaRuntime? interpreter}) : _interpreter = interpreter {
+  /// [filesystemRuntime] selects a scoped filesystem for external runtimes.
+  FileManager({LuaRuntime? interpreter, LuaRuntimeBackend? filesystemRuntime})
+    : _interpreter = interpreter,
+      _filesystemOwner = filesystemRuntime {
     // Initialize with current directory as default search path.
     _searchPaths.add('.');
     try {
@@ -1046,17 +1051,17 @@ class FileManager {
   }
 
   String? _getCurrentDirectory() =>
-      fs.getCurrentDirectory(interpreter: _interpreter);
+      fs.getCurrentDirectory(interpreter: _filesystemRuntime);
 
   Future<bool> _fileExists(String filePath) =>
-      fs.fileExists(filePath, interpreter: _interpreter);
+      fs.fileExists(filePath, interpreter: _filesystemRuntime);
 
   Future<bool> _directoryExists(String directoryPath) =>
-      fs.directoryExists(directoryPath, interpreter: _interpreter);
+      fs.directoryExists(directoryPath, interpreter: _filesystemRuntime);
 
   Future<List<int>?> _readFileAsBytes(String filePath) =>
-      fs.readFileAsBytes(filePath, interpreter: _interpreter);
+      fs.readFileAsBytes(filePath, interpreter: _filesystemRuntime);
 
   Future<List<String>> _listDirectory(String directoryPath) =>
-      fs.listDirectory(directoryPath, interpreter: _interpreter);
+      fs.listDirectory(directoryPath, interpreter: _filesystemRuntime);
 }

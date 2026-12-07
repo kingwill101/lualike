@@ -20,7 +20,7 @@ class _FileSystemBackendOverride {
   _FileSystemBackendOverride(this.backend);
 }
 
-FileSystemBackend? _backendFor(LuaRuntime? interpreter) {
+FileSystemBackend? _backendFor(LuaRuntimeBackend? interpreter) {
   if (interpreter == null) return _customBackend;
   final override = _runtimeBackends[interpreter];
   if (override != null) return override.backend;
@@ -36,7 +36,7 @@ FileSystemBackend? _backendFor(LuaRuntime? interpreter) {
 /// Pass `null` to restore the default platform-specific implementation.
 void setFileSystemBackend(
   FileSystemBackend? backend, {
-  LuaRuntime? interpreter,
+  LuaRuntimeBackend? interpreter,
 }) {
   if (interpreter == null) {
     _customBackend = backend;
@@ -49,46 +49,56 @@ void setFileSystemBackend(
 FileSystemBackend? get currentFileSystemBackend => _customBackend;
 
 /// Returns the filesystem backend selected for [interpreter].
-FileSystemBackend? currentFileSystemBackendFor(LuaRuntime? interpreter) =>
-    _backendFor(interpreter);
+FileSystemBackend? currentFileSystemBackendFor(
+  LuaRuntimeBackend? interpreter,
+) => _backendFor(interpreter);
 
 /// Platform-safe way to check if a file exists
-Future<bool> fileExists(String path, {LuaRuntime? interpreter}) {
+Future<bool> fileExists(String path, {LuaRuntimeBackend? interpreter}) {
   final backend = _backendFor(interpreter);
   if (backend != null) return backend.fileExists(path);
   return fs_impl.fileExists(path);
 }
 
 /// Platform-safe way to check if a directory exists
-Future<bool> directoryExists(String path, {LuaRuntime? interpreter}) {
+Future<bool> directoryExists(String path, {LuaRuntimeBackend? interpreter}) {
   final backend = _backendFor(interpreter);
   if (backend != null) return backend.directoryExists(path);
   return fs_impl.directoryExists(path);
 }
 
 /// Platform-safe way to read a file as string
-Future<String?> readFileAsString(String path, {LuaRuntime? interpreter}) {
+Future<String?> readFileAsString(
+  String path, {
+  LuaRuntimeBackend? interpreter,
+}) {
   final backend = _backendFor(interpreter);
   if (backend != null) return backend.readFileAsString(path);
   return fs_impl.readFileAsString(path);
 }
 
 /// Platform-safe way to read a file as bytes
-Future<List<int>?> readFileAsBytes(String path, {LuaRuntime? interpreter}) {
+Future<List<int>?> readFileAsBytes(
+  String path, {
+  LuaRuntimeBackend? interpreter,
+}) {
   final backend = _backendFor(interpreter);
   if (backend != null) return backend.readFileAsBytes(path);
   return fs_impl.readFileAsBytes(path);
 }
 
 /// Platform-safe way to get the last modified time for a file.
-Future<DateTime?> getLastModified(String path, {LuaRuntime? interpreter}) {
+Future<DateTime?> getLastModified(
+  String path, {
+  LuaRuntimeBackend? interpreter,
+}) {
   final backend = _backendFor(interpreter);
   if (backend != null) return backend.getLastModified(path);
   return fs_impl.getLastModified(path);
 }
 
 /// Platform-safe way to get current working directory
-String? getCurrentDirectory({LuaRuntime? interpreter}) {
+String? getCurrentDirectory({LuaRuntimeBackend? interpreter}) {
   final backend = _backendFor(interpreter);
   if (backend != null) return backend.getCurrentDirectory();
   return fs_impl.getCurrentDirectory();
@@ -98,7 +108,7 @@ String? getCurrentDirectory({LuaRuntime? interpreter}) {
 Future<bool> createDirectory(
   String path, {
   bool recursive = true,
-  LuaRuntime? interpreter,
+  LuaRuntimeBackend? interpreter,
 }) {
   final backend = _backendFor(interpreter);
   if (backend != null) {
@@ -108,28 +118,35 @@ Future<bool> createDirectory(
 }
 
 /// Platform-safe way to write a file
-Future<void> writeFile(String path, String content, {LuaRuntime? interpreter}) {
+Future<void> writeFile(
+  String path,
+  String content, {
+  LuaRuntimeBackend? interpreter,
+}) {
   final backend = _backendFor(interpreter);
   if (backend != null) return backend.writeFile(path, content);
   return fs_impl.writeFile(path, content);
 }
 
 /// Platform-safe way to list directory contents
-Future<List<String>> listDirectory(String path, {LuaRuntime? interpreter}) {
+Future<List<String>> listDirectory(
+  String path, {
+  LuaRuntimeBackend? interpreter,
+}) {
   final backend = _backendFor(interpreter);
   if (backend != null) return backend.listDirectory(path);
   return fs_impl.listDirectory(path);
 }
 
 /// Platform-safe way to get a file's size in bytes.
-Future<int?> fileSize(String path, {LuaRuntime? interpreter}) {
+Future<int?> fileSize(String path, {LuaRuntimeBackend? interpreter}) {
   final backend = _backendFor(interpreter);
   if (backend != null) return backend.fileSize(path);
   return fs_impl.fileSize(path);
 }
 
 /// Platform-safe way to delete a file
-Future<void> deleteFile(String path, {LuaRuntime? interpreter}) {
+Future<void> deleteFile(String path, {LuaRuntimeBackend? interpreter}) {
   final backend = _backendFor(interpreter);
   if (backend != null) return backend.deleteFile(path);
   return fs_impl.deleteFile(path);
@@ -139,7 +156,7 @@ Future<void> deleteFile(String path, {LuaRuntime? interpreter}) {
 Future<bool> deletePath(
   String path, {
   bool recursive = true,
-  LuaRuntime? interpreter,
+  LuaRuntimeBackend? interpreter,
 }) {
   final backend = _backendFor(interpreter);
   if (backend != null) {
@@ -152,7 +169,7 @@ Future<bool> deletePath(
 Future<void> renameFile(
   String oldPath,
   String newPath, {
-  LuaRuntime? interpreter,
+  LuaRuntimeBackend? interpreter,
 }) {
   final backend = _backendFor(interpreter);
   if (backend != null) {
