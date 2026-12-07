@@ -65,3 +65,95 @@ export fn lualike_session_string_length(session: *anyopaque) usize {
 export fn lualike_session_error(session: *anyopaque) [*:0]const u8 {
     return rt_session_error(session);
 }
+
+extern fn rt_session_set_virtual_file(session: *anyopaque, callback: ?*const anyopaque) void;
+
+/// Install a synchronous file lookup. A null callback restores disk-only lookup.
+export fn lualike_session_set_virtual_file(session: *anyopaque, callback: ?*const anyopaque) void {
+    rt_session_set_virtual_file(session, callback);
+}
+
+extern fn rt_session_execute_retained(session: *anyopaque, bytes: [*]const u8, length: usize) i32;
+export fn lualike_session_execute_retained(session: *anyopaque, bytes: [*]const u8, length: usize) i32 {
+    return rt_session_execute_retained(session, bytes, length);
+}
+
+extern fn rt_session_release_handle(session: *anyopaque, id: i64) void;
+export fn lualike_session_release_handle(session: *anyopaque, id: i64) void {
+    return rt_session_release_handle(session, id);
+}
+
+extern fn rt_session_get_global(session: *anyopaque, key: [*]const u8, length: usize) i32;
+export fn lualike_session_get_global(session: *anyopaque, key: [*]const u8, length: usize) i32 {
+    return rt_session_get_global(session, key, length);
+}
+
+extern fn rt_session_set_global(session: *anyopaque, key: [*]const u8, length: usize, tag: u32, integer: i64, number: f64, bytes: [*]const u8, size: usize) i32;
+export fn lualike_session_set_global(session: *anyopaque, key: [*]const u8, length: usize, tag: u32, integer: i64, number: f64, bytes: [*]const u8, size: usize) i32 {
+    return rt_session_set_global(session, key, length, tag, integer, number, bytes, size);
+}
+
+extern fn rt_session_bind_function(session: *anyopaque, key: [*]const u8, length: usize, id: i64, callback: *const anyopaque) i32;
+export fn lualike_session_bind_function(session: *anyopaque, key: [*]const u8, length: usize, id: i64, callback: *const anyopaque) i32 {
+    return rt_session_bind_function(session, key, length, id, callback);
+}
+
+extern fn rt_session_callback_arg(session: *anyopaque, index: usize) i32;
+export fn lualike_session_callback_arg(session: *anyopaque, index: usize) i32 {
+    return rt_session_callback_arg(session, index);
+}
+
+extern fn rt_session_callback_result(session: *anyopaque, tag: u32, integer: i64, number: f64, bytes: [*]const u8, size: usize) i32;
+export fn lualike_session_callback_result(session: *anyopaque, tag: u32, integer: i64, number: f64, bytes: [*]const u8, size: usize) i32 {
+    return rt_session_callback_result(session, tag, integer, number, bytes, size);
+}
+
+extern fn rt_session_begin_call(session: *anyopaque) void;
+export fn lualike_session_begin_call(session: *anyopaque) void {
+    return rt_session_begin_call(session);
+}
+
+extern fn rt_session_add_argument(session: *anyopaque, tag: u32, integer: i64, number: f64, bytes: [*]const u8, size: usize) i32;
+export fn lualike_session_add_argument(session: *anyopaque, tag: u32, integer: i64, number: f64, bytes: [*]const u8, size: usize) i32 {
+    return rt_session_add_argument(session, tag, integer, number, bytes, size);
+}
+
+extern fn rt_session_call(session: *anyopaque, key: [*]const u8, length: usize) i32;
+export fn lualike_session_call(session: *anyopaque, key: [*]const u8, length: usize) i32 {
+    return rt_session_call(session, key, length);
+}
+
+extern fn rt_session_set_case_map(session: *anyopaque, callback: ?*const anyopaque) void;
+export fn lualike_session_set_case_map(session: *anyopaque, callback: ?*const anyopaque) void {
+    rt_session_set_case_map(session, callback);
+}
+
+extern fn rt_session_start(session: *anyopaque, bytes: [*]const u8, size: usize, is_call: bool) i32;
+export fn lualike_session_start(session: *anyopaque, bytes: [*]const u8, size: usize, is_call: bool) i32 {
+    return rt_session_start(session, bytes, size, is_call);
+}
+
+extern fn rt_session_request_id(session: *anyopaque) i64;
+export fn lualike_session_request_id(session: *anyopaque) i64 {
+    return rt_session_request_id(session);
+}
+
+extern fn rt_session_resume(session: *anyopaque, id: i64, failed: bool) i32;
+export fn lualike_session_resume(session: *anyopaque, id: i64, failed: bool) i32 {
+    return rt_session_resume(session, id, failed);
+}
+
+extern fn rt_session_reply(session: *anyopaque, id: i64, kind: u32, bytes: [*]const u8, length: usize) i32;
+export fn lualike_session_reply(session: *anyopaque, id: i64, kind: u32, bytes: [*]const u8, length: usize) i32 {
+    return rt_session_reply(session, id, kind, bytes, length);
+}
+
+extern fn rt_session_services(session: *anyopaque, mask: u32, callback: *const anyopaque) void;
+export fn lualike_session_services(session: *anyopaque, mask: u32, callback: *const anyopaque) void {
+    rt_session_services(session, mask, callback);
+}
+
+extern fn rt_session_take_retired_file(session: *anyopaque) i64;
+export fn lualike_session_take_retired_file(session: *anyopaque) i64 {
+    return rt_session_take_retired_file(session);
+}

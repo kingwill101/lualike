@@ -2126,6 +2126,14 @@ const RtSession = struct {
     state: *State,
     vm: Ivm,
     result: Value = nilV(),
+    host_dispatch: ?*const fn (i64, usize) callconv(.c) i32 = null,
+    request_id: i64 = 0,
+    run: ?*HostRun = null,
+    callback_args: ?[]const bytecode.Constant = null,
+    call_args: std.ArrayList(bytecode.Constant) = .empty,
+    callback_result: bytecode.Constant = .nil,
+    next_handle: i64 = 0,
+    handle_tag: u32 = 0,
     exact_integer: i64 = 0,
     has_exact_integer: bool = false,
     bytecode_globals: bytecode.Environment = .{ .allocator = Alloc },
@@ -2133,6 +2141,12 @@ const RtSession = struct {
     source_arenas: std.ArrayList(std.heap.ArenaAllocator) = .empty,
 
     fn destroy(self: *RtSession) void {
+        if (self.run) |run| {
+            self.bytecode_globals.host.cancelled = true;
+            run.reply = 1;
+            _ = run.drive();
+        }
+        self.call_args.deinit(Alloc);
         release(self.result);
         self.bytecode_globals.deinit();
         self.vm.deinit();
@@ -2179,6 +2193,7 @@ export fn rt_session_execute(handle: *anyopaque, source: [*]const u8, len: usize
     const session: *RtSession = @ptrCast(@alignCast(handle));
     release(session.result);
     session.result = nilV();
+    session.handle_tag = 0;
     session.has_exact_integer = false;
     session.error_message[0] = 0;
     session.state.err = 0;
@@ -2237,10 +2252,19 @@ fn bytecodePrint(context: *anyopaque, bytes: []const u8) !void {
 }
 
 export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, len: usize) i32 {
+    return executeSessionBytecode(handle, bytes, len, false);
+}
+
+export fn rt_session_execute_retained(handle: *anyopaque, bytes: [*]const u8, len: usize) i32 {
+    return executeSessionBytecode(handle, bytes, len, true);
+}
+
+fn executeSessionBytecode(handle: *anyopaque, bytes: [*]const u8, len: usize, retain_complex: bool) i32 {
     const session: *RtSession = @ptrCast(@alignCast(handle));
     session.bytecode_globals.output = .{ .context = session.state, .write = bytecodePrint };
     release(session.result);
     session.result = nilV();
+    session.handle_tag = 0;
     session.has_exact_integer = false;
     session.error_message[0] = 0;
     session.state.err = 0;
@@ -2296,6 +2320,11 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
             @errorName(err));
         return 1;
     };
+    resetHostResult(session);
+    return storeBytecodeResult(session, result, retain_complex);
+}
+
+fn storeBytecodeResult(session: *RtSession, result: ?bytecode.Constant, retain_complex: bool) i32 {
     if (result) |value| switch (value) {
         .integer => |integer| {
             session.exact_integer = integer;
@@ -2316,6 +2345,26 @@ export fn rt_session_execute_bytecode(handle: *anyopaque, bytes: [*]const u8, le
             session.result = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = string } };
         },
         .table, .function, .native, .light_userdata, .userdata, .thread => {
+            if (retain_complex) {
+                const id = std.math.add(i64, session.next_handle, 1) catch {
+                    session.setError("handle limit exceeded");
+                    return 1;
+                };
+                session.bytecode_globals.host_handles.put(session.bytecode_globals.heap(), id, value) catch {
+                    session.setError("out of memory");
+                    return 1;
+                };
+                session.next_handle = id;
+                session.exact_integer = id;
+                session.handle_tag = switch (value) {
+                    .table => 5,
+                    .function, .native => 6,
+                    .userdata, .light_userdata => 7,
+                    .thread => 8,
+                    else => unreachable,
+                };
+                return 0;
+            }
             session.setError("unsupported bytecode result type");
             return 2;
         },
@@ -2336,12 +2385,13 @@ fn ownedChunkCount(owner: *State) usize {
 export fn rt_session_result_type(handle: *anyopaque) u32 {
     const session: *RtSession = @ptrCast(@alignCast(handle));
     // Tag 4 is local to the scalar session ABI, not the runtime Value enum.
+    if (session.handle_tag != 0) return session.handle_tag;
     if (session.has_exact_integer) return 4;
     return @intFromEnum(session.result.type);
 }
 export fn rt_session_integer(handle: *anyopaque) i64 {
     const session: *RtSession = @ptrCast(@alignCast(handle));
-    return if (session.has_exact_integer) session.exact_integer else 0;
+    return if (session.has_exact_integer or session.handle_tag != 0) session.exact_integer else 0;
 }
 export fn rt_session_number(handle: *anyopaque) f64 {
     const session: *RtSession = @ptrCast(@alignCast(handle));
@@ -2971,4 +3021,385 @@ test "load — string.gmatch" {
     try testing.expectEqual(Type.number, call_result[0].type);
     // 'hello' and 'world' → 2 words
     try testing.expectEqual(@as(f64, 2.0), call_result[0].payload.n);
+}
+
+export fn rt_session_set_virtual_file(handle: *anyopaque, callback: ?*const anyopaque) void {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    session.bytecode_globals.host.virtual_file = @ptrCast(callback);
+}
+
+export fn rt_session_release_handle(handle: *anyopaque, id: i64) void {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    _ = session.bytecode_globals.host_handles.remove(id);
+}
+
+export fn rt_session_get_global(handle: *anyopaque, key: [*]const u8, len: usize) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    resetHostResult(session);
+    const table = session.bytecode_globals.globalTable() catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    return storeBytecodeResult(session, table.get(.{ .string = key[0..len] }), true);
+}
+
+export fn rt_session_set_global(handle: *anyopaque, key: [*]const u8, len: usize, tag: u32, integer: i64, number: f64, bytes: [*]const u8, size: usize) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    const value = decodeHostValue(session, tag, integer, number, bytes, size) catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    session.bytecode_globals.set(key[0..len], value) catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    return 0;
+}
+
+fn resetHostResult(session: *RtSession) void {
+    release(session.result);
+    session.result = nilV();
+    session.handle_tag = 0;
+    session.has_exact_integer = false;
+}
+
+fn decodeHostValue(session: *RtSession, tag: u32, integer: i64, number: f64, bytes: [*]const u8, size: usize) !bytecode.Constant {
+    return switch (tag) {
+        0 => .nil,
+        1 => .{ .boolean = integer != 0 },
+        2 => .{ .number = number },
+        3 => .{ .string = bytes[0..size] },
+        4 => .{ .integer = integer },
+        5...8 => session.bytecode_globals.host_handles.get(integer) orelse {
+            return error.InvalidSessionHandle;
+        },
+        else => {
+            return error.InvalidHostValue;
+        },
+    };
+}
+
+fn dispatchHost(ctx: *bytecode.NativeContext, args: []const bytecode.Constant) anyerror![]const bytecode.Constant {
+    const session: *RtSession = @ptrCast(@alignCast(ctx.environment.host.context orelse return error.MissingHost));
+    const result = try invokeHost(session, args[0].integer, args[1..]);
+    try ctx.output.append(ctx.environment.heap(), result);
+    return ctx.output.items;
+}
+
+fn serviceCall(raw: *anyopaque, op: bytecode.Environment.Service, args: []const bytecode.Constant) anyerror!bytecode.Constant {
+    const session: *RtSession = @ptrCast(@alignCast(raw));
+    return invokeHost(session, -1 - @as(i64, @intFromEnum(op)), args);
+}
+
+fn invokeHost(session: *RtSession, id: i64, args: []const bytecode.Constant) !bytecode.Constant {
+    const dispatch = session.host_dispatch orelse return error.MissingHost;
+    if (session.callback_args != null) return error.ReentrantHostCall;
+    session.callback_args = args;
+    session.callback_result = .nil;
+    defer session.callback_args = null;
+    const Request = struct {
+        callback: @TypeOf(dispatch),
+        id: i64,
+        count: usize,
+        result: i32 = 1,
+        fn invoke(raw: *anyopaque) void {
+            const req: *@This() = @ptrCast(@alignCast(raw));
+            req.result = req.callback(req.id, req.count);
+        }
+    };
+    var request: Request = .{ .callback = dispatch, .id = id, .count = args.len };
+    HostRun.invokeOnCaller(&request, Request.invoke);
+    const status = if (request.result == 2) blk: {
+        const run = session.run orelse return error.AsyncExecutionRequired;
+        session.request_id = try std.math.add(i64, session.request_id, 1);
+        run.waiting = true;
+        run.stack.suspendRun();
+        break :blk run.reply;
+    } else request.result;
+    if (status != 0) {
+        try session.bytecode_globals.setError(if (session.callback_result == .string) session.callback_result else .{ .string = "host callback failed" });
+        return error.LuaError;
+    }
+    return session.callback_result;
+}
+
+export fn rt_session_bind_function(handle: *anyopaque, key: [*]const u8, len: usize, id: i64, callback: *const anyopaque) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    session.bytecode_globals.host.context = handle;
+    session.host_dispatch = @ptrCast(callback);
+    const function = bytecode.boundNative(&session.bytecode_globals, dispatchHost, .{ .integer = id }, true) catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    session.bytecode_globals.set(key[0..len], function) catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    return 0;
+}
+
+export fn rt_session_callback_arg(handle: *anyopaque, index: usize) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    const args = session.callback_args orelse return 1;
+    if (index >= args.len) return 1;
+    resetHostResult(session);
+    return storeBytecodeResult(session, args[index], true);
+}
+
+export fn rt_session_callback_result(handle: *anyopaque, tag: u32, integer: i64, number: f64, bytes: [*]const u8, size: usize) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    if (session.callback_args == null) return 1;
+    const value = decodeHostValue(session, tag, integer, number, bytes, size) catch return 1;
+    session.callback_result = session.bytecode_globals.ownValue(value) catch return 1;
+    return 0;
+}
+
+export fn rt_session_begin_call(handle: *anyopaque) void {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    session.call_args.clearRetainingCapacity();
+}
+export fn rt_session_add_argument(handle: *anyopaque, tag: u32, integer: i64, number: f64, bytes: [*]const u8, size: usize) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    if (session.call_args.items.len >= 253) {
+        session.setError("ResultLimitExceeded");
+        return 1;
+    }
+    const value = decodeHostValue(session, tag, integer, number, bytes, size) catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    const owned = session.bytecode_globals.ownValue(value) catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    session.call_args.append(Alloc, owned) catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    return 0;
+}
+export fn rt_session_call(handle: *anyopaque, key: [*]const u8, len: usize) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    const env = &session.bytecode_globals;
+    defer session.call_args.clearRetainingCapacity();
+    var arena = std.heap.ArenaAllocator.init(Alloc);
+    defer arena.deinit();
+    bytecode.openLibraries(env) catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    const globals = env.globalTable() catch |err| {
+        session.setError(@errorName(err));
+        return 1;
+    };
+    const result = bytecode.callValue(arena.allocator(), env, globals.get(.{ .string = key[0..len] }), session.call_args.items) catch |err| {
+        session.setError(if (err == error.LuaError and env.last_error != null and env.last_error.? == .string) env.last_error.?.string else @errorName(err));
+        return 1;
+    };
+    resetHostResult(session);
+    return storeBytecodeResult(session, result, true);
+}
+
+export fn rt_session_set_case_map(handle: *anyopaque, callback: ?*const anyopaque) void {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    session.bytecode_globals.host.case_map = @ptrCast(callback);
+}
+
+const HostRun = struct {
+    const Stack = @import("../bytecode/host_continuation.zig").Continuation;
+    const Host = @import("../bytecode/host_services.zig").HostServices;
+    session: *RtSession,
+    input: []u8,
+    is_call: bool,
+    stack: Stack,
+    providers: Host,
+    result: i32 = 1,
+    reply: i32 = 0,
+    waiting: bool = false,
+    awaiting_reply: bool = false,
+    service: ?struct { arg: *anyopaque, invoke: *const fn (*anyopaque) void } = null,
+    threadlocal var active: ?*HostRun = null;
+
+    fn entry(raw: *anyopaque) void {
+        const self: *HostRun = @ptrCast(@alignCast(raw));
+        self.result = if (self.is_call) rt_session_call(self.session, self.input.ptr, self.input.len) else executeSessionBytecode(self.session, self.input.ptr, self.input.len, true);
+    }
+
+    fn invokeOnCaller(arg: *anyopaque, invoke: *const fn (*anyopaque) void) void {
+        const self = active orelse return invoke(arg);
+        self.service = .{ .arg = arg, .invoke = invoke };
+        self.stack.suspendRun();
+    }
+
+    fn drive(self: *HostRun) i32 {
+        while (true) {
+            const previous = active;
+            active = self;
+            const done = self.stack.resumeRun();
+            active = previous;
+            if (done) {
+                const result = self.result;
+                self.session.run = null;
+                self.session.bytecode_globals.host = self.providers;
+                self.stack.deinit();
+                Alloc.free(self.input);
+                Alloc.destroy(self);
+                return result;
+            }
+            if (self.service) |service| {
+                self.service = null;
+                if (!self.session.bytecode_globals.host.cancelled) service.invoke(service.arg);
+            } else if (self.waiting) {
+                self.waiting = false;
+                if (!self.session.bytecode_globals.host.cancelled) {
+                    self.awaiting_reply = true;
+                    return 3;
+                }
+            } else unreachable;
+        }
+    }
+
+    fn lookup(path: [*]const u8, len: usize, size: *usize) callconv(.c) ?[*]const u8 {
+        const Request = struct {
+            run: *HostRun,
+            path: [*]const u8,
+            len: usize,
+            size: *usize,
+            result: ?[*]const u8 = null,
+            fn invoke(raw: *anyopaque) void {
+                const req: *@This() = @ptrCast(@alignCast(raw));
+                req.result = req.run.providers.virtual_file.?(req.path, req.len, req.size);
+            }
+        };
+        var req: Request = .{ .run = active.?, .path = path, .len = len, .size = size };
+        invokeOnCaller(&req, Request.invoke);
+        return req.result;
+    }
+
+    fn map(upper: c_int, out: ?[*]u16, cap: c_int, input: [*]const u16, len: c_int) callconv(.c) c_int {
+        const Request = struct {
+            run: *HostRun,
+            upper: c_int,
+            out: ?[*]u16,
+            cap: c_int,
+            input: [*]const u16,
+            len: c_int,
+            result: c_int = -1,
+            fn invoke(raw: *anyopaque) void {
+                const req: *@This() = @ptrCast(@alignCast(raw));
+                req.result = req.run.providers.case_map.?(req.upper, req.out, req.cap, req.input, req.len);
+            }
+        };
+        var req: Request = .{ .run = active.?, .upper = upper, .out = out, .cap = cap, .input = input, .len = len };
+        invokeOnCaller(&req, Request.invoke);
+        return req.result;
+    }
+};
+
+export fn rt_session_start(handle: *anyopaque, bytes: [*]const u8, size: usize, is_call: bool) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    if (session.run != null or size > bytecode.max_chunk_bytes) {
+        session.setError("invalid execution request");
+        return 1;
+    }
+    if (!@import("../bytecode/host_continuation.zig").supported) {
+        return if (is_call) rt_session_call(handle, bytes, size) else executeSessionBytecode(handle, bytes, size, true);
+    }
+    const run = Alloc.create(HostRun) catch {
+        session.setError("out of memory");
+        return 1;
+    };
+    const input = Alloc.dupe(u8, bytes[0..size]) catch {
+        Alloc.destroy(run);
+        session.setError("out of memory");
+        return 1;
+    };
+    const stack = HostRun.Stack.init(run, HostRun.entry) catch |err| {
+        Alloc.free(input);
+        Alloc.destroy(run);
+        session.setError(@errorName(err));
+        return 1;
+    };
+    run.* = .{ .session = session, .input = input, .is_call = is_call, .stack = stack, .providers = session.bytecode_globals.host };
+    session.run = run;
+    if (run.providers.virtual_file != null) session.bytecode_globals.host.virtual_file = HostRun.lookup;
+    if (run.providers.case_map != null) session.bytecode_globals.host.case_map = HostRun.map;
+    return run.drive();
+}
+export fn rt_session_request_id(handle: *anyopaque) i64 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    return session.request_id;
+}
+export fn rt_session_resume(handle: *anyopaque, id: i64, failed: bool) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    const run = session.run orelse return 1;
+    if (session.request_id != id or !run.awaiting_reply or session.callback_args == null) return 1;
+    run.awaiting_reply = false;
+    run.reply = @intFromBool(failed);
+    return run.drive();
+}
+
+/// dart_zig ReplyKind values. A value chunk is followed by a terminal end;
+/// failures carry UTF-8 text. Only the suspended request may accept replies.
+export fn rt_session_reply(handle: *anyopaque, id: i64, kind: u32, bytes: [*]const u8, len: usize) i32 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    const run = session.run orelse return 1;
+    if (!run.awaiting_reply or session.request_id != id) return 1;
+    switch (kind) {
+        0 => {
+            if (len < 1) return 1;
+            const tag = bytes[0];
+            const body = bytes[1..len];
+            const integer = if (body.len == 8) std.mem.readInt(i64, body[0..8], .little) else 0;
+            if ((tag == 0 and body.len != 0) or (tag != 0 and tag != 3 and body.len != 8)) return 1;
+            return rt_session_callback_result(handle, tag, integer, @bitCast(integer), body.ptr, body.len);
+        },
+        1 => return rt_session_resume(handle, id, false),
+        2, 3 => {
+            if (rt_session_callback_result(handle, 3, 0, 0, bytes, len) != 0) return 1;
+            return rt_session_resume(handle, id, true);
+        },
+        else => return 1,
+    }
+}
+
+export fn rt_session_services(handle: *anyopaque, mask: u32, callback: *const anyopaque) void {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    session.host_dispatch = @ptrCast(callback);
+    session.bytecode_globals.host.context = handle;
+    session.bytecode_globals.service_mask = mask;
+    session.bytecode_globals.service_call = serviceCall;
+}
+
+export fn rt_session_take_retired_file(handle: *anyopaque) i64 {
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    return session.bytecode_globals.takeRetiredFile();
+}
+
+test "a host reply belongs to one suspended request and resumes it once" {
+    if (!@import("../bytecode/host_continuation.zig").supported) return error.SkipZigTest;
+    const Host = struct {
+        fn dispatch(_: i64, _: usize) callconv(.c) i32 {
+            return 2;
+        }
+    };
+    const session = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(session);
+    try testing.expectEqual(0, rt_session_bind_function(session, "later", 5, 1, @ptrCast(&Host.dispatch)));
+    try testing.expectEqual(3, rt_session_start(session, "later", 5, true));
+    const first = rt_session_request_id(session);
+    const integer = [_]u8{ 4, 42, 0, 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqual(1, rt_session_reply(session, first + 1, 0, &integer, integer.len));
+    try testing.expectEqual(1, rt_session_reply(session, first, 0, &integer, 2));
+    try testing.expectEqual(0, rt_session_reply(session, first, 0, &integer, integer.len));
+    try testing.expectEqual(0, rt_session_reply(session, first, 1, "", 0));
+    try testing.expectEqual(42, rt_session_integer(session));
+    try testing.expectEqual(1, rt_session_reply(session, first, 1, "", 0));
+
+    try testing.expectEqual(3, rt_session_start(session, "later", 5, true));
+    const next = rt_session_request_id(session);
+    try testing.expect(next > first);
+    try testing.expectEqual(1, rt_session_reply(session, first, 2, "stale", 5));
+    try testing.expectEqual(1, rt_session_reply(session, next, 2, "provider failed", 15));
+    try testing.expectEqualStrings("provider failed", std.mem.span(rt_session_error(session)));
 }

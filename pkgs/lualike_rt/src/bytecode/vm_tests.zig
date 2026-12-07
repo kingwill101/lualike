@@ -341,7 +341,7 @@ test "userdata equality dispatch keeps operands live during collection" {
             try ctx.collect();
             try std.testing.expect(args[0] == .userdata and args[1] == .userdata);
             try std.testing.expect(args[0].userdata != args[1].userdata);
-            try std.testing.expectEqual(std.Io.File.stdin().handle, args[0].userdata.file.handle);
+            try std.testing.expectEqual(std.Io.File.stdin().handle, args[0].userdata.file.?.handle);
             try ctx.output.append(ctx.environment.heap(), .{ .boolean = true });
             return ctx.output.items;
         }

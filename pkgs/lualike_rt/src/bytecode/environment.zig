@@ -14,6 +14,11 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             root: ?*const Prototype,
         };
 
+        pub const Service = @import("host_services.zig").Service;
+        retired_files: ?*UserdataType = null,
+        service_mask: u32 = 0,
+        service_call: ?*const fn (*anyopaque, Service, []const Value) anyerror!Value = null,
+        host: @import("host_services.zig").HostServices = .{},
         allocator: std.mem.Allocator,
         gc_mode: GcMode = .generational,
         gc_params: GcParams = .{},
@@ -61,6 +66,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         random: @import("../shared/random.zig").Random = .init(0, 0),
         last_error: ?Value = null,
         /// Borrowed host roots that must remain live across collections.
+        host_handles: std.AutoHashMapUnmanaged(i64, Value) = .empty,
         external_roots: []const Value = &.{},
         output: ?OutputSink = null,
         stderr: ?OutputSink = null,
@@ -86,8 +92,25 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return self.tracked.allocator();
         }
 
+        pub fn provides(self: *Self, op: Service) bool {
+            return self.service_mask & (@as(u32, 1) << @intFromEnum(op)) != 0;
+        }
+        pub fn service(self: *Self, op: Service, args: []const Value) !Value {
+            return (self.service_call orelse return error.MissingHost)(self.host.context orelse return error.MissingHost, op, args);
+        }
+        pub fn readHostFile(self: *Self, allocator: std.mem.Allocator, path: []const u8, limit: usize) !?[]u8 {
+            if (try self.host.readVirtual(allocator, path, limit)) |contents| return contents;
+            if (!self.provides(.module_file)) return null;
+            const value = try self.service(.module_file, &.{.{ .string = path }});
+            if (value == .nil) return null;
+            if (value != .string or value.string.len > limit) return error.InvalidHostFile;
+            return try allocator.dupe(u8, value.string);
+        }
+
         pub fn writeOutput(self: *Self, bytes: []const u8) !void {
-            if (self.output) |sink| {
+            if (self.provides(.stdout_write)) {
+                _ = try self.service(.stdout_write, &.{.{ .string = bytes }});
+            } else if (self.output) |sink| {
                 try sink.write(sink.context, bytes);
             } else {
                 // Match the existing native source runtime's default sink.
@@ -98,6 +121,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         pub fn deinit(self: *Self) void {
             self.clearError();
             _ = self.sweep(std.math.maxInt(usize));
+            while (self.takeRetiredFile() != 0) {}
             self.sweep_queue.deinit(self.allocator);
             for (self.threads.items) |thread| {
                 thread.deinit(self);
@@ -111,6 +135,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 self.heap().destroy(table);
             }
             self.tables.deinit(self.heap());
+            self.host_handles.deinit(self.heap());
             self.finalizers.deinit(self.heap());
             self.pending_finalizers.deinit(self.heap());
             for (self.userdatas.items) |userdata| {
@@ -203,7 +228,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         }
 
         /// Owns the userdata wrapper, not the borrowed process stream.
-        pub fn newFileUserdata(self: *Self, file: std.Io.File) !*UserdataType {
+        pub fn newFileUserdata(self: *Self, file: ?std.Io.File) !*UserdataType {
             if (self.closure_budget < @sizeOf(UserdataType)) return error.ClosureMemoryLimit;
             const allocator = self.heap();
             const userdata = try allocator.create(UserdataType);
@@ -212,6 +237,15 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             try self.userdatas.append(allocator, userdata);
             self.closure_budget -= @sizeOf(UserdataType);
             return userdata;
+        }
+
+        /// Transfers one retired device ID to the host without allocating during GC.
+        pub fn takeRetiredFile(self: *Self) i64 {
+            const file = self.retired_files orelse return 0;
+            self.retired_files = file.retired_next;
+            const id = file.host_id.?;
+            self.heap().destroy(file);
+            return id;
         }
 
         pub fn loadedModules(self: *Self) !*TableType {
@@ -413,8 +447,13 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                         self.closure_budget += @sizeOf(Cell);
                     },
                     .userdata => |userdata| {
-                        _ = userdata.close();
-                        self.heap().destroy(userdata);
+                        if (userdata.host_id != null and !userdata.closed) {
+                            userdata.retired_next = self.retired_files;
+                            self.retired_files = userdata;
+                        } else {
+                            _ = userdata.close();
+                            self.heap().destroy(userdata);
+                        }
                         self.closure_budget += @sizeOf(UserdataType);
                     },
                 }
@@ -449,6 +488,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
                 for (self.cells.items[0..self.generations.get(.cell).old]) |cell| try marks.cell(cell);
             }
             for (extra_values) |value| try marks.value(value);
+            var handles = self.host_handles.valueIterator();
+            while (handles.next()) |value| try marks.value(value.*);
             for (self.external_roots) |value| try marks.value(value);
             for (extra_cells) |cell| try marks.cell(cell);
             if (self.globals) |table| try marks.value(.{ .table = table });

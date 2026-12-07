@@ -640,8 +640,14 @@ pub fn pairsCall(ctx: *NativeContext, args: []const Constant) anyerror![]const C
 
 /// A stateful iterator uses an ordinary bytecode closure and one captured value.
 pub fn statefulIterator(ctx: *NativeContext, comptime next: NativeFunction, state: Constant) !Constant {
+    return boundNative(ctx.environment, next, state, false);
+}
+
+/// Wrap a native function with a captured first argument. Host callbacks also
+/// receive the original Lua arguments after that capture.
+pub fn boundNative(env: *Environment, comptime next: NativeFunction, state: Constant, comptime forward_args: bool) !Constant {
     const Definition = struct {
-        const code = [_]u32{
+        const code = if (forward_args) [_]u32{ opcodes.vararg_prep, opcodes.load_k, opcodes.get_upvalue | (1 << 7), opcodes.vararg | (2 << 7), opcodes.call, opcodes.@"return" } else [_]u32{
             opcodes.vararg_prep,
             opcodes.load_k,
             opcodes.get_upvalue | (1 << 7),
@@ -654,7 +660,7 @@ pub fn statefulIterator(ctx: *NativeContext, comptime next: NativeFunction, stat
         const prototype: Prototype = .{
             .code = @constCast(&code),
             .constants = @constCast(&constants),
-            .max_stack = 2,
+            .max_stack = if (forward_args) 3 else 2,
             .parameter_count = 0,
             .flags = 1,
             .upvalue_count = 1,
@@ -663,9 +669,9 @@ pub fn statefulIterator(ctx: *NativeContext, comptime next: NativeFunction, stat
             .upvalue_names = @constCast(&names),
         };
     };
-    const closure = try ctx.environment.newFunction(&Definition.prototype);
-    const cell = try ctx.environment.newCell();
-    cell.closed = try ctx.environment.ownCapture(state);
+    const closure = try env.newFunction(&Definition.prototype);
+    const cell = try env.newCell();
+    cell.closed = try env.ownCapture(state);
     closure.upvalues[0] = cell;
     return .{ .function = closure };
 }
@@ -844,6 +850,18 @@ pub fn rawMetatable(environment: *Environment, value: Constant) ?*Table {
 /// that keeps them across later collections (see Environment.external_roots).
 pub fn executePrepared(allocator: std.mem.Allocator, prepared: PreparedPrototype, environment: ?*Environment) !?Constant {
     return executePreparedBudget(allocator, prepared, environment, null, 0, null, null);
+}
+
+pub fn callValue(allocator: std.mem.Allocator, env: *Environment, callee: Constant, args: []const Constant) !Constant {
+    return invokeFromHostOrCallback(allocator, env, callee, args, null, null);
+}
+
+fn invokeFromHostOrCallback(allocator: std.mem.Allocator, env: *Environment, callee: Constant, args: []const Constant, parent: ?*Execution, output: ?*std.ArrayList(Constant)) anyerror!Constant {
+    const bridge = @import("call_prototype.zig");
+    const prototype = try bridge.init(allocator, callee, args, output != null);
+    defer bridge.deinit(allocator, prototype);
+    const prepared = try prepare(allocator, prototype);
+    return (try executePreparedBudget(allocator, prepared, env, if (parent) |p| p.shared_steps orelse &p.steps else null, if (parent) |p| p.native_depth + 1 else 0, parent, output)) orelse .nil;
 }
 
 fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototype, environment: ?*Environment, steps: ?*usize, native_depth: usize, parent: ?*Execution, output: ?*std.ArrayList(Constant)) anyerror!?Constant {
@@ -1126,30 +1144,7 @@ const Execution = struct {
         // Native callbacks re-enter synchronously; bound that host stack
         // separately from the VM's non-recursive Lua call-frame limit.
         if (self.native_depth >= max_native_depth) return error.NativeCallDepthExceeded;
-        if (args.len > 253) return error.ResultLimitExceeded;
-        const values = try self.allocator.alloc(Constant, args.len + 1);
-        defer self.allocator.free(values);
-        values[0] = callee;
-        @memcpy(values[1..], args);
-        const code = try self.allocator.alloc(u32, values.len + 2);
-        defer self.allocator.free(code);
-        for (values, 0..) |_, i| {
-            const r: u32 = @intCast(i);
-            code[i] = opcodes.load_k | (r << 7) | (r << 15);
-        }
-        code[values.len] = opcodes.call | (@as(u32, @intCast(values.len)) << 16);
-        if (output == null) code[values.len] |= 2 << 24;
-        code[values.len + 1] = if (output == null) opcodes.return1 | (2 << 16) else opcodes.@"return";
-        const prototype: Prototype = .{
-            .code = code,
-            .constants = values,
-            .max_stack = values.len,
-            .parameter_count = 0,
-            .flags = 0,
-            .upvalue_count = 0,
-            .child_count = 0,
-        };
-        return (try executePreparedBudget(self.allocator, try prepare(self.allocator, prototype), self.env, self.shared_steps orelse &self.steps, self.native_depth + 1, self, output)) orelse .nil;
+        return invokeFromHostOrCallback(self.allocator, self.env, callee, args, self, output);
     }
 
     fn run(self: *Execution) anyerror!?Constant {
@@ -1161,6 +1156,7 @@ const Execution = struct {
         const pool = self.pool;
         const transfer = self.transfer;
         while (stack.items.len != 0) {
+            if (env.host.cancelled) return error.HostExecutionCancelled;
             // No collection occurs inside allocators or midway through an
             // instruction/native call: every newly created value is rooted now.
             if (!env.finalizing and env.gc_running) {
@@ -2496,6 +2492,7 @@ const Execution = struct {
     }
 
     fn recover(self: *Execution, err: anyerror) anyerror!Completion {
+        if (self.env.host.cancelled) return error.HostExecutionCancelled;
         var active = err;
         var index = self.stack.items.len;
         while (index != 0) {
@@ -2764,6 +2761,7 @@ test {
     _ = @import("opcodes.zig");
     _ = @import("validation.zig");
     _ = @import("call_names.zig");
+    _ = @import("call_prototype.zig");
     _ = @import("scalar.zig");
     _ = @import("test_output.zig");
     _ = @import("vm_tests.zig");

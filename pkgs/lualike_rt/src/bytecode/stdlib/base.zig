@@ -350,8 +350,10 @@ pub fn Library(comptime Core: type) type {
                 return Adapter.fail(ctx, null, "bad argument #1 to 'loadfile' (string expected)");
             const mode = try loadMode(ctx, args, 1, "loadfile");
             const path = args[0].string;
-            const bytes = (files.readFile(ctx.allocator, path, Core.max_chunk_bytes) catch |err|
-                return loadFailure(ctx, @errorName(err))) orelse
+            const virtual = ctx.environment.readHostFile(ctx.allocator, path, Core.max_chunk_bytes) catch |err|
+                return loadFailure(ctx, @errorName(err));
+            const resolved = virtual orelse if (ctx.environment.provides(.module_file)) null else files.readFile(ctx.allocator, path, Core.max_chunk_bytes) catch |err| return loadFailure(ctx, @errorName(err));
+            const bytes = resolved orelse
                 return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "cannot open {s}", .{path}));
             const source = files.chunkBody(bytes);
             const binary = source.len != 0 and source[0] == 0x1b;

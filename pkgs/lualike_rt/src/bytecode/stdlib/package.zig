@@ -67,7 +67,7 @@ pub fn Library(comptime Core: type) type {
             path: []const u8,
             sep: []const u8,
             rep: []const u8,
-        ) !struct { found: ?[]const u8, tried: []const u8 } {
+        ) !struct { found: ?[]const u8, tried: []const u8, virtual_contents: ?[]const u8 } {
             const allocator = ctx.allocator;
             const replaced = if (sep.len == 0)
                 try allocator.dupe(u8, name)
@@ -76,10 +76,16 @@ pub fn Library(comptime Core: type) type {
             var tried: std.ArrayList(u8) = .empty;
             errdefer tried.deinit(allocator);
             var found: ?[]const u8 = null;
+            var virtual_contents: ?[]const u8 = null;
             var templates = std.mem.splitScalar(u8, path, ';');
             while (templates.next()) |template| {
                 const filename = try std.mem.replaceOwned(u8, allocator, template, "?", replaced);
-                if (files.exists(allocator, filename)) {
+                if (try ctx.environment.readHostFile(allocator, filename, Core.max_chunk_bytes)) |bytes| {
+                    virtual_contents = bytes;
+                    found = filename;
+                    break;
+                }
+                if (!ctx.environment.provides(.module_file) and files.exists(allocator, filename)) {
                     found = filename;
                     break;
                 }
@@ -88,7 +94,7 @@ pub fn Library(comptime Core: type) type {
                 try tried.appendSlice(allocator, filename);
                 try tried.appendSlice(allocator, "'");
             }
-            return .{ .found = found, .tried = try tried.toOwnedSlice(allocator) };
+            return .{ .found = found, .virtual_contents = virtual_contents, .tried = try tried.toOwnedSlice(allocator) };
         }
 
         fn luaSearch(ctx: *Context, name: []const u8) !Outcome {
@@ -97,7 +103,7 @@ pub fn Library(comptime Core: type) type {
             if (path != .string) return .{ .missing = "package.path is not set" };
             const search = try searchPathIn(ctx, name, path.string, ".", "/");
             const filename = search.found orelse return .{ .missing = search.tried };
-            const source = (files.readFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err|
+            const source = search.virtual_contents orelse (files.readFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err|
                 return .{ .missing = try std.fmt.allocPrint(
                     ctx.allocator,
                     "error loading module '{s}' from file '{s}': {s}",

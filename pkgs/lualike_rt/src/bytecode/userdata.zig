@@ -3,7 +3,9 @@ const std = @import("std");
 
 pub fn FileUserdata(comptime Table: type) type {
     return struct {
-        file: std.Io.File,
+        file: ?std.Io.File,
+        host_id: ?i64 = null,
+        retired_next: ?*@This() = null,
         /// Owned C `FILE*` for files opened by the io library. Process streams
         /// leave this null until first use and are never closed by scripts.
         stream: ?*anyopaque = null,

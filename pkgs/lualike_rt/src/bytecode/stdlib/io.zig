@@ -8,10 +8,10 @@ const stream_tripwire = @import("../../testing/tripwire.zig").module(enum { publ
 
 const shared = @import("../../shared/base_operations.zig");
 
+const platform = @import("platform_io.zig");
 const c = struct {
     extern fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
     extern fn tmpfile() ?*anyopaque;
-    extern fn lualike_standard_stream(fd: c_int) ?*anyopaque;
     extern fn fclose(stream: *anyopaque) c_int;
     extern fn popen(command: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
     extern fn pclose(stream: *anyopaque) c_int;
@@ -20,9 +20,6 @@ const c = struct {
     extern fn fgetc(stream: *anyopaque) c_int;
     extern fn ungetc(byte: c_int, stream: *anyopaque) c_int;
     extern fn fflush(stream: ?*anyopaque) c_int;
-    extern fn lualike_file_seek(stream: *anyopaque, origin: c_int, offset: i64, position: *i64) c_int;
-    extern fn lualike_setvbuf(stream: *anyopaque, mode: c_int, size: usize, default_size: c_int) c_int;
-    extern fn lualike_errno() c_int;
     extern fn clearerr(stream: *anyopaque) void;
     extern fn ferror(stream: *anyopaque) c_int;
     extern fn strerror(code: c_int) [*:0]const u8;
@@ -74,8 +71,9 @@ pub fn Library(comptime Core: type) type {
         fn streamOf(ctx: *Context, userdata: *Userdata) !*anyopaque {
             if (userdata.closed) return fail(ctx, "attempt to use a closed file");
             if (userdata.stream) |stream| return stream;
-            const fd: c_int = @intCast(userdata.file.handle);
-            const stream = c.lualike_standard_stream(fd) orelse return fail(ctx, "unknown process stream");
+            if (userdata.host_id != null) return fail(ctx, "operation requires a native stream");
+            const fd: c_int = @intCast(userdata.file.?.handle);
+            const stream = platform.standardStream(fd) orelse return fail(ctx, "unknown process stream");
             userdata.stream = stream;
             return stream;
         }
@@ -101,6 +99,51 @@ pub fn Library(comptime Core: type) type {
             errdefer _ = userdata.close();
             try stream_tripwire.check(.publish_result);
             return one(ctx, .{ .userdata = userdata });
+        }
+
+        fn hostOpen(ctx: *Context, path: ?[]const u8, mode: []const u8) !Value {
+            // Allocate the Lua wrapper before the provider acquires a device.
+            const file = try ctx.environment.newFileUserdata(null);
+            const result = if (path) |name|
+                try ctx.environment.service(.file_open, &.{ .{ .string = name }, .{ .string = mode } })
+            else
+                try ctx.environment.service(.file_tmp, &.{});
+            if (result == .string) return result;
+            if (result != .integer or result.integer <= 0) return error.InvalidHostResult;
+            file.host_id = result.integer;
+            return .{ .userdata = file };
+        }
+
+        fn discardOwnedFile(ctx: *Context, file: *Userdata) void {
+            if (file.host_id) |id| {
+                // If dispatch fails, leave the device eligible for GC retirement.
+                _ = ctx.environment.service(.file_close, &.{.{ .integer = id }}) catch return;
+                file.closed = true;
+            } else _ = file.close();
+        }
+
+        fn returnHostFile(ctx: *Context, path: ?[]const u8, mode: []const u8) ![]const Value {
+            const result = try hostOpen(ctx, path, mode);
+            if (result == .string) return fileError(ctx, result);
+            errdefer discardOwnedFile(ctx, result.userdata);
+            try stream_tripwire.check(.publish_result);
+            return one(ctx, result);
+        }
+
+        fn openPath(ctx: *Context, path: []const u8, mode: [:0]const u8) !*Userdata {
+            if (ctx.environment.provides(.file_open)) {
+                const value = try hostOpen(ctx, path, mode);
+                if (value == .string) return fail(ctx, value.string);
+                return value.userdata;
+            }
+            const path_z = try ctx.allocator.dupeZ(u8, path);
+            return newStream(ctx, c.fopen(path_z, mode.ptr) orelse return fail(ctx, "cannot open file"));
+        }
+
+        fn fileError(ctx: *Context, message: Value) ![]const Value {
+            ctx.output.clearRetainingCapacity();
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, message, .{ .integer = 0 } });
+            return ctx.output.items;
         }
 
         fn defaultInput(ctx: *Context) !*Userdata {
@@ -258,11 +301,21 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn readFormats(ctx: *Context, userdata: *Userdata, formats: []const Value) ![]const Value {
+            if (userdata.closed) return fail(ctx, "attempt to use a closed file");
+            if (userdata.host_id != null or (ctx.environment.provides(.stdin_read) and userdata.closer == null and userdata.file.?.handle == std.Io.File.stdin().handle)) {
+                const requested: []const Value = if (formats.len == 0) &.{.{ .string = "l" }} else formats;
+                for (requested) |format| {
+                    const value = if (userdata.host_id) |id| try ctx.environment.service(.file_read, &.{ .{ .integer = id }, format }) else try ctx.environment.service(.stdin_read, &.{format});
+                    try ctx.output.append(ctx.environment.heap(), value);
+                    if (value == .nil) break;
+                }
+                return ctx.output.items;
+            }
             const stream = try streamOf(ctx, userdata);
             c.clearerr(stream);
             if (formats.len == 0) {
                 const line = try readLine(ctx, stream, false);
-                if (c.ferror(stream) != 0) return ioError(ctx, c.lualike_errno());
+                if (c.ferror(stream) != 0) return ioError(ctx, platform.lastError());
                 return one(ctx, if (line) |value| .{ .string = value } else .nil);
             }
             var results: usize = 0;
@@ -287,7 +340,7 @@ pub fn Library(comptime Core: type) type {
                     },
                     else => return fail(ctx, "invalid format"),
                 };
-                if (c.ferror(stream) != 0) return ioError(ctx, c.lualike_errno());
+                if (c.ferror(stream) != 0) return ioError(ctx, platform.lastError());
                 try ctx.output.append(ctx.environment.heap(), value);
                 results += 1;
                 if (value == .nil) break;
@@ -297,7 +350,7 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn writeFile(ctx: *Context, userdata: *Userdata, values: []const Value, name: []const u8) ![]const Value {
-            const stream = try streamOf(ctx, userdata);
+            if (userdata.closed) return fail(ctx, "attempt to use a closed file");
             for (values, 1..) |value, index| {
                 var buffer: [64]u8 = undefined;
                 const bytes = switch (value) {
@@ -306,13 +359,18 @@ pub fn Library(comptime Core: type) type {
                     .number => |n| try shared.floatText(&buffer, n),
                     else => return fail(ctx, try std.fmt.allocPrint(ctx.allocator, "bad argument #{d} to '{s}' (string expected, got {s})", .{ index, name, Core.diagnosticType(ctx.environment, value) })),
                 };
-                if (ctx.environment.output != null and userdata.closer == null and userdata.file.handle == std.Io.File.stdout().handle) {
+                if (userdata.host_id) |id| {
+                    const result = try ctx.environment.service(.file_write, &.{ .{ .integer = id }, .{ .string = bytes } });
+                    if (result == .string) return fileError(ctx, result);
+                } else if ((ctx.environment.output != null or ctx.environment.provides(.stdout_write)) and userdata.closer == null and userdata.file.?.handle == std.Io.File.stdout().handle) {
                     try ctx.environment.writeOutput(bytes);
-                } else if (ctx.environment.stderr != null and userdata.closer == null and userdata.file.handle == std.Io.File.stderr().handle) {
+                } else if (ctx.environment.provides(.stderr_write) and userdata.closer == null and userdata.file.?.handle == std.Io.File.stderr().handle) {
+                    _ = try ctx.environment.service(.stderr_write, &.{.{ .string = bytes }});
+                } else if (ctx.environment.stderr != null and userdata.closer == null and userdata.file.?.handle == std.Io.File.stderr().handle) {
                     const sink = ctx.environment.stderr.?;
                     try sink.write(sink.context, bytes);
-                } else if (c.fwrite(bytes.ptr, 1, bytes.len, stream) != bytes.len) {
-                    return ioError(ctx, c.lualike_errno());
+                } else if (c.fwrite(bytes.ptr, 1, bytes.len, try streamOf(ctx, userdata)) != bytes.len) {
+                    return ioError(ctx, platform.lastError());
                 }
             }
             return one(ctx, .{ .userdata = userdata });
@@ -330,7 +388,7 @@ pub fn Library(comptime Core: type) type {
 
         fn setvbuf(ctx: *Context, args: []const Value) anyerror![]const Value {
             const file = try fileArg(ctx, args, 0, "setvbuf");
-            const stream = try streamOf(ctx, file);
+            if (file.closed) return fail(ctx, "attempt to use a closed file");
             const name = try text(ctx, args, 1, "setvbuf");
             const mode: c_int = if (std.mem.eql(u8, name, "no")) 0 else if (std.mem.eql(u8, name, "full")) 1 else if (std.mem.eql(u8, name, "line")) 2 else return fail(ctx, "invalid buffer mode");
             const default_size = args.len < 3 or args[2] == .nil;
@@ -340,14 +398,20 @@ pub fn Library(comptime Core: type) type {
                 .string => |s| shared.integerFromString(s) catch return fail(ctx, "buffer size must be an integer"),
                 else => return fail(ctx, "buffer size must be an integer"),
             };
-            if (c.lualike_setvbuf(stream, mode, @truncate(@as(u64, @bitCast(size))), @intFromBool(default_size)) != 0)
-                return ioError(ctx, c.lualike_errno());
+            if (file.host_id) |id| {
+                const result = try ctx.environment.service(.file_buffer, &.{ .{ .integer = id }, .{ .string = name }, if (default_size) .nil else .{ .integer = size } });
+                if (result == .string) return fileError(ctx, result);
+                return one(ctx, .{ .boolean = true });
+            }
+            const stream = try streamOf(ctx, file);
+            if (platform.setBuffer(stream, mode, @truncate(@as(u64, @bitCast(size))), @intFromBool(default_size)) != 0)
+                return ioError(ctx, platform.lastError());
             return one(ctx, .{ .boolean = true });
         }
 
         fn seek(ctx: *Context, args: []const Value) anyerror![]const Value {
             const file = try fileArg(ctx, args, 0, "seek");
-            const stream = try streamOf(ctx, file);
+            if (file.closed) return fail(ctx, "attempt to use a closed file");
             const mode = if (args.len < 2 or args[1] == .nil) "cur" else try text(ctx, args, 1, "seek");
             const origin: c_int = if (std.mem.eql(u8, mode, "set")) 0 else if (std.mem.eql(u8, mode, "cur")) 1 else if (std.mem.eql(u8, mode, "end")) 2 else return fail(ctx, "invalid seek option");
             const offset: i64 = if (args.len < 3) 0 else switch (args[2]) {
@@ -357,8 +421,24 @@ pub fn Library(comptime Core: type) type {
                 .string => |s| shared.integerFromString(s) catch return fail(ctx, "offset must be an integer"),
                 else => return fail(ctx, "offset must be an integer"),
             };
+            if (file.host_id) |id| {
+                const result = try ctx.environment.service(.file_seek, &.{ .{ .integer = id }, .{ .integer = origin }, .{ .integer = offset } });
+                if (result == .string) return fileError(ctx, result);
+                return one(ctx, result);
+            }
+            const service: ?@import("../host_services.zig").Service = if (file.closer != null) null else if (file.file.?.handle == std.Io.File.stdin().handle) .stdin_seek else if (file.file.?.handle == std.Io.File.stdout().handle) .stdout_seek else if (file.file.?.handle == std.Io.File.stderr().handle) .stderr_seek else null;
+            if (service) |op| {
+                if (ctx.environment.provides(op)) {
+                    const result = try ctx.environment.service(op, &.{ .{ .integer = origin }, .{ .integer = offset } });
+                    if (result == .integer) return one(ctx, result);
+                    if (result != .string) return error.InvalidHostResult;
+                    try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, result, .{ .integer = 0 } });
+                    return ctx.output.items;
+                }
+            }
+            const stream = try streamOf(ctx, file);
             var position: i64 = undefined;
-            const err = c.lualike_file_seek(stream, origin, offset, &position);
+            const err = platform.seek(stream, origin, offset, &position);
             if (err == 0) return one(ctx, .{ .integer = position });
             return ioError(ctx, err);
         }
@@ -373,6 +453,7 @@ pub fn Library(comptime Core: type) type {
             const path = try text(ctx, args, 0, "open");
             const mode = if (args.len > 1) try text(ctx, args, 1, "open") else "r";
             if (!validMode(std.mem.sliceTo(mode, 0))) return fail(ctx, "bad argument #2 to 'io.open' (invalid mode)");
+            if (ctx.environment.provides(.file_open)) return returnHostFile(ctx, path, mode);
             const path_z = try ctx.allocator.dupeZ(u8, path);
             const mode_z = try ctx.allocator.dupeZ(u8, mode);
             if (c.fopen(path_z, mode_z)) |stream| {
@@ -397,18 +478,27 @@ pub fn Library(comptime Core: type) type {
 
         fn scopeClose(ctx: *Context, args: []const Value) anyerror![]const Value {
             const file = try fileArg(ctx, args, 0, "__close");
-            if (!file.closed) _ = file.close();
+            if (!file.closed and file.host_id != null) {
+                _ = try closeFile(ctx, file);
+                ctx.output.clearRetainingCapacity();
+            } else if (!file.closed) _ = file.close();
             return ctx.output.items;
         }
 
         fn fileString(ctx: *Context, args: []const Value) anyerror![]const Value {
             const file = try fileArg(ctx, args, 0, "__tostring");
-            const result = if (file.closed) "file (closed)" else try std.fmt.allocPrint(ctx.allocator, "file (0x{x})", .{@intFromPtr(try streamOf(ctx, file))});
+            const result = if (file.closed) "file (closed)" else if (file.host_id) |id| try std.fmt.allocPrint(ctx.allocator, "file ({d})", .{id}) else try std.fmt.allocPrint(ctx.allocator, "file (0x{x})", .{@intFromPtr(try streamOf(ctx, file))});
             return one(ctx, .{ .string = result });
         }
 
         fn closeFile(ctx: *Context, userdata: *Userdata) anyerror![]const Value {
             if (userdata.closed) return fail(ctx, "attempt to use a closed file");
+            if (userdata.host_id) |id| {
+                userdata.closed = true;
+                const result = try ctx.environment.service(.file_close, &.{.{ .integer = id }});
+                if (result == .string) return fileError(ctx, result);
+                return one(ctx, .{ .boolean = true });
+            }
             if (userdata.closer == null) {
                 try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, .{ .string = "cannot close standard file" } });
                 return ctx.output.items;
@@ -432,8 +522,23 @@ pub fn Library(comptime Core: type) type {
                 args[0].userdata
             else
                 try defaultOutput(ctx);
+            if (userdata.closed) return fail(ctx, "attempt to use a closed file");
+            if (userdata.host_id) |id| {
+                const result = try ctx.environment.service(.file_flush, &.{.{ .integer = id }});
+                if (result == .string) return fileError(ctx, result);
+                return one(ctx, .{ .boolean = true });
+            }
+            if (userdata.closer == null) {
+                const op: ?@import("../host_services.zig").Service = if (userdata.file.?.handle == std.Io.File.stdout().handle) .stdout_flush else if (userdata.file.?.handle == std.Io.File.stderr().handle) .stderr_flush else null;
+                if (op) |service| {
+                    if (ctx.environment.provides(service)) {
+                        _ = try ctx.environment.service(service, &.{});
+                        return one(ctx, .{ .boolean = true });
+                    }
+                }
+            }
             const stream = try streamOf(ctx, userdata);
-            if (c.fflush(stream) != 0) return ioError(ctx, c.lualike_errno());
+            if (c.fflush(stream) != 0) return ioError(ctx, platform.lastError());
             return one(ctx, .{ .boolean = true });
         }
 
@@ -447,10 +552,7 @@ pub fn Library(comptime Core: type) type {
                 if (args[0] == .userdata) {
                     ctx.environment.io_input = args[0].userdata;
                 } else if (args[0] == .string) {
-                    const path = args[0].string;
-                    const path_z = try ctx.allocator.dupeZ(u8, path);
-                    const stream = c.fopen(path_z, "r") orelse return fail(ctx, "cannot open file");
-                    ctx.environment.io_input = try newStream(ctx, stream);
+                    ctx.environment.io_input = try openPath(ctx, args[0].string, "r");
                 } else _ = try fileArg(ctx, args, 0, "input");
             }
             return one(ctx, .{ .userdata = try defaultInput(ctx) });
@@ -461,10 +563,7 @@ pub fn Library(comptime Core: type) type {
                 if (args[0] == .userdata) {
                     ctx.environment.io_output = args[0].userdata;
                 } else if (args[0] == .string) {
-                    const path = args[0].string;
-                    const path_z = try ctx.allocator.dupeZ(u8, path);
-                    const stream = c.fopen(path_z, "w") orelse return fail(ctx, "cannot open file");
-                    ctx.environment.io_output = try newStream(ctx, stream);
+                    ctx.environment.io_output = try openPath(ctx, args[0].string, "w");
                 } else _ = try fileArg(ctx, args, 0, "output");
             }
             return one(ctx, .{ .userdata = try defaultOutput(ctx) });
@@ -483,7 +582,7 @@ pub fn Library(comptime Core: type) type {
             const values = try readFormats(ctx, userdata, formats[0..@intCast(count)]);
             if (values[0] != .nil) return values;
             if (values.len > 1 and values[1] == .string) return fail(ctx, values[1].string);
-            if (Core.truthy(args[0].table.get(.{ .integer = 2 }))) _ = userdata.close();
+            if (Core.truthy(args[0].table.get(.{ .integer = 2 }))) _ = try closeFile(ctx, userdata);
             ctx.output.clearRetainingCapacity();
             return ctx.output.items;
         }
@@ -506,10 +605,8 @@ pub fn Library(comptime Core: type) type {
             if (args.len > 251) return fail(ctx, "too many arguments");
             if (args.len == 0 or args[0] == .nil)
                 return makeLines(ctx, try defaultInput(ctx), false, args[@min(1, args.len)..]);
-            const path_z = try ctx.allocator.dupeZ(u8, try text(ctx, args, 0, "lines"));
-            const stream = c.fopen(path_z, "r") orelse return fail(ctx, "cannot open file");
-            const userdata = try newStream(ctx, stream);
-            errdefer _ = userdata.close();
+            const userdata = try openPath(ctx, try text(ctx, args, 0, "lines"), "r");
+            errdefer discardOwnedFile(ctx, userdata);
             return makeLines(ctx, userdata, true, args[1..]);
         }
 
@@ -520,6 +617,7 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn tmpfile(ctx: *Context, _: []const Value) anyerror![]const Value {
+            if (ctx.environment.provides(.file_tmp)) return returnHostFile(ctx, null, "");
             const stream = c.tmpfile() orelse return one(ctx, .nil);
             return returnStream(ctx, stream, false);
         }
@@ -587,7 +685,7 @@ test "io exposes process streams as stable userdata identity" {
     try std.testing.expect(io == .table);
     const first = io.table.get(.{ .string = "stdin" });
     try std.testing.expect(first == .userdata);
-    try std.testing.expect(first.userdata.file.handle == std.Io.File.stdin().handle);
+    try std.testing.expect(first.userdata.file.?.handle == std.Io.File.stdin().handle);
     try std.testing.expect(first.userdata == io.table.get(.{ .string = "stdin" }).userdata);
     var results: std.ArrayList(Vm.Constant) = .empty;
     defer results.deinit(env.heap());
@@ -653,7 +751,7 @@ test "numeric reads preserve delimiters, bound tokens and probe EOF" {
     const input = "0xABCp-3e.+" ++ "1" ** 201;
     try std.testing.expectEqual(input.len, c.fwrite(input.ptr, 1, input.len, stream));
     var position: i64 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), c.lualike_file_seek(stream, 0, 0, &position));
+    try std.testing.expectEqual(@as(c_int, 0), platform.seek(stream, 0, 0, &position));
     try std.testing.expectEqual(@as(f64, 0xABCp-3), (try Io.readNumber(stream)).?.number);
     try std.testing.expectEqual(@as(c_int, 'e'), c.fgetc(stream));
     try std.testing.expect((try Io.readNumber(stream)) == null);
@@ -696,4 +794,49 @@ test "stream setup failures close owned files and preserve borrowed files" {
     try std.testing.expectEqual(1, (try Io.methodLines(&ctx, &.{borrowed})).len);
     results.clearRetainingCapacity();
     try std.testing.expectEqual(4, (try Io.lines(&ctx, &.{filename})).len);
+}
+
+test "host files close exactly once if result or iterator setup fails" {
+    const Vm = @import("../vm.zig");
+    const Io = Library(Vm);
+    const Provider = struct {
+        opens: i64 = 0,
+        closes: i64 = 0,
+        fn call(raw: *anyopaque, op: Vm.Environment.Service, args: []const Vm.Constant) anyerror!Vm.Constant {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (op) {
+                .file_open, .file_tmp => {
+                    self.opens += 1;
+                    return .{ .integer = self.opens };
+                },
+                .file_close => {
+                    self.closes += 1;
+                    try std.testing.expectEqual(self.closes, args[0].integer);
+                    return .{ .boolean = true };
+                },
+                else => return error.UnexpectedService,
+            }
+        }
+    };
+    var host: Provider = .{};
+    var env: Vm.Environment = .{ .allocator = std.testing.allocator, .host = .{ .context = &host }, .service_call = Provider.call, .service_mask = std.math.maxInt(u32) };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var results: std.ArrayList(Vm.Constant) = .empty;
+    defer results.deinit(env.heap());
+    var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &results };
+    const path: Vm.Constant = .{ .string = "virtual" };
+    defer stream_tripwire.reset();
+    stream_tripwire.errorAlways(.publish_result, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, Io.open(&ctx, &.{path}));
+    try std.testing.expectError(error.OutOfMemory, Io.tmpfile(&ctx, &.{}));
+    try stream_tripwire.end(.reset);
+    stream_tripwire.errorAlways(.line_iterator, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, Io.lines(&ctx, &.{path}));
+    try stream_tripwire.end(.reset);
+    try std.testing.expectEqual(3, host.opens);
+    try std.testing.expectEqual(host.opens, host.closes);
+    try std.testing.expectEqual(0, results.items.len);
+    for (env.userdatas.items) |file| try std.testing.expect(file.closed);
 }

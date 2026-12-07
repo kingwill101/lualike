@@ -1,16 +1,5 @@
-//! Host file access shared by the bytecode stdlib.
-//!
-//! The bytecode runtime has no host `std.Io` implementation, so this uses the
-//! C runtime the project already links against. That keeps file loading
-//! available on every target the source runtime supports.
+//! Native file access for the bytecode standard library.
 const std = @import("std");
-
-const c = struct {
-    extern fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
-    extern fn fread(ptr: [*]u8, size: usize, count: usize, stream: *anyopaque) usize;
-    extern fn fclose(stream: *anyopaque) c_int;
-    extern fn ferror(stream: *anyopaque) c_int;
-};
 
 /// Matches the bytecode chunk limit so a module can always become a chunk.
 pub const max_file_bytes: usize = 16 * 1024 * 1024;
@@ -18,23 +7,15 @@ pub const max_file_bytes: usize = 16 * 1024 * 1024;
 /// Reads a whole file into `allocator`. Returns null when it cannot be opened.
 pub fn readFile(allocator: std.mem.Allocator, path: []const u8, limit: usize) !?[]u8 {
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
-    const path_z = try allocator.dupeZ(u8, path);
-    defer allocator.free(path_z);
-    const handle = c.fopen(path_z.ptr, "rb") orelse return null;
-    defer _ = c.fclose(handle);
-    var buffer: std.ArrayList(u8) = .empty;
-    errdefer buffer.deinit(allocator);
-    var chunk: [4096]u8 = undefined;
-    while (true) {
-        const count = c.fread(&chunk, 1, chunk.len, handle);
-        if (count == 0) {
-            if (c.ferror(handle) != 0) return error.ReadFailed;
-            break;
-        }
-        if (buffer.items.len + count > limit) return error.FileTooLarge;
-        try buffer.appendSlice(allocator, chunk[0..count]);
-    }
-    return try buffer.toOwnedSlice(allocator);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    return reader.interface.allocRemaining(allocator, .limited(limit)) catch |err| switch (err) {
+        error.StreamTooLong => error.FileTooLarge,
+        else => err,
+    };
 }
 
 /// Remove file-only prefixes while retaining the first line for text debug info.
@@ -56,10 +37,10 @@ test "file prefixes preserve text line numbers and binary signatures" {
 /// Reports whether `path` can be opened for reading.
 pub fn exists(allocator: std.mem.Allocator, path: []const u8) bool {
     if (std.mem.indexOfScalar(u8, path, 0) != null) return false;
-    const path_z = allocator.dupeZ(u8, path) catch return false;
-    defer allocator.free(path_z);
-    const handle = c.fopen(path_z.ptr, "rb") orelse return false;
-    _ = c.fclose(handle);
+    _ = allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    file.close(io);
     return true;
 }
 
@@ -77,4 +58,55 @@ test "reads an existing file and rejects a missing one" {
     try tmp.dir.deleteFile(std.testing.io, "sample.txt");
     try std.testing.expect(!exists(allocator, path));
     try std.testing.expect((try readFile(allocator, path, max_file_bytes)) == null);
+}
+
+/// The numeric OS error returned as the third Lua result.
+pub fn errorCode(err: anyerror) i64 {
+    const code: std.posix.E = switch (err) {
+        error.FileNotFound => .NOENT,
+        error.InvalidPath, error.BadPathName => .INVAL,
+        error.AccessDenied => .ACCES,
+        error.PermissionDenied => .PERM,
+        error.DirNotEmpty => .NOTEMPTY,
+        error.IsDir => .ISDIR,
+        error.NotDir => .NOTDIR,
+        error.FileBusy => .BUSY,
+        error.RenameAcrossMountPoints => .XDEV,
+        error.PathAlreadyExists => .EXIST,
+        error.ReadOnlyFileSystem => .ROFS,
+        error.NameTooLong => .NAMETOOLONG,
+        error.SymLinkLoop => .LOOP,
+        error.NoSpaceLeft => .NOSPC,
+        else => .IO,
+    };
+    return @intFromEnum(code);
+}
+
+/// Remove a regular file, a symlink, or an empty directory as Lua os.remove does.
+pub fn remove(dir: std.Io.Dir, io: std.Io, path: []const u8) !void {
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+    dir.deleteFile(io, path) catch |err| switch (err) {
+        error.IsDir => return dir.deleteDir(io, path),
+        else => return err,
+    };
+}
+
+pub fn rename(dir: std.Io.Dir, io: std.Io, from: []const u8, to: []const u8) !void {
+    if (std.mem.indexOfScalar(u8, from, 0) != null or std.mem.indexOfScalar(u8, to, 0) != null) return error.InvalidPath;
+    try dir.rename(from, dir, to, io);
+}
+
+test "rename and remove files and empty directories relative to a Zig directory" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const io = std.testing.io;
+    try temp.dir.createDir(io, "folder", .default_dir);
+    try temp.dir.writeFile(io, .{ .sub_path = "file", .data = "contents" });
+    try rename(temp.dir, io, "file", "folder/file");
+    try std.testing.expectError(error.FileNotFound, remove(temp.dir, io, "file"));
+    try std.testing.expectError(error.DirNotEmpty, remove(temp.dir, io, "folder"));
+    try std.testing.expectError(error.InvalidPath, remove(temp.dir, io, "folder/file\x00ignored"));
+    try std.testing.expectError(error.InvalidPath, rename(temp.dir, io, "folder/file", "target\x00ignored"));
+    try remove(temp.dir, io, "folder/file");
+    try remove(temp.dir, io, "folder");
 }

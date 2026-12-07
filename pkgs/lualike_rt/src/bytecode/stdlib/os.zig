@@ -3,32 +3,20 @@
 //! Uses the C runtime the project already links against, matching the source
 //! runtime's approach without requiring a host `std.Io` implementation.
 const std = @import("std");
+const files = @import("files.zig");
 
 const c = struct {
-    extern fn time(timer: ?*std.c.time_t) std.c.time_t;
     extern fn localtime(timer: *const std.c.time_t) ?*Tm;
     extern fn gmtime(timer: *const std.c.time_t) ?*Tm;
     extern fn strftime(out: [*]u8, size: usize, spec: [*:0]const u8, tm: *const Tm) usize;
-    extern fn lualike_mktime(tm: *Tm) std.c.time_t;
     extern fn system(command: [*:0]const u8) c_int;
-    extern fn remove(path: [*:0]const u8) c_int;
-    extern fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
     extern fn setlocale(category: c_int, locale: ?[*:0]const u8) ?[*:0]const u8;
 };
 
-/// The portable prefix of C's `struct tm`. Larger platform-specific tails are
-/// never read, so passing this pointer to libc stays safe.
-const Tm = extern struct {
-    sec: c_int = 0,
-    min: c_int = 0,
-    hour: c_int = 0,
-    mday: c_int = 0,
-    mon: c_int = 0,
-    year: c_int = 0,
-    wday: c_int = 0,
-    yday: c_int = 0,
-    isdst: c_int = 0,
-};
+const calendar = @cImport({
+    @cInclude("time.h");
+});
+const Tm = calendar.struct_tm;
 
 pub fn Library(comptime Core: type) type {
     return struct {
@@ -66,22 +54,27 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn clock(ctx: *Context, _: []const Value) anyerror![]const Value {
-            // Zig 0.16 exposes clock_gettime and PROCESS_CPUTIME_ID through
-            // std.c on Linux. Other targets must choose a real CPU-time source
-            // explicitly rather than silently substituting a wall clock.
-            if (comptime @import("builtin").target.os.tag == .linux) {
-                var timestamp: std.c.timespec = undefined;
-                if (std.c.clock_gettime(.PROCESS_CPUTIME_ID, &timestamp) != 0)
-                    return fail(ctx, "os.clock failed");
-                const seconds = @as(f64, @floatFromInt(timestamp.sec)) +
-                    @as(f64, @floatFromInt(timestamp.nsec)) / 1_000_000_000.0;
-                return one(ctx, .{ .number = seconds });
-            } else return error.UnsupportedProcessCpuClock;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const resolution = std.Io.Clock.cpu_process.resolution(io) catch return error.UnsupportedProcessCpuClock;
+            if (resolution.nanoseconds == 0)
+                return error.UnsupportedProcessCpuClock;
+            const ns = std.Io.Clock.cpu_process.now(io).nanoseconds;
+            return one(ctx, .{ .number = @as(f64, @floatFromInt(ns)) / std.time.ns_per_s });
+        }
+
+        fn wallClock(ctx: *Context) !std.c.time_t {
+            if (!ctx.environment.provides(.wall_clock)) {
+                const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io());
+                return std.math.cast(std.c.time_t, @divFloor(now.nanoseconds, std.time.ns_per_s)) orelse error.InvalidHostClock;
+            }
+            const stamp = try ctx.environment.service(.wall_clock, &.{});
+            if (stamp != .integer) return error.InvalidHostClock;
+            return std.math.cast(std.c.time_t, stamp.integer) orelse error.InvalidHostClock;
         }
 
         fn time(ctx: *Context, args: []const Value) anyerror![]const Value {
             if (args.len == 0 or args[0] == .nil)
-                return one(ctx, .{ .integer = @intCast(c.time(null)) });
+                return one(ctx, .{ .integer = @intCast(try wallClock(ctx)) });
             if (args[0] != .table) return fail(ctx, "bad argument #1 to 'time' (table expected)");
             const table = args[0].table;
             const field = struct {
@@ -101,26 +94,26 @@ pub fn Library(comptime Core: type) type {
             };
             const dst = table.get(.{ .string = "isdst" });
             var tm: Tm = .{
-                .year = try field.get(ctx, table, "year", null, 1900),
-                .mon = try field.get(ctx, table, "month", null, 1),
-                .mday = try field.get(ctx, table, "day", null, 0),
-                .hour = try field.get(ctx, table, "hour", 12, 0),
-                .min = try field.get(ctx, table, "min", 0, 0),
-                .sec = try field.get(ctx, table, "sec", 0, 0),
-                .isdst = if (dst == .nil) -1 else @intFromBool(Core.truthy(dst)),
+                .tm_year = try field.get(ctx, table, "year", null, 1900),
+                .tm_mon = try field.get(ctx, table, "month", null, 1),
+                .tm_mday = try field.get(ctx, table, "day", null, 0),
+                .tm_hour = try field.get(ctx, table, "hour", 12, 0),
+                .tm_min = try field.get(ctx, table, "min", 0, 0),
+                .tm_sec = try field.get(ctx, table, "sec", 0, 0),
+                .tm_isdst = if (dst == .nil) -1 else @intFromBool(Core.truthy(dst)),
             };
-            const stamp = c.lualike_mktime(&tm);
+            const stamp = calendar.mktime(&tm);
             if (stamp == -1) return fail(ctx, "time result cannot be represented");
             // Like Lua, write the normalized fields back into the table.
-            try table.set(.{ .string = "year" }, .{ .integer = @as(i64, tm.year) + 1900 });
-            try table.set(.{ .string = "month" }, .{ .integer = @as(i64, tm.mon) + 1 });
-            try table.set(.{ .string = "day" }, .{ .integer = tm.mday });
-            try table.set(.{ .string = "hour" }, .{ .integer = tm.hour });
-            try table.set(.{ .string = "min" }, .{ .integer = tm.min });
-            try table.set(.{ .string = "sec" }, .{ .integer = tm.sec });
-            try table.set(.{ .string = "wday" }, .{ .integer = @as(i64, tm.wday) + 1 });
-            try table.set(.{ .string = "yday" }, .{ .integer = @as(i64, tm.yday) + 1 });
-            try table.set(.{ .string = "isdst" }, .{ .boolean = tm.isdst > 0 });
+            try table.set(.{ .string = "year" }, .{ .integer = @as(i64, tm.tm_year) + 1900 });
+            try table.set(.{ .string = "month" }, .{ .integer = @as(i64, tm.tm_mon) + 1 });
+            try table.set(.{ .string = "day" }, .{ .integer = tm.tm_mday });
+            try table.set(.{ .string = "hour" }, .{ .integer = tm.tm_hour });
+            try table.set(.{ .string = "min" }, .{ .integer = tm.tm_min });
+            try table.set(.{ .string = "sec" }, .{ .integer = tm.tm_sec });
+            try table.set(.{ .string = "wday" }, .{ .integer = @as(i64, tm.tm_wday) + 1 });
+            try table.set(.{ .string = "yday" }, .{ .integer = @as(i64, tm.tm_yday) + 1 });
+            try table.set(.{ .string = "isdst" }, .{ .boolean = tm.tm_isdst > 0 });
             return one(ctx, .{ .integer = @intCast(stamp) });
         }
 
@@ -167,7 +160,7 @@ pub fn Library(comptime Core: type) type {
             const stamp: std.c.time_t = if (args.len > 1)
                 @intCast(try integer(ctx, args, 1, "date"))
             else
-                c.time(null);
+                try wallClock(ctx);
             const utc = format_string.len > 0 and format_string[0] == '!';
             const spec = if (utc) format_string[1..] else format_string;
             var stamp_value = stamp;
@@ -175,15 +168,15 @@ pub fn Library(comptime Core: type) type {
             const tm = tm_pointer orelse return fail(ctx, "date result cannot be represented");
             if (std.mem.eql(u8, spec, "*t")) {
                 const table = try ctx.environment.newTable();
-                try table.set(.{ .string = "year" }, .{ .integer = @as(i64, tm.year) + 1900 });
-                try table.set(.{ .string = "month" }, .{ .integer = @as(i64, tm.mon) + 1 });
-                try table.set(.{ .string = "day" }, .{ .integer = tm.mday });
-                try table.set(.{ .string = "hour" }, .{ .integer = tm.hour });
-                try table.set(.{ .string = "min" }, .{ .integer = tm.min });
-                try table.set(.{ .string = "sec" }, .{ .integer = tm.sec });
-                try table.set(.{ .string = "wday" }, .{ .integer = @as(i64, tm.wday) + 1 });
-                try table.set(.{ .string = "yday" }, .{ .integer = @as(i64, tm.yday) + 1 });
-                try table.set(.{ .string = "isdst" }, .{ .boolean = tm.isdst > 0 });
+                try table.set(.{ .string = "year" }, .{ .integer = @as(i64, tm.tm_year) + 1900 });
+                try table.set(.{ .string = "month" }, .{ .integer = @as(i64, tm.tm_mon) + 1 });
+                try table.set(.{ .string = "day" }, .{ .integer = tm.tm_mday });
+                try table.set(.{ .string = "hour" }, .{ .integer = tm.tm_hour });
+                try table.set(.{ .string = "min" }, .{ .integer = tm.tm_min });
+                try table.set(.{ .string = "sec" }, .{ .integer = tm.tm_sec });
+                try table.set(.{ .string = "wday" }, .{ .integer = @as(i64, tm.tm_wday) + 1 });
+                try table.set(.{ .string = "yday" }, .{ .integer = @as(i64, tm.tm_yday) + 1 });
+                try table.set(.{ .string = "isdst" }, .{ .boolean = tm.tm_isdst > 0 });
                 return one(ctx, .{ .table = table });
             }
             return one(ctx, .{ .string = try format(ctx, spec, tm) });
@@ -209,7 +202,7 @@ pub fn Library(comptime Core: type) type {
             return one(ctx, .{ .string = try std.fmt.allocPrint(
                 ctx.allocator,
                 "{s}{s}lualike_{d}_{d}",
-                .{ directory, separator, c.time(null), sequence },
+                .{ directory, separator, try wallClock(ctx), sequence },
             ) });
         }
 
@@ -234,26 +227,25 @@ pub fn Library(comptime Core: type) type {
 
         fn remove(ctx: *Context, args: []const Value) anyerror![]const Value {
             const path = try text(ctx, args, 0, "remove");
-            const path_z = try ctx.allocator.dupeZ(u8, path);
-            const status = c.remove(path_z);
-            if (status == 0) return one(ctx, .{ .boolean = true });
-            try ctx.output.appendSlice(ctx.environment.heap(), &.{
-                .nil, .{ .string = try std.fmt.allocPrint(ctx.allocator, "cannot remove '{s}'", .{path}) }, .{ .integer = status },
-            });
-            return ctx.output.items;
+            files.remove(.cwd(), std.Io.Threaded.global_single_threaded.io(), path) catch |err| {
+                try ctx.output.appendSlice(ctx.environment.heap(), &.{
+                    .nil, .{ .string = try std.fmt.allocPrint(ctx.allocator, "cannot remove '{s}': {s}", .{ path, @errorName(err) }) }, .{ .integer = files.errorCode(err) },
+                });
+                return ctx.output.items;
+            };
+            return one(ctx, .{ .boolean = true });
         }
 
         fn rename(ctx: *Context, args: []const Value) anyerror![]const Value {
             const from = try text(ctx, args, 0, "rename");
             const to = try text(ctx, args, 1, "rename");
-            const from_z = try ctx.allocator.dupeZ(u8, from);
-            const to_z = try ctx.allocator.dupeZ(u8, to);
-            const status = c.rename(from_z, to_z);
-            if (status == 0) return one(ctx, .{ .boolean = true });
-            try ctx.output.appendSlice(ctx.environment.heap(), &.{
-                .nil, .{ .string = try std.fmt.allocPrint(ctx.allocator, "cannot rename '{s}' to '{s}'", .{ from, to }) }, .{ .integer = status },
-            });
-            return ctx.output.items;
+            files.rename(.cwd(), std.Io.Threaded.global_single_threaded.io(), from, to) catch |err| {
+                try ctx.output.appendSlice(ctx.environment.heap(), &.{
+                    .nil, .{ .string = try std.fmt.allocPrint(ctx.allocator, "cannot rename '{s}' to '{s}': {s}", .{ from, to, @errorName(err) }) }, .{ .integer = files.errorCode(err) },
+                });
+                return ctx.output.items;
+            };
+            return one(ctx, .{ .boolean = true });
         }
 
         fn setlocale(ctx: *Context, args: []const Value) anyerror![]const Value {

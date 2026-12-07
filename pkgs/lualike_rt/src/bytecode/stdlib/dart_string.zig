@@ -69,13 +69,13 @@ pub fn trimLeft(ctx: *Context, args: []const Value) !Value {
 pub fn trimRight(ctx: *Context, args: []const Value) !Value {
     return result(ctx, std.mem.trimEnd(u16, try units(ctx, args, 0), &spaces));
 }
-extern fn lualike_case_map(c_int, ?[*]u16, c_int, [*]const u16, c_int) c_int;
 fn caseMap(ctx: *Context, args: []const Value, upper: bool) !Value {
     const s = try units(ctx, args, 0);
-    const len = lualike_case_map(@intFromBool(upper), null, 0, s.ptr, @intCast(s.len));
+    const map = ctx.environment.host.case_map orelse &@import("../../shared/unicode/case.zig").map;
+    const len = map(@intFromBool(upper), null, 0, s.ptr, @intCast(s.len));
     if (len < 0 or len > ext.limit) return error.InvalidCaseMapping;
     const out = try ctx.allocator.alloc(u16, @intCast(len));
-    if (lualike_case_map(@intFromBool(upper), out.ptr, len, s.ptr, @intCast(s.len)) != len) return error.InvalidCaseMapping;
+    if (map(@intFromBool(upper), out.ptr, len, s.ptr, @intCast(s.len)) != len) return error.InvalidCaseMapping;
     return result(ctx, out);
 }
 pub fn toUpperCase(ctx: *Context, args: []const Value) !Value {
