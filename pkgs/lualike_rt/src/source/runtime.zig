@@ -1066,7 +1066,7 @@ fn reg(L: *State, lib: []const u8, name: []const u8, cfn: NativeFn) void {
         var libKey = String.init(lib) catch return;
         defer libKey.deref();
         var lk = Value{ .type = .string, ._pad = undefined, .payload = .{ .s = libKey } };
-        var libVal: Value = undefined;
+        var libVal: Value = nilV();
         lualike_gettable(null, &libVal, &L.globals, &lk);
         if (libVal.type != .table) {
             lualike_newtable(&libVal);
