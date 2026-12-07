@@ -143,7 +143,8 @@ final class CompilePipelineConfig {
       enableMetatableFolding: false,
       enablePeephole: true,
       enableBytecodePeephole: enableBytecodePeephole,
-      enableSsaDeadCodeElimination: true,
+      // Keep SSA DCE opt-in until its purity rules account for Lua side effects.
+      enableSsaDeadCodeElimination: false,
       // GVN currently invalidates newly recorded results on their own write.
       // Keep it opt-in until it eliminates redundant computations in practice.
       enableSsaGlobalValueNumbering: false,
