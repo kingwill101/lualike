@@ -459,8 +459,7 @@ The pin exercises suspended traversal across collection, yielding inside
 the VM's ordinary call path; `ipairs` uses index dispatch. Bytecode `TBC` and
 `CLOSE` run closing methods in reverse order on normal exit and error unwinding,
 preserving replacement error objects. Yielding inside closing methods is not
-supported. Native source compilation of `<close>` declarations remains separate
-work. Sparse table length probing falls back to a cardinality-bounded border
+supported. Sparse table length probing falls back to a cardinality-bounded border
 instead of selecting enormous borders from exponential sparse keys.
 
 Regenerate the fixture from the repository root:
@@ -474,6 +473,34 @@ pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
 The existing private `T` blocks remain excluded in this pin: allocator-count
 controls alone do not establish Lua array/hash layout or general userdata
 conformance.
+
+`goto.lua` reaches final `OK` using unchanged, hash-checked source and an
+upstream-compiled fixture:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite goto.lua bytecode'
+```
+
+Its `load` snippets compile natively. Label resolution uses lexical declaration
+identities, rejects entry into local/global-declaration scopes, and handles
+end-of-block labels separately from repeat-until conditions. Legal jumps close
+the locals they leave. Native source supports multiple local initializers,
+`<close>` locals, and global declarations with wildcard/const policies,
+shadowing, nil-fill/multiple-result adjustment, and runtime redefinition checks.
+`global` remains a contextual word in production parsing. Returned calls are
+not tail-call optimized while closing locals remain active.
+
+Regenerate from the repository root:
+
+```sh
+pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+  -o pkgs/lualike_rt/test/fixtures/checked_in_goto.luac \
+  pkgs/lualike/luascripts/test/goto.lua
+```
+
+This does not establish native compilation of the entire source file: general
+outer-local captures, named function declarations, and generic-for lowering
+remain outside the source compiler's current subset.
 
 ### Strings milestone checkpoint
 
@@ -524,7 +551,8 @@ the supplied environment to the first upvalue. Text compilation currently
 supports empty chunks and return expressions (literals, locals, globals,
 indexing, table constructors, unary operations, arithmetic, comparisons,
 concatenation, bitwise operators, short-circuit `and`/`or`, varargs, and calls),
-single local declarations and local/global/field/index assignments, `if`/`elseif`/`else`,
+local/global declarations, `<close>` locals, single-target assignments,
+labels/gotos, `if`/`elseif`/`else`,
 numeric `for`, `while`, `repeat`, scoped `do` blocks, `break`, and call statements.
 Function expressions support parameters, locals, anonymous varargs and inherited
 global `_ENV` access. General outer-local captures (including a local `_ENV`),
@@ -532,12 +560,13 @@ named-vararg function expressions, and named function declarations are not yet
 lowered; unsupported captures fail explicitly rather than becoming global reads.
 Trailing calls and varargs expand in returns, argument lists, and constructors;
 parentheses force one result, and eligible return calls use `TAILCALL`.
-Assignment receivers and index keys are evaluated and preserved before the
-right-hand side, including the environment receiver for global stores.
+Indexed assignment expressions preserve their evaluated receivers and keys.
+Bare global stores use the current `_ENV` after RHS evaluation, and global
+initialization reads it again after a potentially effectful existing-value check.
 Lexical checks diagnose const writes with source lines, including captured
 named-vararg and `<close>` bindings. Parser errors report expected tokens and
-unknown attributes. Method calls, other unsupported statements, and to-be-closed
-locals return `nil, error`; there is no AST execution fallback.
+unknown attributes. Method calls and other unsupported statements return
+`nil, error`; there is no AST execution fallback.
 Source lowering has a 4096-token limit, bounded parser nesting (128 levels per
 recursive path), a 64-level expression-lowering limit, and the VM's 255-register
 limit. Temporary and disjoint lexical scopes reuse registers; constant indices
@@ -632,8 +661,8 @@ conformance; in particular, strings and code are not individually traced.
 
 Other standard-library functions (including `xpcall`), full `load` compilation,
 finalization, coroutine closing, and yielding across synchronous native callbacks
-remain unsupported. Native source compilation of to-be-closed variables is not
-yet implemented, although upstream-compiled `TBC` instructions execute.
+remain unsupported. To-be-closed variables execute through both native source
+lowering and upstream-compiled `TBC` instructions.
 Numeric `for` accepts
 numeric operands, not numeric-string coercions yet. String comparisons use byte
 ordering (the default C locale), not locale-aware collation.

@@ -18,7 +18,7 @@ void main() {
       'events=""; a={}; receiver=function() events=events.."r"; return a end; key=function() events=events.."k"; return "x" end; value=function() events=events.."v"; return 7 end; assert(load("receiver()[key()]=value()"))(); return events=="rkv" and a.x==7',
       'old={}; replacement={}; target=old; index="before"; rhs=function() target=replacement; index="after"; return 42 end; assert(load("target[index]=rhs()"))(); return old.before==42 and replacement.after==nil',
       'old={}; replacement={}; target=old; rhs=function() target=replacement; return 42 end; assert(load("target.answer=rhs()"))(); return old.answer==42 and replacement.answer==nil',
-      'return assert(load("local old=_ENV; change=function() _ENV={}; return 42 end; answer=change(); return old.answer",nil,"t",{}))()==42',
+      'return assert(load("local old=_ENV; change=function() _ENV={}; return 42 end; answer=change(); return old.answer==nil and _ENV.answer==42",nil,"t",{}))()',
       'return assert(load("local _ENV={target={}}; target.answer=42; return target.answer"))()==42',
       'marker={}; target=setmetatable({}, {__newindex=function() collectgarbage(); error(marker) end}); local f=assert(load("target.answer=42")); local ok,e=pcall(f); return not ok and e==marker',
     ]) {

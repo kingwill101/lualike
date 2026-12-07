@@ -146,6 +146,9 @@ pub const Opcode = enum(u7) {
     test_op = opcode_test,
     closure = opcode_closure,
     tail_call = opcode_tail_call,
+    close = opcode_close,
+    tbc = opcode_tbc,
+    err_nnil = opcode_err_nnil,
 };
 
 pub const Constant = union(enum) {
@@ -3170,6 +3173,16 @@ test "failed code admission rolls back unpublished literal strings" {
     env.code_budget = 0;
     const result = (try executeWithEnvironment(std.testing.allocator, proto.*, &env)).?;
     try std.testing.expectEqual(@as(i64, 0), result.integer);
+}
+
+test "suite goto.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/goto.lua",
+        "test/fixtures/checked_in_goto.luac",
+        "2e5168bba512878d4874398ba43d411741db0a68400a49818ec7b52ba62dc7cf",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
 }
 
 test "suite nextvar.lua bytecode" {

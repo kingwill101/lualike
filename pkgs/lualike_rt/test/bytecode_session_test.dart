@@ -46,7 +46,7 @@ void main() {
       'return assert(load("local x=1; local x=x+1; return x"))()==2',
       'return assert(load("local _ENV={x=20}; x=x+22; return x"))()==42',
       'local f=assert(load("local x={...}; for i=1,select(\'#\',...) do assert(x[i]==select(i,...)) end; return true")); return f(10,nil,30) and f()',
-      'local f,e=load("local x<close> = nil; return 1"); return f==nil and e=="UnsupportedSourceStatement"',
+      'return assert(load("local x<close> = nil; return 1"))()==1',
       'local f,e=load("for i=1,2 do return 1; x=2 end"); return f==nil',
       'local f,e=load("local x=1; (x)=2; return x"); return f==nil and string.find(e,"expected",1,true)~=nil',
     ]) {

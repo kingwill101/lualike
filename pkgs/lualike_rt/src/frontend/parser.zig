@@ -604,6 +604,7 @@ pub const Parser = struct {
             return self.peek_tok;
         }
         self.tok = try self.lexer.next();
+        if (self.tok.kind == .global_kw) self.tok.kind = .name;
         if (self.tok.kind == .eof) self.is_at_end = true;
         return self.tok;
     }
@@ -612,6 +613,7 @@ pub const Parser = struct {
         if (self.is_at_end) return .{ .kind = .eof, .start = self.lexer.pos, .end = self.lexer.pos, .line = self.lexer.line };
         if (!self.has_peek) {
             self.peek_tok = try self.lexer.next();
+            if (self.peek_tok.kind == .global_kw) self.peek_tok.kind = .name;
             self.has_peek = true;
             if (self.peek_tok.kind == .eof) self.is_at_end = true;
         }
@@ -815,13 +817,20 @@ pub const Parser = struct {
         self.statement_depth += 1;
         defer self.statement_depth -= 1;
         const t = try self.peekT();
+        // "global" is contextual, not reserved in expressions or name positions.
+        if (t.kind == .name and mem.eql(u8, self.lexer.slice(t), "global")) {
+            var lookahead = self.lexer;
+            switch ((try lookahead.next()).kind) {
+                .name, .global_kw, .lt, .star, .function_kw => return self.parseGlobal(),
+                else => {},
+            }
+        }
         return switch (t.kind) {
             .if_kw => self.parseIf(),
             .while_kw => self.parseWhile(),
             .repeat_kw => self.parseRepeat(),
             .for_kw => self.parseFor(),
             .local_kw => self.parseLocal(),
-            .global_kw => self.parseGlobal(),
             .function_kw => self.parseTopFuncDef(),
             .break_kw => self.parseBreak(),
             .goto_kw => self.parseGoto(),
