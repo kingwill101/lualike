@@ -1,21 +1,29 @@
 //! Native file access for the bytecode standard library.
 const std = @import("std");
+const wire = @import("../../testing/tripwire.zig").module(enum { read_contents }, error{OutOfMemory});
 
 /// Matches the bytecode chunk limit so a module can always become a chunk.
 pub const max_file_bytes: usize = 16 * 1024 * 1024;
 
-/// Reads a whole file into `allocator`. Returns null when it cannot be opened.
+/// Reads a whole file into `allocator`. Returns null when the path does not resolve to a file.
 pub fn readFile(allocator: std.mem.Allocator, path: []const u8, limit: usize) !?[]u8 {
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
     defer file.close(io);
     var buf: [4096]u8 = undefined;
     var reader = file.readerStreaming(io, &buf);
-    return reader.interface.allocRemaining(allocator, .limited(limit)) catch |err| switch (err) {
+    try wire.check(.read_contents);
+    // allocRemaining rejects a stream that reaches its bound exactly.
+    const bytes = reader.interface.allocRemaining(allocator, .limited(limit +| 1)) catch |err| return switch (err) {
         error.StreamTooLong => error.FileTooLarge,
+        error.ReadFailed => reader.err orelse error.ReadFailed,
         else => err,
     };
+    return bytes;
 }
 
 /// Remove file-only prefixes while retaining the first line for text debug info.
@@ -58,6 +66,24 @@ test "reads an existing file and rejects a missing one" {
     try tmp.dir.deleteFile(std.testing.io, "sample.txt");
     try std.testing.expect(!exists(allocator, path));
     try std.testing.expect((try readFile(allocator, path, max_file_bytes)) == null);
+}
+
+test "module file reads enforce the byte limit and can retry after allocation failure" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = "x" ** 4096 ++ "\x00";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "module", .data = data });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "module", allocator);
+    defer allocator.free(path);
+    defer wire.reset();
+    wire.errorAlways(.read_contents, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, readFile(allocator, path, data.len));
+    try wire.end(.reset);
+    try std.testing.expectError(error.FileTooLarge, readFile(allocator, path, data.len - 1));
+    const bytes = (try readFile(allocator, path, data.len)).?;
+    defer allocator.free(bytes);
+    try std.testing.expectEqualSlices(u8, data, bytes);
 }
 
 /// The numeric OS error returned as the third Lua result.
