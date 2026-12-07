@@ -264,13 +264,18 @@ pub fn Library(comptime Core: type) type {
                 .failure => |message| loadFailure(ctx, message),
             };
         }
-        fn doFile(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+        pub fn doFileLoader(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             const loaded = try loadFile(ctx, args[0..@min(args.len, 1)]);
             const first = loaded[0];
             if (first == .nil) {
                 const message = if (loaded.len > 1 and loaded[1] == .string) loaded[1].string else "cannot load file";
                 return Adapter.fail(ctx, null, message);
             }
+            return loaded;
+        }
+        pub fn doFile(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            const loaded = try doFileLoader(ctx, args);
+            const first = loaded[0];
             ctx.output.clearRetainingCapacity();
             try ctx.callAll(first, &.{}, ctx.output);
             return ctx.output.items;

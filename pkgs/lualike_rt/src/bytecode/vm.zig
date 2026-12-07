@@ -2289,6 +2289,32 @@ const Execution = struct {
             self.env.setError(.{ .string = text }) catch |err| return self.callFailure(site, prefixes, err);
             return self.callFailure(site, prefixes, error.LuaError);
         }
+        const Base = @import("stdlib/base.zig").Library(@import("vm.zig"));
+        const is_dofile = callee == .native and callee.native == Base.doFile;
+        if (is_dofile) {
+            // Keep the loaded chunk on this coroutine's stack. The native
+            // loader only opens and compiles it before the second CALL.
+            const Dispatcher = struct {
+                const code = [_]u32{
+                    opcode_move | (1 << 7),
+                    opcode_load_k,
+                    opcode_call | (2 << 16) | (2 << 24),
+                    opcode_call | (1 << 16),
+                    opcode_return,
+                };
+                const constants = [_]Constant{.{ .native = Base.doFileLoader }};
+                const prototype: Prototype = .{
+                    .code = @constCast(&code),
+                    .constants = @constCast(&constants),
+                    .max_stack = 2,
+                    .parameter_count = 1,
+                    .flags = 0,
+                    .upvalue_count = 0,
+                    .child_count = 0,
+                };
+            };
+            callee = .{ .function = self.env.newFunction(&Dispatcher.prototype) catch |err| return self.callFailure(site, prefixes, err) };
+        }
         if (callee == .native) self.fireHook("call", null);
         if (callee == .native and callee.native == coroutineYield) {
             const thread = self.env.current_thread;
@@ -2346,6 +2372,7 @@ const Execution = struct {
             // Reset only clears protection after all allocations succeed.
             frame.reset(heap, callee.function, self.transfer.items, frame.return_base, frame.return_count) catch |err|
                 return self.callFailure(site, prefixes, err);
+            frame.native_frame = is_dofile;
             frame.protected_prefixes = inherited + prefixes;
             @memcpy(frame.protected_handlers[inherited..][0..prefixes], handlers[0..prefixes]);
         } else {
@@ -2353,6 +2380,7 @@ const Execution = struct {
             pushFrame(heap, self.stack, self.pool, callee.function, self.transfer.items, a, site.expected) catch |err|
                 return self.callFailure(site, prefixes, err);
             const pushed = self.stack.items[self.stack.items.len - 1];
+            pushed.native_frame = is_dofile;
             pushed.protected_prefixes = prefixes;
             @memcpy(pushed.protected_handlers[0..prefixes], handlers[0..prefixes]);
             pushed.call_pc = pc;
@@ -3749,6 +3777,30 @@ test "compiled calls expose their source lines in nested functions" {
     ;
     var env: Environment = .{ .allocator = std.testing.allocator };
     defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
+test "dofile resumes a yielded chunk with all results and protected errors" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "yield.lua", .data = "local v = coroutine.yield(10); return v, nil, 3" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "yield.lua", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const source =
+        \\local f = coroutine.wrap(dofile)
+        \\assert(f(chunkPath) == 10)
+        \\local r = table.pack(f(42))
+        \\assert(r.n == 3 and r[1] == 42 and r[2] == nil and r[3] == 3)
+        \\return not pcall(dofile, chunkPath .. ".missing")
+    ;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try env.set("chunkPath", .{ .string = path });
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const proto = try @import("compiler.zig").compile(arena.allocator(), source);
