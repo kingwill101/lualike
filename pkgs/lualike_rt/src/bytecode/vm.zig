@@ -644,43 +644,8 @@ pub fn pairsCall(ctx: *NativeContext, args: []const Constant) anyerror![]const C
     return @import("stdlib/base.zig").Library(@This()).pairsValues(ctx, args);
 }
 
-/// A stateful iterator uses an ordinary bytecode closure and one captured value.
-pub fn statefulIterator(ctx: *NativeContext, comptime next: NativeFunction, state: Constant) !Constant {
-    return boundNative(ctx.environment, next, state, false);
-}
-
-/// Wrap a native function with a captured first argument. Host callbacks also
-/// receive the original Lua arguments after that capture.
-pub fn boundNative(env: *Environment, comptime next: NativeFunction, state: Constant, comptime forward_args: bool) !Constant {
-    const Definition = struct {
-        const code = if (forward_args) [_]u32{ opcodes.vararg_prep, opcodes.load_k, opcodes.get_upvalue | (1 << 7), opcodes.vararg | (2 << 7), opcodes.call, opcodes.@"return" } else [_]u32{
-            opcodes.vararg_prep,
-            opcodes.load_k,
-            opcodes.get_upvalue | (1 << 7),
-            opcodes.call | (2 << 16),
-            opcodes.@"return",
-        };
-        const constants = [_]Constant{.{ .native = next }};
-        const descriptors = [_]UpvalueDescriptor{.{ .in_stack = false, .index = 0, .kind = 0 }};
-        const names = [_]?[]const u8{""};
-        const prototype: Prototype = .{
-            .code = @constCast(&code),
-            .constants = @constCast(&constants),
-            .max_stack = if (forward_args) 3 else 2,
-            .parameter_count = 0,
-            .flags = 1,
-            .upvalue_count = 1,
-            .child_count = 0,
-            .upvalues = @constCast(&descriptors),
-            .upvalue_names = @constCast(&names),
-        };
-    };
-    const closure = try env.newFunction(&Definition.prototype);
-    const cell = try env.newCell();
-    cell.closed = try env.ownCapture(state);
-    closure.upvalues[0] = cell;
-    return .{ .function = closure };
-}
+pub const statefulIterator = @import("native_binding.zig").statefulIterator;
+pub const boundNative = @import("native_binding.zig").boundNative;
 
 pub const Table = @import("table.zig").Table(Constant);
 pub const Environment = @import("environment.zig").Environment(Constant, Closure, Upvalue);
