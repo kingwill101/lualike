@@ -81,7 +81,7 @@ pub const TokenType = enum(u8) {
     dotdotdot,
 };
 
-pub const Token = struct { kind: TokenType, start: usize, end: usize, line: u32, is_long_string: bool = false };
+pub const Token = struct { kind: TokenType, start: usize, end: usize, line: u32, is_long_string: bool = false, unfinished: bool = false };
 
 // ===========================================================================
 // Lexer
@@ -92,6 +92,9 @@ pub const Lexer = struct {
     pos: usize = 0,
     line: u32 = 1,
     start: usize = 0,
+    unfinished_short: ?Token = null,
+    long_start_line: u32 = 1,
+    long_comment: bool = false,
 
     pub fn init(source: []const u8) Lexer {
         return .{ .source = source };
@@ -227,6 +230,8 @@ pub const Lexer = struct {
 
     fn skipComment(self: *Lexer) error{UnterminatedString}!void {
         if (longBracketLevel(self.source, self.pos)) |level| {
+            self.long_comment = true;
+            self.long_start_line = self.line;
             self.pos += level + 2;
             _ = try self.scanLongBracket(level);
         } else {
@@ -252,6 +257,8 @@ pub const Lexer = struct {
 
     fn readLongString(self: *Lexer, level: usize) error{UnterminatedString}!Token {
         const prev = self.line;
+        self.long_comment = false;
+        self.long_start_line = prev;
         self.pos += level + 2;
         var content_start = self.pos;
         if (content_start < self.source.len and (self.source[content_start] == '\n' or self.source[content_start] == '\r')) {
@@ -338,6 +345,7 @@ pub const Lexer = struct {
                 if (self.source[self.pos] == '\n' or self.source[self.pos] == '\r') self.consumeNewline() else self.pos += 1;
             }
         }
+        self.unfinished_short = .{ .kind = .string, .start = self.start, .end = self.pos, .line = prev, .unfinished = true };
         return error.UnterminatedString;
     }
 
@@ -598,13 +606,29 @@ pub const Parser = struct {
 
     // -------- token helpers --------
 
+    fn lexToken(self: *Parser) (error{ UnterminatedString, UnexpectedChar }!Token) {
+        return self.lexer.next() catch |err| {
+            if (err == error.UnterminatedString) {
+                if (self.lexer.unfinished_short) |token| {
+                    self.lexer.unfinished_short = null;
+                    return token;
+                }
+                if (self.diagnostic) |diagnostic| diagnostic.* = .{
+                    .message = std.fmt.allocPrint(self.arena.allocator(), "unfinished long {s} (starting at line {d}) near <eof>", .{ if (self.lexer.long_comment) "comment" else "string", self.lexer.long_start_line }) catch null,
+                    .line = self.lexer.line,
+                };
+            }
+            return err;
+        };
+    }
+
     fn nextT(self: *Parser) (error{ UnterminatedString, UnexpectedChar }!Token) {
         if (self.is_at_end) return .{ .kind = .eof, .start = self.lexer.pos, .end = self.lexer.pos, .line = self.lexer.line };
         if (self.has_peek) {
             self.has_peek = false;
             return self.peek_tok;
         }
-        self.tok = try self.lexer.next();
+        self.tok = try self.lexToken();
         if (self.tok.kind == .global_kw) self.tok.kind = .name;
         if (self.tok.kind == .eof) self.is_at_end = true;
         return self.tok;
@@ -613,7 +637,7 @@ pub const Parser = struct {
     fn peekT(self: *Parser) (error{ UnterminatedString, UnexpectedChar }!Token) {
         if (self.is_at_end) return .{ .kind = .eof, .start = self.lexer.pos, .end = self.lexer.pos, .line = self.lexer.line };
         if (!self.has_peek) {
-            self.peek_tok = try self.lexer.next();
+            self.peek_tok = try self.lexToken();
             if (self.peek_tok.kind == .global_kw) self.peek_tok.kind = .name;
             self.has_peek = true;
             if (self.peek_tok.kind == .eof) self.is_at_end = true;
@@ -629,17 +653,36 @@ pub const Parser = struct {
         }
     }
 
+    fn stringError(self: *Parser, token: Token, reason: []const u8, end: usize) PErr {
+        if (self.diagnostic) |diagnostic| {
+            const prefix = self.lexer.slice(token)[0..@min(end, token.end - token.start)];
+            var location = Lexer.init(prefix);
+            location.line = token.line;
+            while (location.pos < prefix.len) {
+                if (prefix[location.pos] == '\r' or prefix[location.pos] == '\n')
+                    location.consumeNewline()
+                else
+                    location.pos += 1;
+            }
+            diagnostic.* = .{
+                .message = std.fmt.allocPrint(self.arena.allocator(), "{s} near '{s}'", .{ reason, prefix }) catch return error.OutOfMemory,
+                .line = location.line,
+            };
+        }
+        return error.ParseError;
+    }
+
     fn stringValue(self: *Parser, token: Token) PErr![]const u8 {
         var raw = self.lexer.slice(token);
         const is_short = !token.is_long_string;
-        if (is_short and raw.len >= 2) raw = raw[1 .. raw.len - 1];
+        if (is_short) raw = raw[1 .. raw.len - @intFromBool(!token.unfinished)];
         var out = try self.arena.allocator().alloc(u8, raw.len);
         var len: usize = 0;
         var i: usize = 0;
         while (i < raw.len) : (i += 1) {
             if (is_short and raw[i] == '\\') {
                 i += 1;
-                if (i == raw.len) return error.ParseError;
+                if (i == raw.len) break;
                 const c = raw[i];
                 if (c == 'z') {
                     while (i + 1 < raw.len and std.ascii.isWhitespace(raw[i + 1])) i += 1;
@@ -647,16 +690,17 @@ pub const Parser = struct {
                 }
                 if (c == 'u') {
                     i += 1;
-                    if (i == raw.len or raw[i] != '{') return error.ParseError;
+                    if (i == raw.len or raw[i] != '{') return self.stringError(token, "missing '{'", i + 2);
                     i += 1;
                     const start = i;
                     var cp: u32 = 0;
                     while (i < raw.len and raw[i] != '}') : (i += 1) {
-                        const digit = std.fmt.charToDigit(raw[i], 16) catch return error.ParseError;
-                        if (cp > (@as(u32, 0x7fffffff) - digit) / 16) return error.ParseError;
+                        const digit = std.fmt.charToDigit(raw[i], 16) catch break;
+                        if (cp > (@as(u32, 0x7fffffff) - digit) / 16) return self.stringError(token, "UTF-8 value too large", i + 2);
                         cp = cp * 16 + digit;
                     }
-                    if (i == start or i == raw.len) return error.ParseError;
+                    if (i == start) return self.stringError(token, "hexadecimal digit expected", i + 2);
+                    if (i == raw.len or raw[i] != '}') return self.stringError(token, "missing '}'", i + 2);
                     var buffer: [6]u8 = undefined;
                     const encoded = @import("../shared/utf8.zig").encode(cp, &buffer) catch return error.ParseError;
                     @memcpy(out[len..][0..encoded.len], encoded);
@@ -678,9 +722,10 @@ pub const Parser = struct {
                         break :blk '\n';
                     },
                     'x' => blk: {
-                        if (i + 2 >= raw.len) return error.ParseError;
-                        const hi = std.fmt.charToDigit(raw[i + 1], 16) catch return error.ParseError;
-                        const lo = std.fmt.charToDigit(raw[i + 2], 16) catch return error.ParseError;
+                        if (i + 1 >= raw.len) return self.stringError(token, "hexadecimal digit expected", i + 3);
+                        const hi = std.fmt.charToDigit(raw[i + 1], 16) catch return self.stringError(token, "hexadecimal digit expected", i + 3);
+                        if (i + 2 >= raw.len) return self.stringError(token, "hexadecimal digit expected", i + 4);
+                        const lo = std.fmt.charToDigit(raw[i + 2], 16) catch return self.stringError(token, "hexadecimal digit expected", i + 4);
                         i += 2;
                         break :blk hi * 16 + lo;
                     },
@@ -691,10 +736,10 @@ pub const Parser = struct {
                             i += 1;
                             n = n * 10 + raw[i] - '0';
                         }
-                        if (n > 255) return error.ParseError;
+                        if (n > 255) return self.stringError(token, "decimal escape too large", i + 3);
                         break :blk @intCast(n);
                     },
-                    else => return error.ParseError,
+                    else => return self.stringError(token, "invalid escape sequence", i + 2),
                 };
                 len += 1;
             } else if (is_short and (raw[i] == '\r' or raw[i] == '\n')) {
@@ -711,6 +756,10 @@ pub const Parser = struct {
                 out[len] = raw[i];
                 len += 1;
             }
+        }
+        if (token.unfinished) {
+            if (self.diagnostic) |diagnostic| diagnostic.* = .{ .line = self.lexer.line, .message = "unfinished string near <eof>" };
+            return error.UnterminatedString;
         }
         return out[0..len];
     }
@@ -1545,6 +1594,24 @@ test "parser decodes short escapes once and preserves long strings" {
         var invalid = Parser.init(source);
         defer invalid.deinit();
         try testing.expectError(error.ParseError, invalid.parseCompleteChunk());
+    }
+}
+
+test "malformed string diagnostics include the bytes consumed by the escape" {
+    const Case = struct { source: []const u8, message: []const u8 };
+    for ([_]Case{
+        .{ .source = "return '\\x5'", .message = "hexadecimal digit expected near ''\\x5''" },
+        .{ .source = "return '\\x5", .message = "hexadecimal digit expected near ''\\x5'" },
+        .{ .source = "return '\\256a'", .message = "decimal escape too large near ''\\256a'" },
+        .{ .source = "return '\\u{80000000}'", .message = "UTF-8 value too large near ''\\u{80000000'" },
+        .{ .source = "return '\\u{20", .message = "missing '}' near ''\\u{20'" },
+        .{ .source = "return '\\g'", .message = "invalid escape sequence near ''\\g'" },
+    }) |case| {
+        var diagnostic: Diagnostic = .{};
+        var parser = Parser.initDiagnosed(case.source, &diagnostic);
+        defer parser.deinit();
+        try testing.expectError(error.ParseError, parser.parseCompleteChunk());
+        try testing.expectEqualStrings(case.message, diagnostic.message.?);
     }
 }
 

@@ -21,7 +21,9 @@ pub fn compileDiagnosed(allocator: std.mem.Allocator, source: []const u8, diagno
     if (source.len > vm.max_chunk_bytes) return error.ChunkLimitExceeded;
     var lexer = parser.Lexer.init(source);
     var tokens: usize = 0;
-    while ((try lexer.next()).kind != .eof) {
+    while (true) {
+        const token = lexer.next() catch break;
+        if (token.kind == .eof) break;
         tokens += 1;
         if (tokens > max_source_tokens) return error.SourceCompileLimit;
     }
