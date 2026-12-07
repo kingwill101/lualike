@@ -107,8 +107,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             if (!self.provides(.module_file)) return null;
             const value = try self.service(.module_file, &.{.{ .string = path }});
             if (value == .nil) return null;
-            if (value != .string or value.string.len > limit) return error.InvalidHostFile;
-            return try allocator.dupe(u8, value.string);
+            if (value != .string) return error.InvalidHostFile;
+            return try @import("host_services.zig").copyContents(allocator, value.string.ptr, value.string.len, limit);
         }
 
         fn checkStreamReply(self: *Self, reply: Value) !void {
