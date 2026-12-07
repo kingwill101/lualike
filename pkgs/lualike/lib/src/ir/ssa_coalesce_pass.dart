@@ -339,6 +339,7 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
   final registerCount = prototype.registerCount;
   final leaders = LualikeIrControlFlowGraph.blockLeaders(instructions);
   final debugLocals = _debugLocalRegisters(prototype);
+  var attemptedRename = false;
   var changed = false;
 
   // Scan each MOVE and try to forward it
@@ -353,7 +354,6 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
       continue;
     }
     if (dst == src) {
-      changed = true;
       continue;
     }
     // Keep MOVE into a named local even if the program never reads it —
@@ -403,11 +403,15 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
       continue;
     }
 
-    // Apply renames
+    attemptedRename = true;
     for (final j in renameIndices) {
-      instructions[j] = _renameInstr(instructions[j], dst, src);
+      final original = instructions[j];
+      final renamed = _renameInstr(original, dst, src);
+      if (!identical(original, renamed)) {
+        instructions[j] = renamed;
+        changed = true;
+      }
     }
-    changed = true;
   }
 
   // Build new instruction list, removing dead MOVEs
@@ -448,11 +452,17 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
     }
   }
 
-  if (!changed && deadMoves.isEmpty) {
+  if (!attemptedRename && deadMoves.isEmpty) {
     return null;
   }
-  // Renames and/or deletions happened.
-  changed = changed || deadMoves.isNotEmpty;
+  // A positional read can keep its MOVE. In that case children still get
+  // their usual visit, but repeat the pass only if something actually changed.
+  final children = _coalesceSubProtos(prototype.prototypes);
+  if (!changed &&
+      deadMoves.isEmpty &&
+      identical(children, prototype.prototypes)) {
+    return null;
+  }
 
   final List<LualikeIrInstruction> newInstructions;
   final LualikeIrDebugInfo? newDebug;
@@ -477,7 +487,7 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
     isVararg: prototype.isVararg,
     namedVarargRegister: prototype.namedVarargRegister,
     upvalueDescriptors: prototype.upvalueDescriptors,
-    prototypes: _coalesceSubProtos(prototype.prototypes),
+    prototypes: children,
     lineDefined: prototype.lineDefined,
     lastLineDefined: prototype.lastLineDefined,
     debugInfo: newDebug,
@@ -487,5 +497,12 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
 }
 
 List<LualikeIrPrototype> _coalesceSubProtos(List<LualikeIrPrototype> protos) {
-  return [for (final sub in protos) coalesceRegisters(sub)];
+  List<LualikeIrPrototype>? updated;
+  for (var i = 0; i < protos.length; i++) {
+    final child = coalesceRegisters(protos[i]);
+    if (!identical(child, protos[i])) {
+      (updated ??= List.of(protos))[i] = child;
+    }
+  }
+  return updated ?? protos;
 }
