@@ -20,10 +20,10 @@ pub fn analyze(scratch: std.mem.Allocator, output: std.mem.Allocator, source: []
     errdefer plan.deinit();
     for (resolver.jumps.items) |jump| {
         const target = resolver.find(jump) orelse
-            return resolver.fail(jump.name, "no visible label '{s}'", jump.name);
+            return resolver.fail(jump.name, "no visible label '{s}' for <goto> at line {d}", .{ jump.name, resolver.lineOf(jump.name) });
         for (target.bindings) |binding| {
             if (std.mem.indexOfScalar(usize, jump.bindings, binding) == null)
-                return resolver.fail(jump.name, "jump into the scope of '{s}'", resolver.names.items[binding]);
+                return resolver.fail(jump.name, "jump into the scope of '{s}'", .{resolver.names.items[binding]});
         }
         try plan.put(jump.stat, .{ .label = target.stat, .active_locals = target.locals });
     }
@@ -84,7 +84,7 @@ const Resolver = struct {
             .label_stmt => |name| {
                 for (self.labels.items) |old| {
                     if (std.mem.eql(u8, old.name, name) and self.visible(scope, old.scope))
-                        return self.fail(name, "label '{s}' already defined", name);
+                        return self.fail(name, "label '{s}' already defined on line {d}", .{ name, self.lineOf(old.name) });
                 }
                 const at_end = index >= trailing_labels and !repeat_body;
                 const item = try self.mark(statement, name, scope, if (at_end) entry else self.active.items.len, if (at_end) entry_locals else self.local_count);
@@ -131,7 +131,7 @@ const Resolver = struct {
         }
         return null;
     }
-    fn fail(self: *Resolver, location: []const u8, comptime message: []const u8, name: []const u8) anyerror {
+    fn lineOf(self: *Resolver, location: []const u8) u32 {
         const offset = @intFromPtr(location.ptr) - @intFromPtr(self.source.ptr);
         var line: u32 = 1;
         var i: usize = 0;
@@ -143,8 +143,13 @@ const Resolver = struct {
                     (self.source[i + 1] == '\n' or self.source[i + 1] == '\r')) i += 1;
             }
         }
+        return line;
+    }
+
+    fn fail(self: *Resolver, location: []const u8, comptime message: []const u8, args: anytype) anyerror {
+        const line = self.lineOf(location);
         self.diagnostic.line = line;
-        self.diagnostic.message = try std.fmt.allocPrint(self.output, ":{d}: " ++ message, .{ line, name });
+        self.diagnostic.message = try std.fmt.allocPrint(self.output, ":{d}: " ++ message, .{line} ++ args);
         return error.GotoResolution;
     }
 };
@@ -170,5 +175,20 @@ test "goto resolver distinguishes declaration identity and end labels" {
             var plan = try analyze(std.testing.allocator, std.testing.allocator, case[0], chunk.stats, &diagnostic);
             plan.deinit();
         } else try std.testing.expectError(error.GotoResolution, analyze(std.testing.allocator, std.testing.allocator, case[0], chunk.stats, &diagnostic));
+    }
+}
+
+test "goto diagnostics identify the originating jump and earlier label" {
+    inline for (.{
+        .{ "::L::\r\nx=2\n::L::", "label 'L' already defined on line 1" },
+        .{ "x=1\r\ngoto L\ndo ::L:: end", "no visible label 'L' for <goto> at line 2" },
+    }) |case| {
+        var p = parser.Parser.init(case[0]);
+        defer p.deinit();
+        const chunk = try p.parseCompleteChunk();
+        var diagnostic: Diagnostic = .{};
+        defer if (diagnostic.message) |message| std.testing.allocator.free(message);
+        try std.testing.expectError(error.GotoResolution, analyze(std.testing.allocator, std.testing.allocator, case[0], chunk.stats, &diagnostic));
+        try std.testing.expect(std.mem.endsWith(u8, diagnostic.message.?, case[1]));
     }
 }
