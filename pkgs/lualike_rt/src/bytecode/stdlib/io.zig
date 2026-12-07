@@ -412,6 +412,15 @@ pub fn Library(comptime Core: type) type {
                 if (result == .string) return fileError(ctx, result);
                 return one(ctx, .{ .boolean = true });
             }
+            if (file.closer == null) {
+                const handle = file.file.?.handle;
+                const op: @import("../host_services.zig").Service = if (handle == std.Io.File.stdin().handle) .stdin_buffer else if (handle == std.Io.File.stdout().handle) .stdout_buffer else if (handle == std.Io.File.stderr().handle) .stderr_buffer else return fail(ctx, "unknown process stream");
+                if (ctx.environment.provides(op)) {
+                    const result = try ctx.environment.service(op, &.{ .{ .string = name }, if (default_size) .nil else .{ .integer = size } });
+                    if (result == .string) return fileError(ctx, result);
+                    return one(ctx, .{ .boolean = true });
+                }
+            }
             const stream = try streamOf(ctx, file);
             if (platform.setBuffer(stream, mode, @truncate(@as(u64, @bitCast(size))), @intFromBool(default_size)) != 0)
                 return ioError(ctx, platform.lastError());

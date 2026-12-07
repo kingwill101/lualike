@@ -39,21 +39,29 @@ final class FileServices {
       await _device(args).flush();
       return true;
     }),
-    NativeHostService.fileBuffer: (args) => _operation(() async {
-      final mode = switch (_text(args[1])) {
-        'no' => BufferMode.none,
-        'line' => BufferMode.line,
-        'full' => BufferMode.full,
-        final other => throw ArgumentError.value(other),
-      };
-      await _device(args).setBuffering(mode, args[2] as int?);
-      return true;
-    }),
+    NativeHostService.fileBuffer: (args) =>
+        setBuffering(_devices[args.first], args[1], args[2] as int?),
     NativeHostService.fileClose: (args) => _operation(() async {
       await release(args.first as int);
       return true;
     }),
   };
+
+  static Future<Object> setBuffering(
+    IODevice? device,
+    Object? name,
+    int? size,
+  ) => _operation(() async {
+    if (device == null) throw StateError('closed file');
+    final mode = switch (_text(name)) {
+      'no' => BufferMode.none,
+      'line' => BufferMode.line,
+      'full' => BufferMode.full,
+      final other => throw ArgumentError.value(other),
+    };
+    await device.setBuffering(mode, size);
+    return true;
+  });
 
   static String _text(Object? bytes) => utf8.decode(bytes as Uint8List);
   IODevice _device(List<Object?> args) =>

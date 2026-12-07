@@ -26,6 +26,7 @@ class RecordingDevice implements IODevice {
   int flushes = 0;
   int closes = 0;
   BufferMode? buffering;
+  int? bufferSize;
   @override
   Future<void> close() async {
     closes++;
@@ -33,7 +34,9 @@ class RecordingDevice implements IODevice {
 
   @override
   Future<void> setBuffering(BufferMode mode, [int? size]) async {
+    if (size == -1) throw StateError('invalid buffer size');
     buffering = mode;
+    bufferSize = size;
   }
 
   final seeks = <(SeekWhence, int)>[];
@@ -451,6 +454,36 @@ void main() {
       );
       expect(input.seeks, [(SeekWhence.cur, 0), (SeekWhence.set, -1)]);
       expect(output.seeks, [(SeekWhence.end, -2)]);
+    },
+  );
+
+  test(
+    'standard streams delegate buffering and return device errors',
+    () async {
+      final input = RecordingDevice();
+      final output = RecordingDevice();
+      final errors = RecordingDevice();
+      final lua = LuaLike(
+        runtime: ZigLuaRuntime(
+          input: input,
+          output: output,
+          errorOutput: errors,
+        ),
+      );
+      addTearDown(lua.close);
+      expect(
+        await lua.execute("""
+      assert(io.stdin:setvbuf('no'))
+      assert(io.stdout:setvbuf('line', 512))
+      assert(io.stderr:setvbuf('full', 4096))
+      local ok, err = io.stdout:setvbuf('full', -1)
+      return ok == nil and err:find('invalid buffer size', 1, true) ~= nil
+    """),
+        true,
+      );
+      expect((input.buffering, input.bufferSize), (BufferMode.none, null));
+      expect((output.buffering, output.bufferSize), (BufferMode.line, 512));
+      expect((errors.buffering, errors.bufferSize), (BufferMode.full, 4096));
     },
   );
 

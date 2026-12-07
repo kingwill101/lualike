@@ -63,6 +63,15 @@ final class ZigLuaRuntime
           NativeHostService.stdoutFlush: (_) => output.flush(),
         },
         if (input != null)
+          NativeHostService.stdinBuffer: (args) =>
+              FileServices.setBuffering(input, args[0], args[1] as int?),
+        if (output != null)
+          NativeHostService.stdoutBuffer: (args) =>
+              FileServices.setBuffering(output, args[0], args[1] as int?),
+        if (errorOutput != null)
+          NativeHostService.stderrBuffer: (args) =>
+              FileServices.setBuffering(errorOutput, args[0], args[1] as int?),
+        if (input != null)
           NativeHostService.stdinRead: (args) async {
             final spec = args.single;
             final format = spec is Uint8List

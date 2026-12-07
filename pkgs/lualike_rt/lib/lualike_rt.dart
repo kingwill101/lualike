@@ -587,6 +587,9 @@ enum NativeHostService {
   fileSeek,
   fileBuffer,
   fileClose,
+  stdinBuffer,
+  stdoutBuffer,
+  stderrBuffer,
 }
 
 enum NativeLuaKind { table, function, userdata, thread }
