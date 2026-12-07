@@ -4,7 +4,7 @@
 //! borrowed from the host. The C runtime is already linked, so no host
 //! `std.Io` implementation is required.
 const std = @import("std");
-const stream_tripwire = @import("../../testing/tripwire.zig").module(enum { publish_result, line_iterator }, error{OutOfMemory});
+const stream_tripwire = @import("../../testing/tripwire.zig").module(enum { publish_result, line_iterator, read_results, read_buffer }, error{OutOfMemory});
 
 const shared = @import("../../shared/base_operations.zig");
 
@@ -194,18 +194,6 @@ pub fn Library(comptime Core: type) type {
             if (flushed[0] == .nil) return fail(ctx, flushed[1].string);
         }
 
-        fn readAll(ctx: *Context, stream: *anyopaque) ![]const u8 {
-            var buffer: std.ArrayList(u8) = .empty;
-            errdefer buffer.deinit(ctx.allocator);
-            var chunk: [4096]u8 = undefined;
-            while (true) {
-                const count = c.fread(&chunk, 1, chunk.len, stream);
-                if (count == 0) break;
-                try buffer.appendSlice(ctx.allocator, chunk[0..count]);
-            }
-            return try buffer.toOwnedSlice(ctx.allocator);
-        }
-
         fn isSpace(byte: u8) bool {
             return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r' or byte == 0x0b or byte == 0x0c;
         }
@@ -273,17 +261,27 @@ pub fn Library(comptime Core: type) type {
             };
         }
 
-        fn readCount(ctx: *Context, stream: *anyopaque, count: usize) !?[]const u8 {
-            if (count == 0) {
+        fn readBytes(ctx: *Context, stream: *anyopaque, limit: ?u64) !?[]const u8 {
+            if (limit == 0) {
                 const byte = c.fgetc(stream);
                 if (byte < 0) return null;
                 _ = c.ungetc(byte, stream);
                 return "";
             }
-            const buffer = try ctx.allocator.alloc(u8, count);
-            const received = c.fread(buffer.ptr, 1, count, stream);
-            if (received == 0) return null;
-            return buffer[0..received];
+            var buffer: std.ArrayList(u8) = .empty;
+            defer buffer.deinit(ctx.allocator);
+            var remaining = limit orelse std.math.maxInt(u64);
+            while (remaining > 0) {
+                const count: usize = @intCast(@min(remaining, 4096));
+                try stream_tripwire.check(.read_buffer);
+                try buffer.ensureUnusedCapacity(ctx.allocator, count);
+                const received = c.fread(buffer.unusedCapacitySlice().ptr, 1, count, stream);
+                buffer.items.len += received;
+                if (received < count) break;
+                remaining -= received;
+            }
+            if (limit != null and buffer.items.len == 0) return null;
+            return try buffer.toOwnedSlice(ctx.allocator);
         }
 
         fn read(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -298,11 +296,13 @@ pub fn Library(comptime Core: type) type {
 
         fn readFormats(ctx: *Context, userdata: *Userdata, formats: []const Value) ![]const Value {
             if (userdata.closed) return fail(ctx, "attempt to use a closed file");
+            try stream_tripwire.check(.read_results);
+            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), @max(1, formats.len));
             if (userdata.host_id != null or (ctx.environment.provides(.stdin_read) and userdata.closer == null and userdata.file.?.handle == std.Io.File.stdin().handle)) {
                 const requested: []const Value = if (formats.len == 0) &.{.{ .string = "l" }} else formats;
                 for (requested) |format| {
                     const value = if (userdata.host_id) |id| try ctx.environment.service(.file_read, &.{ .{ .integer = id }, format }) else try ctx.environment.service(.stdin_read, &.{format});
-                    try ctx.output.append(ctx.environment.heap(), value);
+                    ctx.output.appendAssumeCapacity(value);
                     if (value == .nil) break;
                 }
                 return ctx.output.items;
@@ -321,7 +321,7 @@ pub fn Library(comptime Core: type) type {
                         const kind = if (spec.len > 0 and spec[0] == '*') spec[1..] else spec;
                         if (std.mem.startsWith(u8, kind, "l")) break :blk if (try platform.readLine(ctx.allocator, stream, false)) |line| .{ .string = line } else .nil;
                         if (std.mem.startsWith(u8, kind, "L")) break :blk if (try platform.readLine(ctx.allocator, stream, true)) |line| .{ .string = line } else .nil;
-                        if (std.mem.startsWith(u8, kind, "a")) break :blk .{ .string = try readAll(ctx, stream) };
+                        if (std.mem.startsWith(u8, kind, "a")) break :blk .{ .string = (try readBytes(ctx, stream, null)).? };
                         if (std.mem.startsWith(u8, kind, "n")) break :blk (try readNumber(stream)) orelse .nil;
                         return fail(ctx, "invalid format");
                     },
@@ -332,12 +332,12 @@ pub fn Library(comptime Core: type) type {
                             else => unreachable,
                         };
                         if (count < 0) return fail(ctx, "invalid format");
-                        break :blk if (try readCount(ctx, stream, @intCast(count))) |bytes| .{ .string = bytes } else .nil;
+                        break :blk if (try readBytes(ctx, stream, @intCast(count))) |bytes| .{ .string = bytes } else .nil;
                     },
                     else => return fail(ctx, "invalid format"),
                 };
                 if (c.ferror(stream) != 0) return ioError(ctx, platform.lastError());
-                try ctx.output.append(ctx.environment.heap(), value);
+                ctx.output.appendAssumeCapacity(value);
                 results += 1;
                 if (value == .nil) break;
             }
@@ -743,6 +743,69 @@ test "writes return the actual stream and seek uses its buffered position" {
     try std.testing.expectEqual(@as(i64, 0), (try Io.seek(&ctx, &.{ file, .{ .string = "set" } }))[0].integer);
     results.clearRetainingCapacity();
     try std.testing.expectEqualStrings("aZc", (try Io.methodRead(&ctx, &.{ file, .{ .string = "*all" } }))[0].string);
+}
+
+test "bytecode counted reads allocate by available input and retry before consumption" {
+    const Vm = @import("../vm.zig");
+    const Io = Library(Vm);
+    var env: Vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try Io.install(&env);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var results: std.ArrayList(Vm.Constant) = .empty;
+    defer results.deinit(env.heap());
+    var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &results };
+    const file = (try Io.tmpfile(&ctx, &.{}))[0];
+    results.clearRetainingCapacity();
+    const bytes = "a" ** 4096 ++ "\x00end";
+    _ = try Io.methodWrite(&ctx, &.{ file, .{ .string = bytes } });
+    results.clearRetainingCapacity();
+    _ = try Io.seek(&ctx, &.{ file, .{ .string = "set" } });
+    results.clearRetainingCapacity();
+    const args = [_]Vm.Constant{ file, .{ .integer = std.math.maxInt(i64) } };
+    defer stream_tripwire.reset();
+    for ([_]stream_tripwire.FailPoint{ .read_results, .read_buffer }) |point| {
+        stream_tripwire.errorAlways(point, error.OutOfMemory);
+        try std.testing.expectError(error.OutOfMemory, Io.methodRead(&ctx, &args));
+        try stream_tripwire.end(.reset);
+        try std.testing.expectEqual(0, results.items.len);
+    }
+    try std.testing.expectEqualStrings(bytes, (try Io.methodRead(&ctx, &args))[0].string);
+    results.clearRetainingCapacity();
+    try std.testing.expect((try Io.methodRead(&ctx, &args))[0] == .nil);
+    results.clearRetainingCapacity();
+    try std.testing.expectEqualStrings("", (try Io.methodRead(&ctx, &.{ file, .{ .string = "a" } }))[0].string);
+}
+
+test "host input dispatch starts only after read results can be stored" {
+    const Vm = @import("../vm.zig");
+    const Io = Library(Vm);
+    const Provider = struct {
+        fn call(raw: *anyopaque, op: Vm.Environment.Service, args: []const Vm.Constant) anyerror!Vm.Constant {
+            if (op != .stdin_read) return error.UnexpectedService;
+            const calls: *usize = @ptrCast(@alignCast(raw));
+            calls.* += 1;
+            try std.testing.expectEqualStrings("l", args[0].string);
+            return .{ .string = "first line" };
+        }
+    };
+    var calls: usize = 0;
+    var env: Vm.Environment = .{ .allocator = std.testing.allocator, .host = .{ .context = &calls }, .service_call = Provider.call, .service_mask = std.math.maxInt(u32) };
+    defer env.deinit();
+    try Io.install(&env);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var results: std.ArrayList(Vm.Constant) = .empty;
+    defer results.deinit(env.heap());
+    var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &results };
+    defer stream_tripwire.reset();
+    stream_tripwire.errorAlways(.read_results, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, Io.read(&ctx, &.{}));
+    try stream_tripwire.end(.reset);
+    try std.testing.expectEqual(0, calls);
+    try std.testing.expectEqualStrings("first line", (try Io.read(&ctx, &.{}))[0].string);
+    try std.testing.expectEqual(1, calls);
 }
 
 test "numeric reads preserve delimiters, bound tokens and probe EOF" {
