@@ -91,3 +91,36 @@ pub fn registerName(proto: Prototype, pc: usize, register: usize, depth: usize) 
         else => return .{},
     }
 }
+
+test "call names follow constant keys and moved global functions" {
+    var constants = [_]vm.Constant{.{ .string = "print" }};
+    var names = [_]?[]const u8{"_ENV"};
+    var code = [_]u32{
+        opcodes.get_upvalue, // R0 = _ENV
+        opcodes.load_k | (1 << 7), // R1 = "print"
+        opcodes.get_table | (2 << 7) | (1 << 24), // R2 = R0[R1]
+        opcodes.move | (3 << 7) | (2 << 16),
+        opcodes.call | (3 << 7),
+        opcodes.tfor_call,
+    };
+    const proto: Prototype = .{ .code = &code, .constants = &constants, .max_stack = 4, .parameter_count = 0, .flags = 0, .upvalue_count = 1, .child_count = 0, .upvalue_names = &names };
+    try std.testing.expectEqualDeep(CallName{ .name = "print", .what = "global" }, resolveCallName(proto, 4, 3));
+    names[0] = "library";
+    try std.testing.expectEqualDeep(CallName{ .name = "print", .what = "field" }, resolveCallName(proto, 4, 3));
+    try std.testing.expectEqualDeep(CallName{ .name = "for iterator", .what = "for iterator" }, resolveCallName(proto, 5, 0));
+}
+
+test "call names prefer live locals and discard conditional writes" {
+    var code = [_]u32{
+        opcodes.jmp | (0x1000000 << 7), // Jump over the write to PC 2.
+        opcodes.load_k | (2 << 7),
+        opcodes.call | (2 << 7),
+    };
+    var constants = [_]vm.Constant{.{ .string = "conditional" }};
+    var locals = [_]vm.LocalVariable{.{ .name = "handler", .start_pc = 1, .end_pc = 2, .register = 2 }};
+    const proto: Prototype = .{ .code = &code, .constants = &constants, .max_stack = 3, .parameter_count = 0, .flags = 0, .upvalue_count = 0, .child_count = 0, .local_variables = &locals };
+    try std.testing.expectEqualDeep(CallName{ .name = "handler", .what = "local" }, registerName(proto, 1, 2, 0));
+    try std.testing.expectEqualDeep(CallName{}, resolveCallName(proto, 2, 2));
+    code[0] = opcodes.load_true;
+    try std.testing.expectEqualDeep(CallName{ .name = "conditional", .what = "constant" }, resolveCallName(proto, 2, 2));
+}

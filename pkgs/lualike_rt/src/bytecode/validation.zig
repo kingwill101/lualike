@@ -322,3 +322,29 @@ fn validateCompanion(proto: Prototype, pc: usize, expected_opcode: u32) !void {
             return error.InvalidArithmeticCompanion;
     }
 }
+
+test "generic for validation checks both loop opcodes and their register bases" {
+    var code = [_]u32{
+        opcodes.tfor_prep,           opcodes.tfor_call | (1 << 24), opcodes.tfor_loop | (2 << 15),
+        opcodes.return0 | (1 << 16),
+    };
+    const proto: Prototype = .{ .code = &code, .constants = &.{}, .max_stack = 8, .parameter_count = 0, .flags = 0, .upvalue_count = 0, .child_count = 0 };
+    try validateTree(std.testing.allocator, proto, 0);
+    code[2] |= 1 << 7;
+    try std.testing.expectError(error.InvalidForState, validateTree(std.testing.allocator, proto, 0));
+    code[2] = opcodes.return0 | (1 << 16);
+    try std.testing.expectError(error.InvalidForState, validateTree(std.testing.allocator, proto, 0));
+}
+
+test "validation distinguishes register and constant operands in SETTABLE" {
+    var code = [_]u32{ opcodes.set_table | (1 << 24), opcodes.return0 | (1 << 16) };
+    var constants = [_]@import("vm.zig").Constant{.nil};
+    const proto: Prototype = .{ .code = &code, .constants = &constants, .max_stack = 2, .parameter_count = 0, .flags = 0, .upvalue_count = 0, .child_count = 0 };
+    try validateTree(std.testing.allocator, proto, 0);
+    code[0] |= 1 << 15;
+    try std.testing.expectError(error.InvalidConstant, validateTree(std.testing.allocator, proto, 0));
+    code[0] = opcodes.set_table | (1 << 15);
+    try validateTree(std.testing.allocator, proto, 0);
+    code[0] = opcodes.set_table | (2 << 24);
+    try std.testing.expectError(error.InvalidRegister, validateTree(std.testing.allocator, proto, 0));
+}

@@ -171,3 +171,35 @@ pub fn metamethodEvent(op: u32) u32 {
         else => 0xffffffff,
     };
 }
+
+test "field separates the Lua ABC and k operands" {
+    const testing = @import("std").testing;
+    const word: u32 = 0xd3a59e47;
+    try testing.expectEqual(0x47, field(word, 0, 7));
+    try testing.expectEqual(0x3c, field(word, 7, 8));
+    try testing.expectEqual(1, field(word, 15, 1));
+    try testing.expectEqual(0xa5, field(word, 16, 8));
+    try testing.expectEqual(0xd3, field(word, 24, 8));
+}
+
+test "jump offsets start at the following instruction and must stay in the prototype" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(0, try jumpTarget(3, -4, 5));
+    try testing.expectEqual(4, try jumpTarget(3, 0, 5));
+    try testing.expectEqual(4, try jumpTarget(1, 2, 5));
+    try testing.expectError(error.InvalidJumpTarget, jumpTarget(3, -5, 5));
+    try testing.expectError(error.InvalidJumpTarget, jumpTarget(3, 1, 5));
+}
+
+test "arithmetic opcode families select Lua metamethod events" {
+    const testing = @import("std").testing;
+    const families = [_][]const u32{
+        &.{ add, add_i, add_k }, &.{ sub, sub_k },   &.{ mul, mul_k },   &.{ mod, mod_k },
+        &.{ pow, pow_k },        &.{ div, div_k },   &.{ idiv, idiv_k }, &.{ band, band_k },
+        &.{ bor, bor_k },        &.{ bxor, bxor_k }, &.{shl},            &.{shr},
+    };
+    for (families, 6..) |family, event| {
+        for (family) |op| try testing.expectEqual(@as(u32, @intCast(event)), metamethodEvent(op));
+    }
+    try testing.expectEqual(@as(u32, 0xffffffff), metamethodEvent(move));
+}

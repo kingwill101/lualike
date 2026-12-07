@@ -265,3 +265,45 @@ test "mixed power matches upstream libm overflow" {
         floatArithmetic(opcodes.pow, 1.0000000000000002, @floatFromInt(@as(i64, 3196577161301000000))),
     );
 }
+
+test "numeric conversion preserves Lua integer and float kinds" {
+    try std.testing.expectEqualDeep(Constant{ .integer = 16 }, try arithmeticNumber(.{ .string = " 0x10 " }));
+    try std.testing.expectEqualDeep(Constant{ .number = 1.5 }, try arithmeticNumber(.{ .string = "1.5" }));
+    try std.testing.expectEqual(@as(f64, -7), try numericFloat(.{ .integer = -7 }));
+    try std.testing.expectEqual(@as(f64, 125), try numericFloat(.{ .string = "1.25e2" }));
+    try std.testing.expectError(error.ArithmeticTypeError, arithmeticNumber(.{ .boolean = true }));
+    try std.testing.expectError(error.ArithmeticTypeError, arithmeticNumber(.{ .string = "12x" }));
+    try std.testing.expectError(error.ExpectedNumber, numericFloat(.{ .string = "12x" }));
+}
+
+test "concatenation preserves binary strings and charges only successful copies" {
+    const allocator = std.testing.allocator;
+    const operands = [_]?Constant{ .{ .string = "x\x00" }, .{ .integer = -19 } };
+    var budget: usize = 5;
+    const joined = try concatenate(allocator, &operands, &budget);
+    defer allocator.free(joined.string);
+    try std.testing.expectEqualStrings("x\x00-19", joined.string);
+    try std.testing.expectEqual(0, budget);
+    const single = try concatenate(allocator, operands[0..1], &budget);
+    try std.testing.expectEqual(operands[0].?.string.ptr, single.string.ptr);
+    budget = 4;
+    try std.testing.expectError(error.ExecutionMemoryLimit, concatenate(allocator, &operands, &budget));
+    try std.testing.expectError(error.ConcatTypeError, concatenate(allocator, &.{ operands[0], .nil }, &budget));
+    try std.testing.expectError(error.UninitializedRegister, concatenate(allocator, &.{ operands[0], null }, &budget));
+    try std.testing.expectEqual(4, budget);
+}
+
+test "truthiness and text distinguish false values from zero and empty strings" {
+    var buffer: [32]u8 = undefined;
+    const Case = struct { value: Constant, truth: bool, text: []const u8 };
+    for ([_]Case{
+        .{ .value = .nil, .truth = false, .text = "nil" },
+        .{ .value = .{ .boolean = false }, .truth = false, .text = "false" },
+        .{ .value = .{ .boolean = true }, .truth = true, .text = "true" },
+        .{ .value = .{ .integer = 0 }, .truth = true, .text = "0" },
+        .{ .value = .{ .string = "" }, .truth = true, .text = "" },
+    }) |case| {
+        try std.testing.expectEqual(case.truth, truthy(case.value));
+        try std.testing.expectEqualStrings(case.text, try valueText(&buffer, case.value));
+    }
+}
