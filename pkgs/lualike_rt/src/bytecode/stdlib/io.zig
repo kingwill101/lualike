@@ -212,9 +212,12 @@ pub fn Library(comptime Core: type) type {
 
         fn readBytes(ctx: *Context, stream: *anyopaque, limit: ?u64) !?[]const u8 {
             if (limit == 0) {
-                const byte = c.fgetc(stream);
-                if (byte < 0) return null;
-                _ = c.ungetc(byte, stream);
+                var lookahead: platform.ByteInput = .{ .stream = stream };
+                defer lookahead.release();
+                _ = lookahead.peekByte() catch |err| switch (err) {
+                    error.EndOfStream => return null,
+                    else => return err,
+                };
                 return "";
             }
             var buffer: std.ArrayList(u8) = .empty;
@@ -224,7 +227,7 @@ pub fn Library(comptime Core: type) type {
                 const count: usize = @intCast(@min(remaining, 4096));
                 try stream_tripwire.check(.read_buffer);
                 try buffer.ensureUnusedCapacity(ctx.allocator, count);
-                const received = c.fread(buffer.unusedCapacitySlice().ptr, 1, count, stream);
+                const received = try platform.readStream(stream, buffer.unusedCapacitySlice()[0..count]);
                 buffer.items.len += received;
                 if (received < count) break;
                 remaining -= received;
@@ -271,10 +274,16 @@ pub fn Library(comptime Core: type) type {
                 const format = try readFormat(ctx, raw);
                 const value = if (stream) |file| blk: {
                     const result: Value = switch (format) {
-                        .integer => |count| if (try readBytes(ctx, file, @intCast(count))) |bytes| .{ .string = bytes } else .nil,
+                        .integer => |count| if (readBytes(ctx, file, @intCast(count)) catch |err| switch (err) {
+                            error.ReadFailed => return ioError(ctx, platform.lastError()),
+                            else => return err,
+                        }) |bytes| .{ .string = bytes } else .nil,
                         .string => |kind| switch (kind[0]) {
                             'l', 'L' => if (try platform.readLine(ctx.allocator, file, kind[0] == 'L')) |line| .{ .string = line } else .nil,
-                            'a' => .{ .string = (try readBytes(ctx, file, null)).? },
+                            'a' => .{ .string = (readBytes(ctx, file, null) catch |err| switch (err) {
+                                error.ReadFailed => return ioError(ctx, platform.lastError()),
+                                else => return err,
+                            }).? },
                             'n' => (readNumber(file) catch |err| switch (err) {
                                 error.ReadFailed => return ioError(ctx, platform.lastError()),
                                 else => return err,

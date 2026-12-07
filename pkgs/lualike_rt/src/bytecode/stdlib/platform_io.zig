@@ -34,7 +34,11 @@ pub fn writeStdout(bytes: []const u8) !void {
 
 /// Read from the same buffered stdin used by io.read and numeric lookahead.
 pub fn readStdin(dest: []u8) !usize {
-    const stream: *c.FILE = @ptrCast(@alignCast(standardStream(0) orelse return error.ReadFailed));
+    return readStream(standardStream(0) orelse return error.ReadFailed, dest);
+}
+
+pub fn readStream(raw: *anyopaque, dest: []u8) error{ReadFailed}!usize {
+    const stream: *c.FILE = @ptrCast(@alignCast(raw));
     const count = c.fread(dest.ptr, 1, dest.len, stream);
     if (c.ferror(stream) != 0) return error.ReadFailed;
     return count;
@@ -138,4 +142,20 @@ pub fn seek(stream: *anyopaque, origin: c_int, offset: i64, position: *i64) c_in
         position.* = c.ftello(file);
     }
     return if (position.* < 0) lastError() else 0;
+}
+
+test "buffered stream reads share lookahead, preserve bytes and report EOF" {
+    const file = c.tmpfile() orelse return error.OpenFailed;
+    defer _ = c.fclose(file);
+    const bytes = [_]u8{ 0xff, 0, 42 };
+    try std.testing.expectEqual(bytes.len, c.fwrite(&bytes, 1, bytes.len, file));
+    c.rewind(file);
+    var input: ByteInput = .{ .stream = file };
+    try std.testing.expectEqual(0xff, try input.peekByte());
+    input.release();
+    var dest: [4]u8 = undefined;
+    try std.testing.expectEqual(0, try readStream(file, dest[0..0]));
+    try std.testing.expectEqual(3, try readStream(file, &dest));
+    try std.testing.expectEqualSlices(u8, &bytes, dest[0..3]);
+    try std.testing.expectEqual(0, try readStream(file, &dest));
 }
