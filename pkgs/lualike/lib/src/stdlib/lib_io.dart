@@ -99,7 +99,7 @@ class IOLib {
 
   /// Returns the IO state owned by [interpreter], or the legacy global state
   /// when no interpreter is supplied.
-  static IOLibraryState stateFor(LuaRuntime? interpreter) {
+  static IOLibraryState stateFor(LuaRuntimeBackend? interpreter) {
     if (interpreter == null) return _globalState;
     return _runtimeStates[interpreter] ??= IOLibraryState();
   }
@@ -245,7 +245,7 @@ class IOLib {
   static FileSystemProvider get fileSystemProvider =>
       fileSystemProviderFor(null);
 
-  static FileSystemProvider fileSystemProviderFor(LuaRuntime? interpreter) {
+  static FileSystemProvider fileSystemProviderFor(LuaRuntimeBackend? interpreter) {
     final state = stateFor(interpreter);
     return state.fileSystemProvider ??=
         _globalState.fileSystemProvider ?? FileSystemProvider();
@@ -257,7 +257,7 @@ class IOLib {
 
   static void setFileSystemProviderFor(
     FileSystemProvider provider, {
-    LuaRuntime? interpreter,
+    LuaRuntimeBackend? interpreter,
   }) {
     Logger.debugLazy(
       () => 'Setting file system provider to: ${provider.providerName}',

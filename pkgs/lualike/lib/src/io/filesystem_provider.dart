@@ -18,13 +18,17 @@ typedef IODeviceFactory = Future<IODevice> Function(String path, String mode);
 /// their own provider. Pass `null` to restore the default local filesystem.
 void setFileSystemProvider(
   FileSystemProvider? provider, {
-  LuaRuntime? interpreter,
+  LuaRuntimeBackend? interpreter,
 }) {
   IOLib.setFileSystemProviderFor(
     provider ?? FileSystemProvider(),
     interpreter: interpreter,
   );
 }
+
+/// Returns the device provider selected for a runtime.
+FileSystemProvider currentFileSystemProviderFor(LuaRuntimeBackend runtime) =>
+    IOLib.fileSystemProviderFor(runtime);
 
 /// Single file system provider that can be configured with different IODevice implementations
 class FileSystemProvider {

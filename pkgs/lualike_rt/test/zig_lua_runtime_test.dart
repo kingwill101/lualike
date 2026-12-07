@@ -190,6 +190,42 @@ void main() {
     expect(await real.exists(), false);
   });
 
+  test(
+    'changing a runtime provider only affects future opens in that session',
+    () async {
+      final first = RecordingDevice();
+      final third = RecordingDevice();
+      final replacement = RecordingDevice();
+      final original = FileSystemProvider(
+        ioDeviceFactory: (path, _) async => path == 'first' ? first : third,
+      );
+      final native = ZigLuaRuntime(filesystem: original);
+      final lua = LuaLike(runtime: native);
+      addTearDown(lua.close);
+      final other = ZigLuaRuntime(filesystem: original);
+      final second = LuaLike(runtime: other);
+      addTearDown(second.close);
+
+      await lua.execute('saved = assert(io.open("first", "w"))');
+      setFileSystemProvider(
+        FileSystemProvider(ioDeviceFactory: (_, _) async => replacement),
+        interpreter: native,
+      );
+      await lua.execute(
+        'saved:write("a"); saved:close(); local f = assert(io.open("second", "w")); f:write("b"); f:close()',
+      );
+      await second.execute(
+        'local f = assert(io.open("third", "w")); f:write("c"); f:close()',
+      );
+      expect(first.bytes, utf8.encode('a'));
+      expect(third.bytes, utf8.encode('c'));
+      expect(replacement.bytes, utf8.encode('b'));
+      expect(first.closes, 1);
+      expect(third.closes, 1);
+      expect(replacement.closes, 1);
+    },
+  );
+
   test('opened devices support file methods, GC and session cleanup', () async {
     final opened = <String, RecordingDevice>{};
     final fs = FileSystemProvider(

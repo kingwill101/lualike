@@ -29,7 +29,8 @@ final class ZigLuaRuntime
   }) {
     validateMode(mode);
     this.fileManager = fileManager ?? FileManager(filesystemRuntime: this);
-    _files = FileServices(filesystem ?? FileSystemProvider(), this);
+    if (filesystem != null) setFileSystemProvider(filesystem, interpreter: this);
+    _files = FileServices(this);
     _session = NativeLuaSession()
       ..releaseFile = _files.release
       ..useDartUnicode()

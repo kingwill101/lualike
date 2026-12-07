@@ -7,11 +7,11 @@ import '../lualike_rt.dart' show NativeHostService;
 
 /// Owns the devices opened by one native Lua session.
 final class FileServices {
-  FileServices(this.provider, this.runtime);
+  FileServices(this.runtime);
 
   final LuaRuntimeBackend runtime;
 
-  final FileSystemProvider provider;
+  FileSystemProvider get provider => currentFileSystemProviderFor(runtime);
   final _devices = <int, IODevice>{};
   int _nextId = 1;
   bool _closed = false;
