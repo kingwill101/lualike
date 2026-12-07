@@ -28,6 +28,7 @@ import 'ssa.dart';
 
 /// Set of IR opcodes that produce a result but have no observable side
 /// effects. These can be removed when their output register is unused.
+/// Table and method lookups can invoke __index even if the result is unused.
 final _pureOpcodes = <LualikeIrOpcode>{
   LualikeIrOpcode.move,
   LualikeIrOpcode.loadI,
@@ -39,11 +40,6 @@ final _pureOpcodes = <LualikeIrOpcode>{
   LualikeIrOpcode.loadTrue,
   LualikeIrOpcode.loadNil,
   LualikeIrOpcode.getUpval,
-  LualikeIrOpcode.getTabUp,
-  LualikeIrOpcode.getTable,
-  LualikeIrOpcode.getI,
-  LualikeIrOpcode.getField,
-  LualikeIrOpcode.selfOp,
   LualikeIrOpcode.addI,
   LualikeIrOpcode.subI,
   LualikeIrOpcode.addK,
