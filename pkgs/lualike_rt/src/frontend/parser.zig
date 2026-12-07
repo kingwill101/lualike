@@ -476,7 +476,7 @@ pub const Exp = union(enum) {
     var_name: []const u8,
     unop: struct { op: UnOp, rhs: *Exp },
     binop: struct { op: BinOp, lhs: *Exp, rhs: *Exp },
-    call: struct { func: *Exp, args: []*Exp, single_result: bool = false },
+    call: struct { func: *Exp, args: []*Exp, line: u32 = 1, single_result: bool = false },
     table: struct { fields: []*Exp },
     field: struct { key: *Exp, value: *Exp },
     index: struct { obj: *Exp, key: *Exp },
@@ -546,6 +546,7 @@ pub const Parser = struct {
     is_at_end: bool = false,
     vararg_allowed: bool = true,
     diagnostic: ?*Diagnostic = null,
+    statement_lines: std.AutoHashMapUnmanaged(*const Stat, u32) = .empty,
     expression_depth: usize = 0,
     unary_depth: usize = 0,
     statement_depth: usize = 0,
@@ -780,11 +781,13 @@ pub const Parser = struct {
             if (t.kind == .return_kw) {
                 if (len == buf.len) return error.ParseError;
                 buf[len] = try self.parseReturn();
+                try self.statement_lines.put(self.arena.allocator(), buf[len], t.line);
                 len += 1;
                 break;
             }
             if (len == buf.len) return error.ParseError;
             buf[len] = try self.parseStat();
+            try self.statement_lines.put(self.arena.allocator(), buf[len], t.line);
             len += 1;
         }
         return Chunk{ .stats = try self.allocStats(buf[0..len]) };
@@ -867,6 +870,7 @@ pub const Parser = struct {
             }
             if (len == buf.len) return error.ParseError;
             buf[len] = try self.parseStat();
+            try self.statement_lines.put(self.arena.allocator(), buf[len], t.line);
             len += 1;
         }
         return self.allocStats(buf[0..len]);
@@ -1327,7 +1331,7 @@ pub const Parser = struct {
                 current = try self.allocExp(Exp{ .method_call = .{ .obj = current, .method = method, .args = args } });
             } else if (t.kind == .lparen or t.kind == .lbrace or t.kind == .string) {
                 const args = try self.parseCallArgs();
-                current = try self.allocExp(Exp{ .call = .{ .func = current, .args = args } });
+                current = try self.allocExp(Exp{ .call = .{ .func = current, .args = args, .line = t.line } });
             } else {
                 break;
             }

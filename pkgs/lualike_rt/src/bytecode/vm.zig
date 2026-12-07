@@ -3649,6 +3649,27 @@ test "bytecode extension libraries operate on Lua values" {
     try std.testing.expectEqualStrings("[WARNING] [vm] visible\n", output.bytes.items);
 }
 
+test "compiled calls expose their source lines in nested functions" {
+    const source =
+        \\local f = function()
+        \\  local first = debug.getinfo(1).currentline
+        \\  return first, debug
+        \\    .getinfo
+        \\    (1).currentline
+        \\end
+        \\local first, second = f()
+        \\return first == 2 and second == 5
+    ;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
 test "bytecode callback results survive collection and binary reload" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

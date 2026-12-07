@@ -39,7 +39,7 @@ pub fn compileDiagnosed(allocator: std.mem.Allocator, source: []const u8, diagno
         return err;
     };
     try readonly.validate(p.arena.allocator(), allocator, source, chunk.stats, diagnostic);
-    var emitter: Emitter = .{ .allocator = allocator, .source = source, .diagnostic = diagnostic };
+    var emitter: Emitter = .{ .allocator = allocator, .source = source, .diagnostic = diagnostic, .statement_lines = &p.statement_lines };
     defer emitter.deinit();
     const prototype = try allocator.create(vm.Prototype);
     prototype.* = try emitter.finish(chunk.stats);
@@ -53,6 +53,9 @@ const Emitter = struct {
     jump_plan: ?jumps.Plan = null,
     label_pcs: std.AutoHashMapUnmanaged(*const parser.Stat, usize) = .empty,
     pending_jumps: std.ArrayList(struct { pc: usize, target: *const parser.Stat }) = .empty,
+    statement_lines: *const std.AutoHashMapUnmanaged(*const parser.Stat, u32),
+    current_line: u32 = 1,
+    lines: std.ArrayList(i32) = .empty,
     code: std.ArrayList(u32) = .empty,
     constants: std.ArrayList(vm.Constant) = .empty,
     next_register: usize = 0,
@@ -71,6 +74,7 @@ const Emitter = struct {
         if (self.jump_plan) |*plan| plan.deinit();
         self.label_pcs.deinit(self.allocator);
         self.pending_jumps.deinit(self.allocator);
+        self.lines.deinit(self.allocator);
         self.code.deinit(self.allocator);
         self.constants.deinit(self.allocator);
         self.locals.deinit(self.allocator);
@@ -97,6 +101,7 @@ const Emitter = struct {
             if (binding.end_pc == std.math.maxInt(usize)) binding.end_pc = self.code.items.len;
         }
         return .{
+            .lines = try self.lines.toOwnedSlice(self.allocator),
             .code = try self.code.toOwnedSlice(self.allocator),
             .constants = try self.constants.toOwnedSlice(self.allocator),
             .max_stack = self.max_register,
@@ -175,7 +180,7 @@ const Emitter = struct {
             const destination: u8 = if (i < count) @intCast(@as(usize, base) + i) else try self.reserve(1);
             if (i + 1 == expressions.len and expr.* == .call and !expr.call.single_result) {
                 if (wanted >= 255) return error.SourceCompileLimit;
-                try self.call(expr.call.func, expr.call.args, destination, @intCast(wanted + 1), 0);
+                try self.call(expr.call.line, expr.call.func, expr.call.args, destination, @intCast(wanted + 1), 0);
                 expanded_last = true;
             } else if (i + 1 == expressions.len and expr.* == .vararg) {
                 if (wanted >= 255) return error.SourceCompileLimit;
@@ -192,7 +197,7 @@ const Emitter = struct {
     fn expanded(self: *Emitter, expr: *const parser.Exp, target: u8, depth: usize) anyerror!bool {
         if (expr.* == .call and !expr.call.single_result) {
             const node = expr.call;
-            try self.call(node.func, node.args, target, 0, depth);
+            try self.call(node.line, node.func, node.args, target, 0, depth);
             return true;
         }
         if (expr.* == .vararg) {
@@ -208,6 +213,9 @@ const Emitter = struct {
         const global_scope = self.globals.items.len;
         defer if (restore_globals) self.globals.shrinkRetainingCapacity(global_scope);
         for (statements, 0..) |statement, statement_index| {
+            const previous_line = self.current_line;
+            self.current_line = self.statement_lines.get(statement) orelse previous_line;
+            defer self.current_line = previous_line;
             const saved_register = self.next_register;
             defer {
                 self.next_register = saved_register;
@@ -228,7 +236,7 @@ const Emitter = struct {
                     if (statement_index + 1 != statements.len) return error.UnsupportedSourceStatement;
                     if (!self.hasClosing() and ret.vals.len == 1 and ret.vals[0].* == .call and !ret.vals[0].call.single_result) {
                         const invocation = ret.vals[0].call;
-                        try self.call(invocation.func, invocation.args, try self.reserve(1), 0, 0);
+                        try self.call(invocation.line, invocation.func, invocation.args, try self.reserve(1), 0, 0);
                         const return_c: u32 = if (self.flags & 1 != 0) @intCast(self.parameters + 1) else 0;
                         const last = &self.code.items[self.code.items.len - 1];
                         last.* = (last.* & 0x00ffff80) | @as(u32, @intFromEnum(vm.Opcode.tail_call)) | (return_c << 24);
@@ -268,11 +276,11 @@ const Emitter = struct {
                             const key = try self.reserve(1);
                             const index = try self.constant(.{ .string = node.names[i] });
                             if (index >= 0x1ffff) return error.SourceCompileLimit;
-                            try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.load_k)) |
+                            try self.emit(@as(u32, @intFromEnum(vm.Opcode.load_k)) |
                                 (@as(u32, key) << 7) | (index << 15));
                             const old = try self.reserve(1);
                             try self.abc(.get_table, old, environment, key);
-                            try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.err_nnil)) |
+                            try self.emit(@as(u32, @intFromEnum(vm.Opcode.err_nnil)) |
                                 (@as(u32, old) << 7) | ((index + 1) << 15));
                             // The lookup may have rebound _ENV through __index.
                             const destination = try self.environmentRegister();
@@ -328,7 +336,7 @@ const Emitter = struct {
                 .expr_call => |expr| {
                     if (expr.* != .call) return error.UnsupportedSourceStatement;
                     const node = expr.call;
-                    try self.call(node.func, node.args, try self.reserve(1), 1, 0);
+                    try self.call(node.line, node.func, node.args, try self.reserve(1), 1, 0);
                 },
                 .block => |body| {
                     const saved = self.locals.items.len;
@@ -340,7 +348,7 @@ const Emitter = struct {
                     if (self.loops.items.len == 0) return error.UnsupportedSourceStatement;
                     try self.closeLocals(self.loop_local_counts.items[self.loop_local_counts.items.len - 1]);
                     const pc = self.code.items.len;
-                    try self.code.append(self.allocator, @intFromEnum(vm.Opcode.jmp) | (@as(u32, 0xffffff) << 7));
+                    try self.emit(@intFromEnum(vm.Opcode.jmp) | (@as(u32, 0xffffff) << 7));
                     try self.loops.items[self.loops.items.len - 1].append(self.allocator, pc);
                 },
                 .if_stmt => |node| {
@@ -428,12 +436,12 @@ const Emitter = struct {
 
     fn jumpPlaceholder(self: *Emitter) !usize {
         const pc = self.code.items.len;
-        try self.code.append(self.allocator, @intFromEnum(vm.Opcode.jmp) | (@as(u32, 0xffffff) << 7));
+        try self.emit(@intFromEnum(vm.Opcode.jmp) | (@as(u32, 0xffffff) << 7));
         return pc;
     }
     fn testValue(self: *Emitter, register: u8, truthy: bool) !void {
         // TEST's predicate is k (bit 15), not C (bits 24..31).
-        try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.test_op)) |
+        try self.emit(@as(u32, @intFromEnum(vm.Opcode.test_op)) |
             (@as(u32, register) << 7) | (@as(u32, @intFromBool(truthy)) << 15));
     }
     fn patchJump(self: *Emitter, pc: usize, target: usize) void {
@@ -449,7 +457,7 @@ const Emitter = struct {
     }
     fn abc(self: *Emitter, op: vm.Opcode, a: u8, b: u8, c: u8) !void {
         const return_c: u8 = if (self.flags & 1 != 0) @intCast(self.parameters + 1) else 0;
-        try self.code.append(self.allocator, @as(u32, @intFromEnum(op)) |
+        try self.emit(@as(u32, @intFromEnum(op)) |
             (@as(u32, a) << 7) | (@as(u32, b) << 16) | (@as(u32, if (op == .ret) return_c else c) << 24));
     }
     fn constant(self: *Emitter, value: vm.Constant) !u32 {
@@ -464,7 +472,7 @@ const Emitter = struct {
     }
     fn load(self: *Emitter, a: u8, value: vm.Constant) !void {
         const k = try self.constant(value);
-        try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.load_k)) |
+        try self.emit(@as(u32, @intFromEnum(vm.Opcode.load_k)) |
             (@as(u32, a) << 7) | (@as(u32, k) << 15));
     }
     fn environmentRegister(self: *Emitter) !u8 {
@@ -478,7 +486,7 @@ const Emitter = struct {
         const index = try self.constant(.{ .string = name });
         if (index <= 255) return self.abc(.get_field, destination, receiver, @intCast(index));
         const key = try self.reserve(1);
-        try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.load_k)) |
+        try self.emit(@as(u32, @intFromEnum(vm.Opcode.load_k)) |
             (@as(u32, key) << 7) | (index << 15));
         try self.abc(.get_table, destination, receiver, key);
     }
@@ -489,11 +497,15 @@ const Emitter = struct {
         if (index <= 255) return self.abc(.get_tab_up, destination, 0, @intCast(index));
         const environment = try self.environmentRegister();
         const key = try self.reserve(1);
-        try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.load_k)) |
+        try self.emit(@as(u32, @intFromEnum(vm.Opcode.load_k)) |
             (@as(u32, key) << 7) | (index << 15));
         try self.abc(.get_table, destination, environment, key);
     }
-    fn call(self: *Emitter, callee: *const parser.Exp, args: []const *parser.Exp, a: u8, results: u8, depth: usize) anyerror!void {
+    fn emit(self: *Emitter, instruction: u32) !void {
+        try self.code.append(self.allocator, instruction);
+        try self.lines.append(self.allocator, @intCast(self.current_line));
+    }
+    fn call(self: *Emitter, line: u32, callee: *const parser.Exp, args: []const *parser.Exp, a: u8, results: u8, depth: usize) anyerror!void {
         if (depth > 64) return error.SourceCompileLimit;
         const end = @as(usize, a) + args.len + 1;
         if (end > 255) return error.SourceCompileLimit;
@@ -509,6 +521,9 @@ const Emitter = struct {
             if (index + 1 == args.len and try self.expanded(argument, target, depth + 1)) open = true else try self.abc(.move, target, try self.expression(argument, depth + 1), 0);
             self.next_register = temporary_base;
         }
+        const previous_line = self.current_line;
+        self.current_line = line;
+        defer self.current_line = previous_line;
         try self.abc(.call, a, if (open) 0 else @intCast(args.len + 1), results);
     }
     fn expression(self: *Emitter, exp: *const parser.Exp, depth: usize) anyerror!u8 {
@@ -523,7 +538,7 @@ const Emitter = struct {
             .integer_literal => |v| try self.load(a, .{ .integer = v }),
             .number_literal => |v| try self.load(a, .{ .number = v }),
             .string_literal => |v| try self.load(a, .{ .string = v }),
-            .call => |node| try self.call(node.func, node.args, a, 2, depth + 1),
+            .call => |node| try self.call(node.line, node.func, node.args, a, 2, depth + 1),
             .vararg, .vararg_single => try self.abc(.vararg, a, @intCast(self.parameters), 2),
             .function => |node| {
                 if (node.vararg_name != null or node.params.len >= 255)
@@ -533,6 +548,8 @@ const Emitter = struct {
                     .source = self.source,
                     .diagnostic = self.diagnostic,
                     .parent = self,
+                    .statement_lines = self.statement_lines,
+                    .current_line = self.current_line,
                     .parameters = node.params.len,
                     .flags = if (node.is_vararg) 1 else 0,
                 };
@@ -544,7 +561,7 @@ const Emitter = struct {
                 const index = self.children.items.len;
                 if (index >= 0x20000) return error.SourceCompileLimit;
                 try self.children.append(self.allocator, try child.finish(node.body));
-                try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.closure)) |
+                try self.emit(@as(u32, @intFromEnum(vm.Opcode.closure)) |
                     (@as(u32, a) << 7) | (@as(u32, @intCast(index)) << 15));
             },
             .table => |node| {
@@ -560,7 +577,7 @@ const Emitter = struct {
                             if (self.next_register <= @as(usize, a) + 1) _ = try self.reserve(1);
                             if (try self.expanded(field, a + 1, depth + 1)) {
                                 if (array_index - 1 > 1023) return error.SourceCompileLimit;
-                                try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.set_list)) |
+                                try self.emit(@as(u32, @intFromEnum(vm.Opcode.set_list)) |
                                     (@as(u32, a) << 7) | (@as(u32, @intCast(array_index - 1)) << 22));
                                 continue;
                             }
@@ -622,7 +639,7 @@ const Emitter = struct {
                     };
                     try self.abc(op, left, right, 0);
                     if (node.op != .ne) self.code.items[self.code.items.len - 1] |= 1 << 15;
-                    try self.code.append(self.allocator, @as(u32, @intFromEnum(vm.Opcode.jmp)) | (0x1000000 << 7));
+                    try self.emit(@as(u32, @intFromEnum(vm.Opcode.jmp)) | (0x1000000 << 7));
                     try self.abc(.false_skip, a, 0, 0);
                     try self.abc(.load_true, a, 0, 0);
                     return a;
