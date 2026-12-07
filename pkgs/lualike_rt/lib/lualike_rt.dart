@@ -496,10 +496,13 @@ final class NativeLuaSession {
       });
       final result = fn(args);
       if (result is Future) {
-        if (!_running)
+        if (!_running) {
+          // The callback has already started, but this entry point cannot await it.
+          result.ignore();
           throw UnsupportedError(
             'An asynchronous host callback requires resumable execution',
           );
+        }
         _pending = result;
         final header = ByteData(16)
           ..setInt64(0, id, Endian.little)

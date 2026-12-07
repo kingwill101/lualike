@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -13,6 +14,21 @@ void main() {
         .compileSource(source)
         .serializedBytes,
   );
+
+  test('synchronous execution rejects a Future and consumes its late error', () async {
+    final pending = Completer<Object?>();
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    session.bindFunction('later', (_) => pending.future);
+    final chunk = compile(
+      'local ok, reason = pcall(later); return not ok and '
+      'reason:find("requires resumable execution", 1, true) ~= nil',
+    );
+    expect(session.executeBytecode(chunk), isTrue);
+    pending.completeError(StateError('late callback failure'));
+    await Future<void>.delayed(Duration.zero);
+    expect(session.executeBytecode(compile('return 42')), 42);
+  });
 
   test('partial callback decoding releases only undelivered handles', () {
     final session = NativeLuaSession();
