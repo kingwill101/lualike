@@ -16,7 +16,7 @@
 /// just because field-level B/C don't mention R4 — otherwise
 /// `debug.getlocal(1, 1)` loses its second argument and returns nil.
 ///
-/// [_reads] therefore expands multi-register windows, and coalescing aborts
+/// [_readsReg] therefore checks multi-register windows, and coalescing aborts
 /// when src and dst are both live as distinct operands of the same later op.
 ///
 /// ### Short-circuit `and` / `or` (control-flow merges)
@@ -56,14 +56,6 @@ LualikeIrPrototype coalesceRegisters(LualikeIrPrototype prototype) {
     current = result;
   }
   return current;
-}
-
-void _addRange(Set<int> regs, int start, int end, int registerCount) {
-  for (var reg = start; reg <= end && reg < registerCount; reg++) {
-    if (reg >= 0) {
-      regs.add(reg);
-    }
-  }
 }
 
 /// Whether [inst] may transfer control so later writes do not dominate.
@@ -140,176 +132,47 @@ bool _writesReg(LualikeIrInstruction inst, int reg) {
   );
 }
 
-/// Registers **read** by [inst] (not immediates / upvalue / Kst indices).
-///
-/// Critical: GETTABUP B is an upvalue index, GETFIELD C is a Kst index, CALL B
-/// is an arity. Treating those as registers lets coalesce rewrite
-/// `GETTABUP R, 0, K` into `GETTABUP R, 2, K` after `MOVE R0,R2` — broken
-/// `_ENV` and nil globals.
-Set<int> _reads(LualikeIrInstruction inst, int registerCount) {
-  final regs = <int>{};
-  void add(int r) {
-    if (r >= 0 && r < registerCount) {
-      regs.add(r);
-    }
+/// Whether [inst] reads [reg], a validated MOVE operand within the frame.
+bool _readsReg(LualikeIrInstruction inst, int reg) {
+  if (inst is AsBxInstruction) {
+    return switch (inst.opcode) {
+      LualikeIrOpcode.forPrep ||
+      LualikeIrOpcode.forLoop ||
+      LualikeIrOpcode.tForPrep => reg >= inst.a && reg <= inst.a + 2,
+      LualikeIrOpcode.tForLoop => reg >= inst.a && reg <= inst.a + 3,
+      _ => false,
+    };
   }
-
-  inst.when(
-    abc: (i) {
-      switch (i.opcode) {
-        case LualikeIrOpcode.tForCall:
-          add(i.a);
-          add(i.a + 1);
-          add(i.a + 2);
-        case LualikeIrOpcode.call:
-        case LualikeIrOpcode.tailCall:
-          add(i.a);
-          if (i.b >= 2) {
-            _addRange(regs, i.a + 1, i.a + i.b - 1, registerCount);
-          } else if (i.b == 0) {
-            _addRange(regs, i.a + 1, registerCount - 1, registerCount);
-          }
-        case LualikeIrOpcode.ret:
-          if (i.b == 0) {
-            _addRange(regs, i.a, registerCount - 1, registerCount);
-          } else if (i.b >= 2) {
-            _addRange(regs, i.a, i.a + i.b - 2, registerCount);
-          }
-        case LualikeIrOpcode.concat:
-          _addRange(regs, i.b, i.c, registerCount);
-        case LualikeIrOpcode.setList:
-          add(i.a);
-          if (i.b == 0) {
-            _addRange(regs, i.a + 1, registerCount - 1, registerCount);
-          } else {
-            _addRange(regs, i.a + 1, i.a + i.b, registerCount);
-          }
-        case LualikeIrOpcode.setTable:
-          // A=table, B=key reg, C=value reg (or Kst when k=true)
-          add(i.a);
-          add(i.b);
-          if (!i.k) {
-            add(i.c);
-          }
-        case LualikeIrOpcode.setI:
-          // A=table, B=int key, C=value reg (or Kst when k=true)
-          add(i.a);
-          if (!i.k) {
-            add(i.c);
-          }
-        case LualikeIrOpcode.setField:
-          // A=table, B=Kst key, C=value reg (or Kst when k=true)
-          add(i.a);
-          if (!i.k) {
-            add(i.c);
-          }
-        case LualikeIrOpcode.setTabUp:
-          // A=upval, B=Kst, C=value reg (or Kst when k=true)
-          if (!i.k) {
-            add(i.c);
-          }
-        case LualikeIrOpcode.setUpval:
-          // IR: C=value (B=upval index)
-          add(i.c);
-        case LualikeIrOpcode.return1:
-        case LualikeIrOpcode.return0:
-          add(i.a);
-        case LualikeIrOpcode.move:
-        case LualikeIrOpcode.unm:
-        case LualikeIrOpcode.bnot:
-        case LualikeIrOpcode.notOp:
-        case LualikeIrOpcode.len:
-          add(i.b);
-        case LualikeIrOpcode.test:
-          // TEST A k reads R(A). Treating B as the use made MOVEs into the
-          // test register look dead, so `if a and b` lost the reload of b.
-          add(i.a);
-        case LualikeIrOpcode.testSet:
-          // TESTSET A B k reads R(B) and writes R(A).
-          add(i.b);
-        case LualikeIrOpcode.getTable:
-          add(i.b);
-          add(i.c);
-        case LualikeIrOpcode.getI:
-        case LualikeIrOpcode.getField:
-        case LualikeIrOpcode.selfOp:
-          add(i.b);
-        case LualikeIrOpcode.getUpval:
-        case LualikeIrOpcode.getTabUp:
-          // B/C are upvalue / Kst indices — not registers.
-          break;
-        case LualikeIrOpcode.add:
-        case LualikeIrOpcode.sub:
-        case LualikeIrOpcode.mul:
-        case LualikeIrOpcode.mod:
-        case LualikeIrOpcode.pow:
-        case LualikeIrOpcode.div:
-        case LualikeIrOpcode.idiv:
-        case LualikeIrOpcode.band:
-        case LualikeIrOpcode.bor:
-        case LualikeIrOpcode.bxor:
-        case LualikeIrOpcode.shl:
-        case LualikeIrOpcode.shr:
-        case LualikeIrOpcode.eq:
-        case LualikeIrOpcode.lt:
-        case LualikeIrOpcode.le:
-          // IR: A=result, B=left reg, C=right reg.
-          add(i.b);
-          add(i.c);
-        case LualikeIrOpcode.eqI:
-        case LualikeIrOpcode.ltI:
-        case LualikeIrOpcode.leI:
-        case LualikeIrOpcode.gtI:
-        case LualikeIrOpcode.geI:
-        case LualikeIrOpcode.eqK:
-          // IR: A=result, B=left reg, C=immediate or Kst index.
-          add(i.b);
-        case LualikeIrOpcode.addI:
-        case LualikeIrOpcode.subI:
-        case LualikeIrOpcode.shlI:
-        case LualikeIrOpcode.shrI:
-        case LualikeIrOpcode.addK:
-        case LualikeIrOpcode.subK:
-        case LualikeIrOpcode.mulK:
-        case LualikeIrOpcode.modK:
-        case LualikeIrOpcode.powK:
-        case LualikeIrOpcode.divK:
-        case LualikeIrOpcode.idivK:
-        case LualikeIrOpcode.bandK:
-        case LualikeIrOpcode.borK:
-        case LualikeIrOpcode.bxorK:
-          add(i.b);
-        default:
-          // loadI/loadK/loadTrue/newTable/closure/… : no register reads
-          break;
-      }
-    },
-    abx: (_) {},
-    asbx: (i) {
-      if (i.opcode == LualikeIrOpcode.forPrep ||
-          i.opcode == LualikeIrOpcode.forLoop) {
-        for (var offset = 0; offset <= 2; offset++) {
-          add(i.a + offset);
-        }
-      }
-      // TFORPREP reads R(A..A+2) for iterator state.
-      if (i.opcode == LualikeIrOpcode.tForPrep) {
-        add(i.a);
-        add(i.a + 1);
-        add(i.a + 2);
-      }
-      // TFORLOOP checks R(A+3); R(A..A+2) remain live across its backedge.
-      if (i.opcode == LualikeIrOpcode.tForLoop) {
-        for (var offset = 0; offset <= 3; offset++) {
-          add(i.a + offset);
-        }
-      }
-    },
-    ax: (_) {},
-    asj: (_) {},
-    avbc: (_) {},
-  );
-  return regs;
+  if (inst is! ABCInstruction) return false;
+  switch (inst.opcode) {
+    case LualikeIrOpcode.tForCall:
+      return reg >= inst.a && reg <= inst.a + 2;
+    case LualikeIrOpcode.call:
+    case LualikeIrOpcode.tailCall:
+      return reg == inst.a ||
+          (reg > inst.a && (inst.b == 0 || reg < inst.a + inst.b));
+    case LualikeIrOpcode.ret:
+      return reg >= inst.a && (inst.b == 0 || reg < inst.a + inst.b - 1);
+    case LualikeIrOpcode.concat:
+      return reg >= inst.b && reg <= inst.c;
+    case LualikeIrOpcode.setList:
+      return reg == inst.a ||
+          (reg > inst.a && (inst.b == 0 || reg <= inst.a + inst.b));
+    case LualikeIrOpcode.setTable:
+      return reg == inst.a || reg == inst.b || (!inst.k && reg == inst.c);
+    case LualikeIrOpcode.setI:
+    case LualikeIrOpcode.setField:
+      return reg == inst.a || (!inst.k && reg == inst.c);
+    case LualikeIrOpcode.setTabUp:
+      return !inst.k && reg == inst.c;
+    case LualikeIrOpcode.return1:
+    case LualikeIrOpcode.return0:
+    case LualikeIrOpcode.test:
+      return reg == inst.a;
+    default:
+      return (reg == inst.b && _bIsRegister(inst.opcode)) ||
+          (reg == inst.c && _cIsRegister(inst.opcode));
+  }
 }
 
 /// Whether field B of [opcode] is a register index (vs upval/Kst/count).
@@ -513,15 +376,15 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
       if (_writesReg(later, src)) {
         break;
       }
-      final reads = _reads(later, registerCount);
+      final readsDst = _readsReg(later, dst);
       // Interference: e.g. CALL needs R3 and R4 both live as consecutive args.
       // Deleting MOVE R4,R3 would leave R4 uninitialized. Keep the MOVE.
-      if (reads.contains(dst) && reads.contains(src)) {
+      if (readsDst && _readsReg(later, src)) {
         interferes = true;
         break;
       }
       // Track uses of dst
-      if (reads.contains(dst)) {
+      if (readsDst) {
         renameIndices.add(j);
       }
       // If dst is redefined, no more uses of our MOVE's output
@@ -564,6 +427,7 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
     }
     // A successor (including a backwards edge) may still read the value.
     // Only a kill within this basic block proves the move dead locally.
+    final validDst = dst >= 0 && dst < registerCount;
     var used = false;
     for (var j = i + 1; j < instructions.length; j++) {
       final later = instructions[j];
@@ -571,7 +435,7 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
         used = true;
         break;
       }
-      if (_reads(later, registerCount).contains(dst)) {
+      if (validDst && _readsReg(later, dst)) {
         used = true;
         break;
       }
