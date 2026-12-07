@@ -15,6 +15,10 @@ class FileManager {
   /// Map of virtual files by path.
   final Map<String, String> _virtualFiles = {};
 
+  /// Returns the registered contents of an exact virtual path synchronously.
+  String? virtualFile(String filename) =>
+      _virtualFiles[path.normalize(filename)];
+
   /// Base search paths for finding modules.
   final List<String> _searchPaths = ['.'];
 
@@ -199,6 +203,11 @@ class FileManager {
     String filePath, {
     bool preserveRawBytes = false,
   }) async {
+    String virtualSource(String name) {
+      final source = _virtualFiles[name]!;
+      return preserveRawBytes ? latin1.decode(utf8.encode(source)) : source;
+    }
+
     final extensions = ['', '.lua'];
     final normalizedFilePath = path.normalize(filePath);
 
@@ -303,7 +312,7 @@ class FileManager {
       final name = path.normalize(normalizedFilePath + ext);
       // Check virtual files
       if (_virtualFiles.containsKey(name)) {
-        return _virtualFiles[name];
+        return virtualSource(name);
       }
     }
 
@@ -316,7 +325,7 @@ class FileManager {
 
         // Check virtual files again with full path
         if (_virtualFiles.containsKey(fullPath)) {
-          return _virtualFiles[fullPath];
+          return virtualSource(fullPath);
         }
 
         // Try physical file
@@ -342,7 +351,7 @@ class FileManager {
 
           // Check virtual files with this path
           if (_virtualFiles.containsKey(fullPath)) {
-            return _virtualFiles[fullPath];
+            return virtualSource(fullPath);
           }
 
           // Try physical file
@@ -375,7 +384,7 @@ class FileManager {
 
           // Check virtual files with this path
           if (_virtualFiles.containsKey(fullPath)) {
-            return _virtualFiles[fullPath];
+            return virtualSource(fullPath);
           }
 
           // Try physical file
@@ -394,7 +403,7 @@ class FileManager {
 
           // Check virtual files with this path
           if (_virtualFiles.containsKey(fullPath)) {
-            return _virtualFiles[fullPath];
+            return virtualSource(fullPath);
           }
 
           // Try physical file
