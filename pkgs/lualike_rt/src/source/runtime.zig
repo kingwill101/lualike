@@ -2470,6 +2470,13 @@ fn executeSessionBytecode(handle: *anyopaque, bytes: [*]const u8, len: usize, re
     return storeBytecodeResult(session, result, retain_complex);
 }
 
+const handle_wire = @import("../testing/tripwire.zig").module(enum { reserve }, error{OutOfMemory});
+
+fn reserveResultHandle(session: *RtSession) !void {
+    try handle_wire.check(.reserve);
+    try session.bytecode_globals.host_handles.ensureUnusedCapacity(session.bytecode_globals.heap(), 1);
+}
+
 fn storeBytecodeResult(session: *RtSession, result: ?bytecode.Constant, retain_complex: bool) i32 {
     if (result) |value| switch (value) {
         .integer => |integer| {
@@ -2496,10 +2503,11 @@ fn storeBytecodeResult(session: *RtSession, result: ?bytecode.Constant, retain_c
                     session.setError("handle limit exceeded");
                     return 1;
                 };
-                session.bytecode_globals.host_handles.put(session.bytecode_globals.heap(), id, value) catch {
+                reserveResultHandle(session) catch {
                     session.setError("out of memory");
                     return 1;
                 };
+                session.bytecode_globals.host_handles.putAssumeCapacity(id, value);
                 session.next_handle = id;
                 session.exact_integer = id;
                 session.handle_tag = switch (value) {
@@ -2516,6 +2524,29 @@ fn storeBytecodeResult(session: *RtSession, result: ?bytecode.Constant, retain_c
         },
     };
     return 0;
+}
+
+test "retained result publication preserves prior handles on failure and retry" {
+    const handle = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(handle);
+    const session: *RtSession = @ptrCast(@alignCast(handle));
+    const table = try session.bytecode_globals.newTable();
+    try session.bytecode_globals.set("held", .{ .table = table });
+    try testing.expectEqual(0, rt_session_get_global(handle, "held", 4));
+    const first = rt_session_integer(handle);
+    defer handle_wire.reset();
+    handle_wire.errorAlways(.reserve, error.OutOfMemory);
+    try testing.expectEqual(1, rt_session_get_global(handle, "held", 4));
+    try handle_wire.end(.reset);
+    try testing.expectEqual(0, rt_session_result_type(handle));
+    try testing.expectEqual(1, session.bytecode_globals.host_handles.count());
+    try testing.expectEqual(table, session.bytecode_globals.host_handles.get(first).?.table);
+    try testing.expectEqual(0, rt_session_get_global(handle, "held", 4));
+    try testing.expectEqual(5, rt_session_result_type(handle));
+    try testing.expectEqual(first + 1, rt_session_integer(handle));
+    rt_session_release_handle(handle, first);
+    rt_session_release_handle(handle, first + 1);
+    try testing.expectEqual(0, session.bytecode_globals.host_handles.count());
 }
 
 fn ownedChunkCount(owner: *State) usize {
