@@ -660,27 +660,7 @@ pub fn executeWithEnvironment(allocator: std.mem.Allocator, root_proto: Prototyp
     return executePrepared(allocator, try prepare(allocator, root_proto), environment);
 }
 
-pub fn openLibraries(environment: *Environment) !void {
-    // These errors must remain representable when the string budget is full.
-    _ = try environment.ownValue(.{ .string = "StringMemoryLimit" });
-    _ = try environment.ownValue(.{ .string = "OutOfMemory" });
-    if (environment.builtins_installed) return;
-    try @import("stdlib/base.zig").Library(@This()).install(environment);
-    inline for (.{ "convert", "crypto", "logging" }, .{ @import("stdlib/convert.zig"), @import("stdlib/crypto.zig"), @import("stdlib/logging.zig") }) |name, library| {
-        try environment.registerModule(name, try @import("stdlib/extension.zig").module(environment, library, library.names));
-    }
-    try @import("stdlib/dart_string.zig").install(environment);
-    try @import("stdlib/math.zig").Library(@This()).install(environment);
-    try @import("stdlib/string.zig").Library(@This()).install(environment);
-    try @import("stdlib/utf8.zig").Library(@This()).install(environment);
-    try @import("stdlib/table.zig").Library(@This()).install(environment);
-    try @import("stdlib/debug.zig").Library(@This()).install(environment);
-    try @import("stdlib/io.zig").Library(@This()).install(environment);
-    try @import("stdlib/os.zig").Library(@This()).install(environment);
-    try @import("stdlib/coroutine.zig").Library(@This()).install(environment);
-    try @import("stdlib/package.zig").Library(@This()).install(environment);
-    environment.builtins_installed = true;
-}
+pub const openLibraries = @import("libraries.zig").open;
 
 pub fn metamethod(environment: *Environment, value: Constant, name: []const u8) Constant {
     const meta = rawMetatable(environment, value) orelse return .nil;

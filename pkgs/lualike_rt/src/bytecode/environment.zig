@@ -58,7 +58,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
         code_budget: usize = 64 * 1024 * 1024,
         string_store: ?*@import("strings.zig").StringStore = null,
         string_budget: usize = 64 * 1024 * 1024,
-        builtins_installed: bool = false,
+        installed_library_count: usize = 0,
         warnings_enabled: bool = true,
         registry: ?*TableType = null,
         logging: @import("stdlib/logging.zig").State = .{},
@@ -279,9 +279,9 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             const package = try self.newTable();
             try package.set(.{ .string = "loaded" }, .{ .table = loaded });
             try package.set(.{ .string = "preload" }, .{ .table = preload });
-            try self.set("package", .{ .table = package });
             try loaded.set(.{ .string = "package" }, .{ .table = package });
             try loaded.set(.{ .string = "_G" }, .{ .table = try self.globalTable() });
+            try self.set("package", .{ .table = package });
             self.loaded_modules = loaded;
             self.preloaded_modules = preload;
             return loaded;
