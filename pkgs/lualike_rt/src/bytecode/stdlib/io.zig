@@ -18,6 +18,8 @@ const c = struct {
     extern fn fgetc(stream: *anyopaque) c_int;
     extern fn ungetc(byte: c_int, stream: *anyopaque) c_int;
     extern fn fflush(stream: ?*anyopaque) c_int;
+    extern fn lualike_file_seek(stream: *anyopaque, origin: c_int, offset: i64, position: *i64) c_int;
+    extern fn strerror(code: c_int) [*:0]const u8;
     extern fn fileno(stream: *anyopaque) c_int;
 };
 
@@ -224,39 +226,47 @@ pub fn Library(comptime Core: type) type {
             return ctx.output.items;
         }
 
-        fn writeValues(stream: *anyopaque, values: []const Value) !usize {
-            var written: usize = 0;
+        fn writeFile(ctx: *Context, userdata: *Userdata, values: []const Value) ![]const Value {
+            const stream = try streamOf(ctx, userdata);
             for (values) |value| {
-                switch (value) {
-                    .string => |bytes| written += c.fwrite(bytes.ptr, 1, bytes.len, stream),
-                    .integer => |n| {
-                        var buffer: [64]u8 = undefined;
-                        const digits = try std.fmt.bufPrint(&buffer, "{d}", .{n});
-                        written += c.fwrite(digits.ptr, 1, digits.len, stream);
-                    },
-                    .number => |n| {
-                        var buffer: [64]u8 = undefined;
-                        const digits = try std.fmt.bufPrint(&buffer, "{d}", .{n});
-                        written += c.fwrite(digits.ptr, 1, digits.len, stream);
-                    },
-                    else => return error.ExpectedStringOrNumber,
-                }
+                var buffer: [64]u8 = undefined;
+                const bytes = switch (value) {
+                    .string => |bytes| bytes,
+                    .integer => |n| try std.fmt.bufPrint(&buffer, "{d}", .{n}),
+                    .number => |n| try shared.floatText(&buffer, n),
+                    else => return fail(ctx, "string or number expected"),
+                };
+                if (c.fwrite(bytes.ptr, 1, bytes.len, stream) != bytes.len)
+                    return fail(ctx, "file write failed");
             }
-            return written;
+            return one(ctx, .{ .userdata = userdata });
         }
 
         fn write(ctx: *Context, args: []const Value) anyerror![]const Value {
-            const userdata = if (args.len > 0 and args[0] == .userdata)
-                args[0].userdata
-            else
-                try defaultOutput(ctx);
-            const stream = try streamOf(ctx, userdata);
-            const start: usize = if (args.len > 0 and args[0] == .userdata) 1 else 0;
-            const written = writeValues(stream, args[start..]) catch |err|
-                return fail(ctx, @errorName(err));
-            if (args.len > 0 and args[0] == .userdata)
-                return one(ctx, args[0]);
-            return one(ctx, .{ .integer = @intCast(written) });
+            return writeFile(ctx, try defaultOutput(ctx), args);
+        }
+
+        fn methodWrite(ctx: *Context, args: []const Value) anyerror![]const Value {
+            return writeFile(ctx, try fileArg(ctx, args, 0, "write"), args[1..]);
+        }
+
+        fn seek(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const file = try fileArg(ctx, args, 0, "seek");
+            const stream = try streamOf(ctx, file);
+            const mode = if (args.len < 2 or args[1] == .nil) "cur" else try text(ctx, args, 1, "seek");
+            const origin: c_int = if (std.mem.eql(u8, mode, "set")) 0 else if (std.mem.eql(u8, mode, "cur")) 1 else if (std.mem.eql(u8, mode, "end")) 2 else return fail(ctx, "invalid seek option");
+            const offset: i64 = if (args.len < 3) 0 else switch (args[2]) {
+                .nil => 0,
+                .integer => |n| n,
+                .number => |n| shared.integerFromFloat(n) catch return fail(ctx, "offset must be an integer"),
+                .string => |s| shared.integerFromString(s) catch return fail(ctx, "offset must be an integer"),
+                else => return fail(ctx, "offset must be an integer"),
+            };
+            var position: i64 = undefined;
+            const err = c.lualike_file_seek(stream, origin, offset, &position);
+            if (err == 0) return one(ctx, .{ .integer = position });
+            try ctx.output.appendSlice(ctx.environment.heap(), &.{ .nil, .{ .string = std.mem.span(c.strerror(err)) }, .{ .integer = err } });
+            return ctx.output.items;
         }
 
         fn validMode(mode: []const u8) bool {
@@ -406,7 +416,8 @@ pub fn Library(comptime Core: type) type {
             const table = try env.newTable();
             const methods = try env.newTable();
             try methods.set(.{ .string = "close" }, .{ .native = methodClose });
-            inline for (.{ "read", "write", "flush", "lines" }) |name|
+            try methods.set(.{ .string = "write" }, .{ .native = methodWrite });
+            inline for (.{ "read", "flush", "lines", "seek" }) |name|
                 try methods.set(.{ .string = name }, .{ .native = @field(@This(), name) });
             const meta = try env.newTable();
             try meta.set(.{ .string = "__index" }, .{ .table = methods });
@@ -465,4 +476,32 @@ test "io.open validates Lua mode ordering" {
     const Io = Library(@import("../vm.zig"));
     for ([_][]const u8{ "r", "r+", "wb", "a+b", "r+bb" }) |mode| try std.testing.expect(Io.validMode(mode));
     for ([_][]const u8{ "", "+", "rw", "rb+", "r+bk", "b" }) |mode| try std.testing.expect(!Io.validMode(mode));
+}
+
+test "writes return the actual stream and seek uses its buffered position" {
+    const Vm = @import("../vm.zig");
+    const Io = Library(Vm);
+    var env: Vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try Io.install(&env);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var results: std.ArrayList(Vm.Constant) = .empty;
+    defer results.deinit(env.heap());
+    var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &results };
+    const file = (try Io.tmpfile(&ctx, &.{}))[0];
+    results.clearRetainingCapacity();
+    _ = try Io.output(&ctx, &.{file});
+    results.clearRetainingCapacity();
+    try std.testing.expectEqual(file.userdata, (try Io.write(&ctx, &.{.{ .string = "abc" }}))[0].userdata);
+    results.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(i64, 3), (try Io.seek(&ctx, &.{file}))[0].integer);
+    results.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(i64, 1), (try Io.seek(&ctx, &.{ file, .{ .string = "end" }, .{ .integer = -2 } }))[0].integer);
+    results.clearRetainingCapacity();
+    try std.testing.expectEqual(file.userdata, (try Io.methodWrite(&ctx, &.{ file, .{ .string = "Z" } }))[0].userdata);
+    results.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(i64, 0), (try Io.seek(&ctx, &.{ file, .{ .string = "set" } }))[0].integer);
+    results.clearRetainingCapacity();
+    try std.testing.expectEqualStrings("aZc", (try Io.read(&ctx, &.{ file, .{ .string = "a" } }))[0].string);
 }

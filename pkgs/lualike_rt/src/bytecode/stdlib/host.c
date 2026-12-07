@@ -4,6 +4,8 @@
 #include <openssl/evp.h>
 #include <time.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <errno.h>
 
 FILE *lualike_standard_stream(int fd) {
     switch (fd) {
@@ -12,6 +14,19 @@ FILE *lualike_standard_stream(int fd) {
         case 2: return stderr;
         default: return NULL;
     }
+}
+
+int lualike_file_seek(FILE *stream, int origin, int64_t offset, int64_t *position) {
+    const int whence[] = { SEEK_SET, SEEK_CUR, SEEK_END };
+#ifdef _WIN32
+    if (_fseeki64(stream, offset, whence[origin]) != 0) return errno;
+    *position = _ftelli64(stream);
+#else
+    if ((int64_t)(off_t)offset != offset) return EOVERFLOW;
+    if (fseeko(stream, (off_t)offset, whence[origin]) != 0) return errno;
+    *position = ftello(stream);
+#endif
+    return *position < 0 ? errno : 0;
 }
 
 int lualike_case_map(int upper, UChar *out, int cap, const UChar *in, int len) {
