@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:lualike/lualike.dart';
 import 'package:test/test.dart';
 
@@ -12,6 +14,25 @@ class RecordingRuntime implements LuaExecutionRuntime {
     required EngineMode mode,
     String? scriptPath,
   }) async => (source, mode, scriptPath);
+}
+
+class BinaryRuntime extends RecordingRuntime implements LuaBinaryRuntime {
+  final chunks = <Uint8List>[];
+
+  @override
+  Object? executeBytecode(Uint8List bytes) {
+    chunks.add(bytes);
+    return bytes.length;
+  }
+}
+
+class NamedBinaryRuntime extends RecordingRuntime
+    implements LuaNamedBinaryRuntime {
+  @override
+  Future<Object?> executeBytecode(
+    Uint8List bytes, {
+    String? scriptPath,
+  }) async => (bytes, scriptPath);
 }
 
 class RegistrationRuntime extends RecordingRuntime
@@ -62,6 +83,32 @@ void main() {
     expect(await lua.evaluate('?'), ('?', EngineMode.ast, null));
     expect(() => lua.fileManager, throwsUnsupportedError);
   });
+
+  test(
+    'external binary execution delegates according to chunk naming support',
+    () async {
+      final bytes = Uint8List.fromList([255, 0]);
+      final backend = BinaryRuntime();
+      final lua = LuaLike(runtime: backend);
+      expect(await lua.executeBytecode(bytes), 2);
+      await expectLater(
+        lua.executeBytecode(bytes, scriptPath: 'named.luac'),
+        throwsUnsupportedError,
+      );
+      expect(backend.chunks.single, same(bytes));
+
+      final named = LuaLike(runtime: NamedBinaryRuntime());
+      expect(await named.executeBytecode(bytes, scriptPath: 'named.luac'), (
+        bytes,
+        'named.luac',
+      ));
+      expect(await named.executeBytecode(bytes), (bytes, null));
+      await expectLater(
+        LuaLike(runtime: RecordingRuntime()).executeBytecode(bytes),
+        throwsUnsupportedError,
+      );
+    },
+  );
 
   for (final mode in EngineMode.values) {
     test('built-in $mode still executes source', () async {
