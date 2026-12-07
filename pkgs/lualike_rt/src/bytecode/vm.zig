@@ -634,6 +634,8 @@ pub const boundNative = @import("native_binding.zig").boundNative;
 pub const Table = @import("table.zig").Table(Constant);
 pub const Environment = @import("environment.zig").Environment(Constant, Closure, Upvalue);
 const Frame = @import("frame.zig").Frame(Constant, Closure, Upvalue);
+const pushFrame = @import("frame_pool.zig").push;
+const recycleFrame = @import("frame_pool.zig").recycle;
 const PendingOp = @import("frame.zig").PendingOp;
 
 pub const Closure = @import("closure.zig").Closure;
@@ -2484,30 +2486,6 @@ fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList
     const caller = stack.items[stack.items.len - 1];
     if (caller.pending_op != null) try execution.finishPendingOp(caller);
     return .resumed;
-}
-
-fn pushFrame(heap: std.mem.Allocator, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), function: *const Closure, args: []const Constant, base: usize, count: ?usize) !void {
-    if (stack.items.len >= max_call_frames) return error.CallDepthExceeded;
-    if (args.len > max_values) return error.ArgumentLimitExceeded;
-    const frame = pool.pop() orelse blk: {
-        const created = try heap.create(Frame);
-        created.* = .{ .function = function };
-        break :blk created;
-    };
-    errdefer {
-        frame.deinit(heap);
-        heap.destroy(frame);
-    }
-    try frame.reset(heap, function, args, base, count);
-    frame.owner = null;
-    try stack.append(heap, frame);
-}
-
-fn recycleFrame(heap: std.mem.Allocator, pool: *std.ArrayList(*Frame), frame: *Frame) void {
-    pool.append(heap, frame) catch {
-        frame.deinit(heap);
-        heap.destroy(frame);
-    };
 }
 
 fn requireTable(value: Constant) !*Table {
