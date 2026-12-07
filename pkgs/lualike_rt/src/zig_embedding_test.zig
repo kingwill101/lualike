@@ -112,3 +112,25 @@ test "temporary names and debug local indices work across word sizes" {
     const result = try lua.vm.executeWithEnvironment(allocator, chunk.*, &env);
     try std.testing.expectEqualDeep(lua.vm.Constant{ .boolean = true }, result.?);
 }
+
+test "standalone file and Zig filesystem operations agree on Unicode paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: lua.vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try lua.vm.openLibraries(&env);
+    const allocator = arena.allocator();
+    const chunk = try lua.compiler.compile(allocator,
+        \\local path = os.tmpname() .. "-東京🌙"
+        \\local f = assert(io.open(path, "wb"))
+        \\assert(f:write("one\ntwo\n"))
+        \\assert(f:close())
+        \\assert(os.rename(path, path .. ".txt"))
+        \\local result = ""
+        \\for line in io.lines(path .. ".txt") do result = result .. line end
+        \\assert(os.remove(path .. ".txt"))
+        \\return result
+    );
+    const result = try lua.vm.executeWithEnvironment(allocator, chunk.*, &env);
+    try std.testing.expectEqualStrings("onetwo", result.?.string);
+}

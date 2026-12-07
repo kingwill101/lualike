@@ -25,6 +25,27 @@ pub fn standardStream(fd: c_int) ?*anyopaque {
     };
 }
 
+/// Lua paths are byte strings on POSIX and WTF-8 on Windows.
+pub fn openPath(allocator: std.mem.Allocator, path: []const u8, mode: []const u8) !?*anyopaque {
+    const name = std.mem.sliceTo(path, 0);
+    const flags = std.mem.sliceTo(mode, 0);
+    if (builtin.os.tag == .windows) {
+        const wide_name = std.unicode.wtf8ToWtf16LeAllocZ(allocator, name) catch |err| switch (err) {
+            error.InvalidWtf8 => return null,
+            else => return err,
+        };
+        defer allocator.free(wide_name);
+        const wide_flags = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, flags);
+        defer allocator.free(wide_flags);
+        return @ptrCast(c._wfopen(wide_name.ptr, wide_flags.ptr));
+    }
+    const name_z = try allocator.dupeZ(u8, name);
+    defer allocator.free(name_z);
+    const flags_z = try allocator.dupeZ(u8, flags);
+    defer allocator.free(flags_z);
+    return @ptrCast(c.fopen(name_z.ptr, flags_z.ptr));
+}
+
 pub fn lastError() c_int {
     return std.c._errno().*;
 }

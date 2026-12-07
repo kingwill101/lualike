@@ -10,7 +10,6 @@ const shared = @import("../../shared/base_operations.zig");
 
 const platform = @import("platform_io.zig");
 const c = struct {
-    extern fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
     extern fn tmpfile() ?*anyopaque;
     extern fn fclose(stream: *anyopaque) c_int;
     extern fn popen(command: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
@@ -134,8 +133,8 @@ pub fn Library(comptime Core: type) type {
                 if (value == .string) return fail(ctx, value.string);
                 return value.userdata;
             }
-            const path_z = try ctx.allocator.dupeZ(u8, path);
-            return newStream(ctx, c.fopen(path_z, mode.ptr) orelse return fail(ctx, "cannot open file"));
+            const stream = try platform.openPath(ctx.allocator, path, mode) orelse return fail(ctx, "cannot open file");
+            return newStream(ctx, stream);
         }
 
         fn fileError(ctx: *Context, message: Value) ![]const Value {
@@ -472,9 +471,7 @@ pub fn Library(comptime Core: type) type {
             const mode = if (args.len > 1) try text(ctx, args, 1, "open") else "r";
             if (!validMode(std.mem.sliceTo(mode, 0))) return fail(ctx, "bad argument #2 to 'io.open' (invalid mode)");
             if (ctx.environment.provides(.file_open)) return returnHostFile(ctx, path, mode);
-            const path_z = try ctx.allocator.dupeZ(u8, path);
-            const mode_z = try ctx.allocator.dupeZ(u8, mode);
-            if (c.fopen(path_z, mode_z)) |stream| {
+            if (try platform.openPath(ctx.allocator, path, mode)) |stream| {
                 return returnStream(ctx, stream, false);
             }
             try ctx.output.appendSlice(ctx.environment.heap(), &.{
