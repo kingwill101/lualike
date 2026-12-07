@@ -445,9 +445,10 @@ _DominanceAnalysis _computeDominanceAnalysis(List<LualikeIrBasicBlock> blocks) {
 
   final blockCount = blocks.length;
   final allBlocks = <int>{for (var i = 0; i < blockCount; i++) i};
+  // Each update replaces a whole set, so blocks can share the initial set.
   final dominators = List<Set<int>>.generate(
     blockCount,
-    (index) => index == 0 ? <int>{0} : Set<int>.from(allBlocks),
+    (index) => index == 0 ? <int>{0} : allBlocks,
     growable: false,
   );
 
@@ -458,11 +459,16 @@ _DominanceAnalysis _computeDominanceAnalysis(List<LualikeIrBasicBlock> blocks) {
       final block = blocks[blockIndex];
       final newDominators = <int>{blockIndex};
       if (block.predecessors.isNotEmpty) {
-        final intersection = Set<int>.from(allBlocks);
-        for (final predecessor in block.predecessors) {
-          intersection.retainAll(dominators[predecessor]);
+        final predecessors = block.predecessors;
+        if (predecessors.length == 1) {
+          newDominators.addAll(dominators[predecessors.first]);
+        } else {
+          final intersection = Set<int>.of(dominators[predecessors.first]);
+          for (var i = 1; i < predecessors.length; i++) {
+            intersection.retainAll(dominators[predecessors[i]]);
+          }
+          newDominators.addAll(intersection);
         }
-        newDominators.addAll(intersection);
       }
       if (!_setEquals(dominators[blockIndex], newDominators)) {
         dominators[blockIndex] = newDominators;
@@ -488,7 +494,10 @@ _DominanceAnalysis _computeDominanceAnalysis(List<LualikeIrBasicBlock> blocks) {
 
     var candidate = strictDominators.first;
     for (final dominator in strictDominators.skip(1)) {
-      if (dominators[dominator].length > dominators[candidate].length) {
+      final depth = dominators[dominator].length;
+      final bestDepth = dominators[candidate].length;
+      // Preserve block-index order for ties in unreachable regions.
+      if (depth > bestDepth || (depth == bestDepth && dominator < candidate)) {
         candidate = dominator;
       }
     }
