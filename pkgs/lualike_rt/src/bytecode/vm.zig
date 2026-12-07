@@ -3712,6 +3712,30 @@ test "Lua loaders reject fixed-buffer mode before reading files" {
     try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
 }
 
+test "file handles close at scope exit and tolerate earlier explicit close" {
+    const source =
+        \\local saved
+        \\do
+        \\  local f <close> = io.tmpfile()
+        \\  saved = f
+        \\  assert(string.find(tostring(f), "file (0x", 1, true))
+        \\end
+        \\do
+        \\  local f <close> = io.tmpfile()
+        \\  assert(f.close(f))
+        \\end
+        \\return io.type(saved) == "closed file" and tostring(saved) == "file (closed)"
+    ;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
 test "compiled calls expose their source lines in nested functions" {
     const source =
         \\local f = function()

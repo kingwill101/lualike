@@ -152,25 +152,63 @@ pub fn Library(comptime Core: type) type {
             return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r' or byte == 0x0b or byte == 0x0c;
         }
 
-        fn readNumber(ctx: *Context, stream: *anyopaque) !?Value {
-            var byte = c.fgetc(stream);
-            while (byte >= 0 and isSpace(@intCast(byte))) byte = c.fgetc(stream);
-            var buffer: std.ArrayList(u8) = .empty;
-            defer buffer.deinit(ctx.allocator);
-            while (byte >= 0) {
-                const character: u8 = @intCast(byte);
-                if (!(std.ascii.isDigit(character) or character == '.' or character == '-' or
-                    character == '+' or character == 'e' or character == 'E' or character == 'x' or
-                    character == 'X' or std.ascii.isHex(character)))
-                {
-                    _ = c.ungetc(byte, stream);
-                    break;
-                }
-                try buffer.append(ctx.allocator, character);
-                byte = c.fgetc(stream);
+        const NumberReader = struct {
+            stream: *anyopaque,
+            byte: c_int,
+            buffer: [200]u8 = undefined,
+            len: usize = 0,
+
+            fn consume(self: *@This()) error{TooLong}!void {
+                if (self.len == self.buffer.len) return error.TooLong;
+                self.buffer[self.len] = @intCast(self.byte);
+                self.len += 1;
+                self.byte = c.fgetc(self.stream);
             }
-            if (buffer.items.len == 0) return null;
-            const parsed = shared.parseNumber(buffer.items) catch return null;
+
+            fn matches(self: *@This(), chars: []const u8) bool {
+                return self.byte >= 0 and std.mem.indexOfScalar(u8, chars, @intCast(self.byte)) != null;
+            }
+
+            fn digits(self: *@This(), hex: bool) !void {
+                while (self.byte >= 0 and (if (hex) std.ascii.isHex(@intCast(self.byte)) else std.ascii.isDigit(@intCast(self.byte)))) try self.consume();
+            }
+
+            fn scan(self: *@This()) !void {
+                if (self.matches("+-")) try self.consume();
+                const start = self.len;
+                var hex = false;
+                if (self.matches("0")) {
+                    try self.consume();
+                    if (self.matches("xX")) {
+                        try self.consume();
+                        hex = true;
+                    }
+                }
+                const before_digits = self.len;
+                try self.digits(hex);
+                var has_digits = self.len > before_digits or (!hex and before_digits > start);
+                if (self.matches(".")) {
+                    try self.consume();
+                    const dot = self.len;
+                    try self.digits(hex);
+                    has_digits = has_digits or self.len > dot;
+                }
+                if (has_digits and self.matches(if (hex) "pP" else "eE")) {
+                    try self.consume();
+                    if (self.matches("+-")) try self.consume();
+                    try self.digits(false);
+                }
+            }
+        };
+
+        fn readNumber(stream: *anyopaque) !?Value {
+            var reader: NumberReader = .{ .stream = stream, .byte = c.fgetc(stream) };
+            while (reader.byte >= 0 and isSpace(@intCast(reader.byte))) reader.byte = c.fgetc(stream);
+            defer if (reader.byte >= 0) {
+                _ = c.ungetc(reader.byte, stream);
+            };
+            reader.scan() catch return null;
+            const parsed = shared.parseNumber(reader.buffer[0..reader.len]) catch return null;
             return switch (parsed) {
                 .integer => |n| .{ .integer = n },
                 .number => |n| .{ .number = n },
@@ -178,7 +216,12 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn readCount(ctx: *Context, stream: *anyopaque, count: usize) !?[]const u8 {
-            if (count == 0) return "";
+            if (count == 0) {
+                const byte = c.fgetc(stream);
+                if (byte < 0) return null;
+                _ = c.ungetc(byte, stream);
+                return "";
+            }
             const buffer = try ctx.allocator.alloc(u8, count);
             const received = c.fread(buffer.ptr, 1, count, stream);
             if (received == 0) return null;
@@ -204,7 +247,7 @@ pub fn Library(comptime Core: type) type {
                         if (std.mem.eql(u8, kind, "l")) break :blk if (try readLine(ctx, stream, false)) |line| .{ .string = line } else .nil;
                         if (std.mem.eql(u8, kind, "L")) break :blk if (try readLine(ctx, stream, true)) |line| .{ .string = line } else .nil;
                         if (std.mem.eql(u8, kind, "a")) break :blk .{ .string = try readAll(ctx, stream) };
-                        if (std.mem.eql(u8, kind, "n")) break :blk (try readNumber(ctx, stream)) orelse .nil;
+                        if (std.mem.eql(u8, kind, "n")) break :blk (try readNumber(stream)) orelse .nil;
                         return fail(ctx, "invalid format");
                     },
                     .integer, .number => blk: {
@@ -300,6 +343,18 @@ pub fn Library(comptime Core: type) type {
 
         fn methodClose(ctx: *Context, args: []const Value) anyerror![]const Value {
             return closeFile(ctx, try fileArg(ctx, args, 0, "close"));
+        }
+
+        fn scopeClose(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const file = try fileArg(ctx, args, 0, "__close");
+            if (!file.closed) _ = file.close();
+            return ctx.output.items;
+        }
+
+        fn fileString(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const file = try fileArg(ctx, args, 0, "__tostring");
+            const result = if (file.closed) "file (closed)" else try std.fmt.allocPrint(ctx.allocator, "file (0x{x})", .{@intFromPtr(try streamOf(ctx, file))});
+            return one(ctx, .{ .string = result });
         }
 
         fn closeFile(ctx: *Context, userdata: *Userdata) anyerror![]const Value {
@@ -422,6 +477,8 @@ pub fn Library(comptime Core: type) type {
             const meta = try env.newTable();
             try meta.set(.{ .string = "__index" }, .{ .table = methods });
             try meta.set(.{ .string = "__name" }, .{ .string = "FILE*" });
+            try meta.set(.{ .string = "__close" }, .{ .native = scopeClose });
+            try meta.set(.{ .string = "__tostring" }, .{ .native = fileString });
             env.file_metatable = meta;
             const stdin = try env.newFileUserdata(std.Io.File.stdin());
             const stdout = try env.newFileUserdata(std.Io.File.stdout());
@@ -504,4 +561,21 @@ test "writes return the actual stream and seek uses its buffered position" {
     try std.testing.expectEqual(@as(i64, 0), (try Io.seek(&ctx, &.{ file, .{ .string = "set" } }))[0].integer);
     results.clearRetainingCapacity();
     try std.testing.expectEqualStrings("aZc", (try Io.read(&ctx, &.{ file, .{ .string = "a" } }))[0].string);
+}
+
+test "numeric reads preserve delimiters, bound tokens and probe EOF" {
+    const Io = Library(@import("../vm.zig"));
+    const stream = c.tmpfile() orelse return error.TemporaryFileUnavailable;
+    defer _ = c.fclose(stream);
+    const input = "0xABCp-3e.+" ++ "1" ** 201;
+    try std.testing.expectEqual(input.len, c.fwrite(input.ptr, 1, input.len, stream));
+    var position: i64 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.lualike_file_seek(stream, 0, 0, &position));
+    try std.testing.expectEqual(@as(f64, 0xABCp-3), (try Io.readNumber(stream)).?.number);
+    try std.testing.expectEqual(@as(c_int, 'e'), c.fgetc(stream));
+    try std.testing.expect((try Io.readNumber(stream)) == null);
+    try std.testing.expectEqual(@as(c_int, '+'), c.fgetc(stream));
+    try std.testing.expect((try Io.readNumber(stream)) == null);
+    try std.testing.expectEqual(@as(c_int, '1'), c.fgetc(stream));
+    try std.testing.expect((try Io.readNumber(stream)) == null);
 }
