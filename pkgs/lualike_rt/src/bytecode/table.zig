@@ -33,6 +33,7 @@ pub fn Table(comptime Value: type) type {
         // retained pointer keys are opaque here, not GC roots.
         removed: std.HashMapUnmanaged(Value, usize, KeyContext, 80) = .empty,
         removed_bytes: usize = 0,
+        deletions_since_rehash: u32 = 0,
         reserved_slots: usize = 0,
         const entry_cost = 2 * @sizeOf(Value);
         const removed_cost = @sizeOf(Value) + @sizeOf(usize);
@@ -212,6 +213,7 @@ pub fn Table(comptime Value: type) type {
                 const cursor = @intFromPtr(entry.key_ptr);
                 try self.prepareRemovals(1);
                 const old = self.entries.fetchRemove(key).?;
+                self.deletions_since_rehash +|= 1;
                 self.removed.putAssumeCapacity(old.key, cursor);
                 self.removed_bytes += removed_cost + self.chargedStringSize(old.key);
                 self.budget.* += entry_cost - removed_cost + self.chargedStringSize(old.value);
@@ -240,6 +242,13 @@ pub fn Table(comptime Value: type) type {
                 // Lua does not promise traversal stability when new keys are
                 // added. Discard cursors before a future entries relocation.
                 self.clearRemoved();
+                // Repeated insertion and deletion of fresh keys can fill the
+                // probe sequence with tombstones. Rebuild only after a new key
+                // has committed, when deleted-key cursor addresses expire.
+                if (self.deletions_since_rehash >= self.entries.capacity() / 2) {
+                    self.entries.rehash(KeyContext{});
+                    self.deletions_since_rehash = 0;
+                }
                 self.budget.* -= cost;
                 if (prepaid) self.reserved_slots -= 1;
             }
@@ -334,6 +343,24 @@ test "failed insertion preserves table credits and removed-key cursors" {
     try std.testing.expectEqualDeep(value, table.get(key));
     try std.testing.expectEqual(slots - 1, table.reserved_slots);
     try std.testing.expectError(error.InvalidNextKey, table.next(old));
+}
+
+test "table churn preserves live entries and deleted-key iteration" {
+    const V = @import("vm.zig").Constant;
+    var budget: usize = 4096;
+    var table: Table(V) = .{ .allocator = std.testing.allocator, .budget = &budget };
+    defer table.deinit();
+    const keep: V = .{ .string = "live" };
+    try table.set(keep, .{ .integer = 42 });
+    for (0..256) |i| {
+        const key: V = .{ .integer = @intCast(i) };
+        try table.set(key, keep);
+        try table.set(key, .nil);
+        _ = try table.next(key);
+        try std.testing.expectEqualDeep(V{ .integer = 42 }, table.get(keep));
+    }
+    try std.testing.expectEqualDeep(keep, (try table.next(.nil)).?.key);
+    try std.testing.expect((try table.next(keep)) == null);
 }
 
 test "module registration publishes both bindings together and returns unused slot credits" {
