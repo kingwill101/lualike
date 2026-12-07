@@ -276,7 +276,6 @@ pub fn Library(comptime Core: type) type {
             const strings = try ctx.environment.strings();
             const checkpoint = strings.checkpoint();
             Core.ownLiterals(ctx.environment, prototype.*) catch |err| {
-                strings.rollback(checkpoint);
                 return .{ .failure = try ctx.allocator.dupe(u8, @errorName(err)) };
             };
             ctx.environment.retainPrototype(&arena, prototype) catch |err| {

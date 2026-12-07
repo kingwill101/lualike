@@ -6,7 +6,6 @@ const jumpTarget = opcodes.jumpTarget;
 pub const Opcode = opcodes.Opcode;
 pub const parse = @import("reader.zig").parse;
 pub const deinit = @import("reader.zig").deinit;
-const validateTree = @import("validation.zig").validateTree;
 pub const resolveCallName = @import("call_names.zig").resolveCallName;
 const registerName = @import("call_names.zig").registerName;
 const numeric_for = @import("numeric_for.zig");
@@ -655,60 +654,13 @@ const PendingOp = @import("frame.zig").PendingOp;
 pub const Closure = @import("closure.zig").Closure;
 pub const Upvalue = @import("closure.zig").Upvalue;
 
-pub const UpvalueDescriptor = struct { in_stack: bool, index: u8, kind: u8 };
-
-pub const LocalVariable = struct {
-    name: []const u8,
-    start_pc: usize,
-    end_pc: usize,
-    // Imported Lua chunks use implicit active-local order. The native compiler
-    // can describe sparse register layouts directly without inventing locals.
-    register: ?usize = null,
-};
-pub const Prototype = struct {
-    source_name: ?[]const u8 = null,
-    code: []u32,
-    constants: []Constant,
-    max_stack: usize,
-    parameter_count: usize,
-    flags: u8,
-    upvalue_count: usize,
-    child_count: usize,
-    upvalues: []UpvalueDescriptor = &.{},
-    children: []Prototype = &.{},
-    local_variables: []LocalVariable = &.{},
-    upvalue_names: []?[]const u8 = &.{},
-    /// Absolute source line per instruction, reconstructed from the chunk's
-    /// delta/absolute debug info. Empty when the chunk carried no debug info.
-    lines: []i32 = &.{},
-    line_defined: i32 = 0,
-    last_line_defined: i32 = 0,
-};
-
-/// Promote literals in a freshly parsed/compiled, mutable prototype tree.
-/// Its code arena may later be released; runtime string storage is independent.
-pub fn ownLiterals(environment: *Environment, prototype: Prototype) anyerror!void {
-    const Key = struct { address: usize, length: usize };
-    var seen: std.AutoHashMapUnmanaged(Key, Constant) = .empty;
-    defer seen.deinit(environment.allocator);
-    const Walker = struct {
-        fn run(env: *Environment, proto: Prototype, cache: *@TypeOf(seen)) anyerror!void {
-            for (proto.constants) |*value| {
-                if (value.* != .string) continue;
-                const key: Key = .{ .address = @intFromPtr(value.string.ptr), .length = value.string.len };
-                if (cache.get(key)) |owned| {
-                    value.* = owned;
-                } else {
-                    const owned = try env.ownValue(value.*);
-                    try cache.put(env.allocator, key, owned);
-                    value.* = owned;
-                }
-            }
-            for (proto.children) |child| try run(env, child, cache);
-        }
-    };
-    try Walker.run(environment, prototype, &seen);
-}
+const prototype_module = @import("prototype.zig");
+pub const UpvalueDescriptor = prototype_module.UpvalueDescriptor;
+pub const LocalVariable = prototype_module.LocalVariable;
+pub const Prototype = prototype_module.Prototype;
+pub const PreparedPrototype = prototype_module.PreparedPrototype;
+pub const prepare = prototype_module.prepare;
+pub const ownLiterals = prototype_module.ownLiterals;
 
 /// Executes the supported register subset. Unsupported opcodes fail closed.
 pub fn execute(allocator: std.mem.Allocator, proto: Prototype) !?Constant {
@@ -719,15 +671,6 @@ pub fn execute(allocator: std.mem.Allocator, proto: Prototype) !?Constant {
 /// Globals use a separate, explicitly owned environment, never process globals.
 pub fn executeWithEnvironment(allocator: std.mem.Allocator, root_proto: Prototype, environment: ?*Environment) !?Constant {
     return executePrepared(allocator, try prepare(allocator, root_proto), environment);
-}
-
-/// Validation is separate from session ownership transfer. The prototype tree
-/// and its backing code must not be mutated while this prepared view is used.
-pub const PreparedPrototype = struct { root: Prototype };
-
-pub fn prepare(allocator: std.mem.Allocator, root: Prototype) !PreparedPrototype {
-    try validateTree(allocator, root, 0);
-    return .{ .root = root };
 }
 
 pub fn openLibraries(environment: *Environment) !void {

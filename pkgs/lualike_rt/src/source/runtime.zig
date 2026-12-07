@@ -2437,7 +2437,6 @@ fn executeSessionBytecode(handle: *anyopaque, bytes: [*]const u8, len: usize, re
     };
     const checkpoint = strings.checkpoint();
     bytecode.ownLiterals(&session.bytecode_globals, proto) catch |err| {
-        strings.rollback(checkpoint);
         session.setError(@errorName(err));
         return 1;
     };
