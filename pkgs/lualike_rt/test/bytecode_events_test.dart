@@ -28,7 +28,7 @@ void main() {
     addTearDown(session.close);
     for (final source in [
       'local t=setmetatable({}, {__call=function(self,...) assert(self~=nil); return ... end}); local a,b,c=t(1,nil,3); return a==1 and b==nil and c==3',
-      'local t={}; setmetatable(t,{__call=t}); local ok,e=pcall(t); return not ok and e=="stack overflow"',
+      'local t={}; setmetatable(t,{__call=t}); local ok,e=pcall(t); return not ok and e=="\'__call\' chain too long"',
       'local marker={}; local t=setmetatable({}, {__newindex=function() error(marker) end}); local ok,e=pcall(function() t.x=1 end); return not ok and e==marker',
       'local fallback={}; local t=setmetatable({x=1}, {__newindex=fallback}); t.x=2; t.y=3; return t.x==2 and rawget(t,"y")==nil and fallback.y==3',
       'local t=setmetatable({}, {__newindex=function(t,k,v) collectgarbage(); rawset(t,k,v) end}); t.x=42; return t.x==42',

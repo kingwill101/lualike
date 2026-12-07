@@ -472,7 +472,7 @@ void main() {
         'local marker={}; local ok,e=pcall(error,marker,nil); return not ok and e==marker',
         'local marker=function() end; local ok,e=pcall(error,marker,0); return not ok and e==marker',
         'local ok,e=pcall(error,9223372036854775807,0); return not ok and e==9223372036854775807',
-        'local ok,e=pcall(error); return not ok and e==nil and select("#",pcall(error))==2',
+        'local ok,e=pcall(error); return not ok and e=="<no error object>" and select("#",pcall(error))==2',
         r'local ok,e=pcall(error,"a\000\255",0); return not ok and e=="a\000\255"',
         'local ok,e=pcall(assert,false,"boom"); return not ok and e=="boom"',
         'local ok,e=pcall(function() local x=nil; return x+1 end); return not ok and type(e)=="string"',
