@@ -81,11 +81,23 @@ test "reachable closure retains its closed capture" {
     const cell = try env.newCell();
     cell.closed = .{ .table = target };
     closure.upvalues[0] = cell;
-    const roots = [_]vm.Constant{.{ .function = closure }};
-    try env.collect(&roots, &.{});
-    try std.testing.expectEqual(@as(usize, 1), env.tables.items.len);
+    const sibling = try env.newFunction(&proto);
+    const other_cell = try env.newCell();
+    other_cell.closed = .{ .table = try env.newTable() };
+    sibling.upvalues[0] = other_cell;
+
+    const first: vm.Constant = .{ .function = closure };
+    const second: vm.Constant = .{ .function = sibling };
+    try env.collect(&.{ first, first, second, second, first }, &.{});
+    try std.testing.expectEqual(@as(usize, 2), env.tables.items.len);
+    try std.testing.expectEqual(@as(usize, 2), env.functions.items.len);
+    try std.testing.expectEqual(@as(usize, 2), env.cells.items.len);
+
+    // The next collection must trace the surviving closure again.
+    try env.collect(&.{ first, first }, &.{});
     try std.testing.expectEqual(@as(usize, 1), env.functions.items.len);
-    try std.testing.expectEqual(@as(usize, 1), env.cells.items.len);
+    try std.testing.expectEqual(target, env.tables.items[0]);
+    try std.testing.expectEqual(cell, env.cells.items[0]);
 }
 
 test "weak values are not retained by primitive keys" {

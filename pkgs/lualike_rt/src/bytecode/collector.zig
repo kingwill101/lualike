@@ -27,6 +27,9 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
         const Task = union(enum) { value: Value, cell: *Cell, prototype: PrototypePtr };
         allocator: std.mem.Allocator,
         functions: std.AutoHashMap(*Function, void),
+        // Adjacent recursive frames often hold the same closure in both the
+        // function slot and a register. Marks are monotonic within this trace.
+        last_function: ?*Function = null,
         cells: std.AutoHashMap(*Cell, void),
         tables: std.AutoHashMap(*Table, void),
         userdatas: std.AutoHashMap(*Userdata, void),
@@ -64,17 +67,28 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
             self.prototypes.deinit();
         }
         /// Marks a value and queues any heap object it references.
-        pub fn value(self: *Self, item: Value) !void {
+        pub inline fn value(self: *Self, item: Value) !void {
+            switch (item) {
+                .function => |ptr| if (self.last_function == ptr) return,
+                .string => if (!self.trace_strings) return,
+                .table, .userdata, .thread => {},
+                else => return,
+            }
+            try self.markValue(item);
+            if (item == .function) self.last_function = item.function;
+        }
+
+        fn markValue(self: *Self, item: Value) !void {
             const known = switch (item) {
                 .string => |bytes| {
-                    if (self.trace_strings) try self.live_strings.put(@intFromPtr(bytes.ptr), {});
+                    try self.live_strings.put(@intFromPtr(bytes.ptr), {});
                     return;
                 },
                 .table => |ptr| (try self.tables.getOrPut(ptr)).found_existing,
                 .function => |ptr| (try self.functions.getOrPut(ptr)).found_existing,
                 .userdata => |ptr| (try self.userdatas.getOrPut(ptr)).found_existing,
                 .thread => |ptr| (try self.threads.getOrPut(ptr)).found_existing,
-                else => return,
+                else => unreachable,
             };
             if (!known) try self.pending.append(self.allocator, .{ .value = item });
         }
