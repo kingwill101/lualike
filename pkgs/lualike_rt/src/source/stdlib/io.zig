@@ -1,13 +1,19 @@
 const std = @import("std");
 const platform = @import("../../bytecode/stdlib/platform_io.zig");
 
+const Input = @import("file_input.zig");
+const Stream = union(enum) {
+    input: *Input,
+    stdio: *anyopaque,
+};
+
 pub const Files = struct {
-    streams: std.AutoHashMapUnmanaged(u32, *anyopaque) = .empty,
+    streams: std.AutoHashMapUnmanaged(u32, Stream) = .empty,
     next: u32 = 3,
 };
 
-fn streamForHandle(context: ?*Files, id: u32) ?*anyopaque {
-    if (id <= 2) return platform.standardStream(@intCast(id));
+fn streamForHandle(context: ?*Files, id: u32) ?Stream {
+    if (id <= 2) return .{ .stdio = platform.standardStream(@intCast(id)) orelse return null };
     const files = context orelse return null;
     return files.streams.get(id);
 }
@@ -15,8 +21,8 @@ fn streamForHandle(context: ?*Files, id: u32) ?*anyopaque {
 test "source standard handles reuse the process stream" {
     for (0..3) |fd| {
         const stream = platform.standardStream(@intCast(fd)) orelse return error.MissingStandardStream;
-        try std.testing.expectEqual(stream, streamForHandle(null, @intCast(fd)).?);
-        try std.testing.expectEqual(stream, streamForHandle(null, @intCast(fd)).?);
+        try std.testing.expectEqual(stream, streamForHandle(null, @intCast(fd)).?.stdio);
+        try std.testing.expectEqual(stream, streamForHandle(null, @intCast(fd)).?.stdio);
     }
 }
 
@@ -30,10 +36,18 @@ pub fn Library(comptime Core: type) type {
             return @intFromFloat(number);
         }
 
+        fn closeStream(stream: Stream) bool {
+            switch (stream) {
+                .input => |input| input.close(Core.Alloc),
+                .stdio => |file| return c_fclose(file) == 0,
+            }
+            return true;
+        }
+
         pub fn deinit(state: *State) void {
             const files = state.io_context orelse return;
             var streams = files.streams.valueIterator();
-            while (streams.next()) |stream| _ = c_fclose(stream.*);
+            while (streams.next()) |stream| _ = closeStream(stream.*);
             files.streams.deinit(Core.Alloc);
             Core.Alloc.destroy(files);
             state.io_context = null;
@@ -57,8 +71,8 @@ pub fn Library(comptime Core: type) type {
             };
             if (files.next == std.math.maxInt(u32)) return null;
             files.streams.ensureUnusedCapacity(Core.Alloc, 1) catch return null;
-            const stream = switch (platform.openPath(Core.Alloc, path, mode) catch return null) {
-                .stream => |stream| stream,
+            const stream: Stream = if (std.mem.eql(u8, mode, "r")) .{ .input = Input.open(Core.Alloc, path) catch return null } else switch (platform.openPath(Core.Alloc, path, mode) catch return null) {
+                .stream => |stream| .{ .stdio = stream },
                 .errno => return null,
             };
             const id = files.next;
@@ -95,14 +109,17 @@ pub fn Library(comptime Core: type) type {
                 const entry = files.streams.fetchRemove(h) orelse return nilResult(r, nr);
                 if (state.default_input == h) state.default_input = 0;
                 if (state.default_output == h) state.default_output = 1;
-                if (c_fclose(entry.value) != 0) return nilResult(r, nr);
+                if (!closeStream(entry.value)) return nilResult(r, nr);
             }
             Core.lualike_pushboolean(&r[0], true);
             nr.* = 1;
         }
         pub fn stdIoRead(state: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             const h = streamForHandle(state.io_context, if (n >= 1 and args[0].type == .number) handle(args[0].payload.n) orelse return nilResult(r, nr) else state.default_input) orelse return nilResult(r, nr);
-            const line = platform.readLine(Core.Alloc, h, false) catch return nilResult(r, nr);
+            const line = switch (h) {
+                .input => |input| input.readLine(Core.Alloc),
+                .stdio => |stream| platform.readLine(Core.Alloc, stream, false),
+            } catch return nilResult(r, nr);
             if (line) |bytes| {
                 defer Core.Alloc.free(bytes);
                 if (bytes.len > std.math.maxInt(i32)) return nilResult(r, nr);
@@ -112,10 +129,16 @@ pub fn Library(comptime Core: type) type {
         }
         pub fn stdIoWrite(state: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             var arg_start: usize = 0;
-            const h = streamForHandle(state.io_context, if (n >= 1 and args[0].type == .number) blk: {
+            const dest = streamForHandle(state.io_context, if (n >= 1 and args[0].type == .number) blk: {
                 arg_start = 1;
                 break :blk handle(args[0].payload.n) orelse return nilResult(r, nr);
             } else state.default_output) orelse return nilResult(r, nr);
+            if (dest == .input) {
+                Core.lualike_pushnumber(&r[0], 0);
+                nr.* = 1;
+                return;
+            }
+            const h = dest.stdio;
             var written: usize = 0;
             for (arg_start..@as(usize, @intCast(n))) |i| {
                 if (args[i].type == .string) {
@@ -131,7 +154,7 @@ pub fn Library(comptime Core: type) type {
         }
         pub fn stdIoFlush(state: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             const h = streamForHandle(state.io_context, if (n >= 1 and args[0].type == .number) handle(args[0].payload.n) orelse return nilResult(r, nr) else state.default_output) orelse return nilResult(r, nr);
-            if (c_fflush(h) != 0) return nilResult(r, nr);
+            if (h == .stdio and c_fflush(h.stdio) != 0) return nilResult(r, nr);
             Core.lualike_pushboolean(&r[0], true);
             nr.* = 1;
         }
