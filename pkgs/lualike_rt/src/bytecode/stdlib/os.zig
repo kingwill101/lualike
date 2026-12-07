@@ -8,6 +8,7 @@ const c = struct {
     extern fn time(timer: ?*std.c.time_t) std.c.time_t;
     extern fn localtime(timer: *const std.c.time_t) ?*Tm;
     extern fn gmtime(timer: *const std.c.time_t) ?*Tm;
+    extern fn strftime(out: [*]u8, size: usize, spec: [*:0]const u8, tm: *const Tm) usize;
     extern fn lualike_mktime(tm: *Tm) std.c.time_t;
     extern fn system(command: [*:0]const u8) c_int;
     extern fn remove(path: [*:0]const u8) c_int;
@@ -84,26 +85,29 @@ pub fn Library(comptime Core: type) type {
             if (args[0] != .table) return fail(ctx, "bad argument #1 to 'time' (table expected)");
             const table = args[0].table;
             const field = struct {
-                fn get(t: *Core.Table, name: []const u8, default: ?c_int, offset: i64) !c_int {
+                fn get(context: *Context, t: *Core.Table, name: []const u8, default: ?c_int, offset: i64) !c_int {
                     const value = t.get(.{ .string = name });
-                    const n: i64 = switch (value) {
-                        .integer => |i| i,
-                        .number => |f| try @import("../../shared/base_operations.zig").integerFromFloat(f),
-                        .nil => return default orelse error.MissingDateField,
-                        else => return error.InvalidDateField,
+                    if (value == .nil) return default orelse fail(context, try std.fmt.allocPrint(context.allocator, "field '{s}' missing in date table", .{name}));
+                    const nums = @import("../../shared/base_operations.zig");
+                    const n: ?i64 = switch (value) {
+                        .integer => |v| v,
+                        .number => |v| nums.integerFromFloat(v) catch null,
+                        .string => |v| nums.integerFromString(v) catch null,
+                        else => null,
                     };
-                    return std.math.cast(c_int, std.math.sub(i64, n, offset) catch return error.InvalidDateField) orelse error.InvalidDateField;
+                    const number = n orelse return fail(context, try std.fmt.allocPrint(context.allocator, "field '{s}' is not an integer", .{name}));
+                    return std.math.cast(c_int, @as(i128, number) - offset) orelse fail(context, try std.fmt.allocPrint(context.allocator, "field '{s}' is out-of-bound", .{name}));
                 }
             };
             const dst = table.get(.{ .string = "isdst" });
             var tm: Tm = .{
-                .year = try field.get(table, "year", null, 1900),
-                .mon = try field.get(table, "month", 0, 1),
-                .mday = try field.get(table, "day", 1, 0),
-                .hour = try field.get(table, "hour", 12, 0),
-                .min = try field.get(table, "min", 0, 0),
-                .sec = try field.get(table, "sec", 0, 0),
-                .isdst = if (dst == .boolean) @intFromBool(dst.boolean) else try field.get(table, "isdst", -1, 0),
+                .year = try field.get(ctx, table, "year", null, 1900),
+                .mon = try field.get(ctx, table, "month", null, 1),
+                .mday = try field.get(ctx, table, "day", null, 0),
+                .hour = try field.get(ctx, table, "hour", 12, 0),
+                .min = try field.get(ctx, table, "min", 0, 0),
+                .sec = try field.get(ctx, table, "sec", 0, 0),
+                .isdst = if (dst == .nil) -1 else @intFromBool(Core.truthy(dst)),
             };
             const stamp = c.lualike_mktime(&tm);
             if (stamp == -1) return fail(ctx, "time result cannot be represented");
@@ -126,117 +130,34 @@ pub fn Library(comptime Core: type) type {
             return one(ctx, .{ .number = @floatFromInt(@as(i128, first) - second) });
         }
 
-        const weekdays = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
-        const months = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
-
-        fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
-            // Howard Hinnant's civil-from-days inverse.
-            const y = year - @as(i64, if (month <= 2) 1 else 0);
-            const era = @divFloor(y, 400);
-            const yoe = y - era * 400;
-            const adjusted_month = month + @as(i64, if (month > 2) -3 else 9);
-            const doy = @divFloor(153 * adjusted_month + 2, 5) + day - 1;
-            const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-            return era * 146097 + doe - 719468;
-        }
-
-        fn secondsOf(tm: Tm) i64 {
-            return daysFromCivil(@as(i64, tm.year) + 1900, @as(i64, tm.mon) + 1, tm.mday) * 86400 +
-                @as(i64, tm.hour) * 3600 + @as(i64, tm.min) * 60 + tm.sec;
-        }
-
-        fn utcOffset(tm: Tm, stamp: i64) i64 {
-            var utc: std.c.time_t = @intCast(stamp);
-            const utc_tm = c.gmtime(&utc) orelse return 0;
-            return secondsOf(tm) - secondsOf(utc_tm.*);
-        }
-
-        fn appendNumber(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, value: i64, width: usize, space: bool) !void {
-            var digits: [32]u8 = undefined;
-            const digits_text = try std.fmt.bufPrint(&digits, "{d}", .{value});
-            if (digits_text.len < width) {
-                const pad: u8 = if (space) ' ' else '0';
-                try buffer.appendNTimes(allocator, pad, width - digits_text.len);
-            }
-            try buffer.appendSlice(allocator, digits_text);
-        }
-
-        fn format(ctx: *Context, format_string: []const u8, tm: Tm, stamp: i64, utc: bool) ![]const u8 {
+        fn format(ctx: *Context, format_string: []const u8, tm: *const Tm) ![]const u8 {
             var buffer: std.ArrayList(u8) = .empty;
             errdefer buffer.deinit(ctx.allocator);
-            const allocator = ctx.allocator;
-            const year: i64 = @as(i64, tm.year) + 1900;
-            const month: i64 = @as(i64, tm.mon) + 1;
-            const hour12 = if (@mod(tm.hour, 12) == 0) 12 else @mod(tm.hour, 12);
-            var index: usize = 0;
-            while (index < format_string.len) : (index += 1) {
-                if (format_string[index] != '%' or index + 1 >= format_string.len) {
-                    try buffer.append(allocator, format_string[index]);
-                    continue;
-                }
-                index += 1;
-                const spec = format_string[index];
-                switch (spec) {
-                    '%' => try buffer.append(allocator, '%'),
-                    'a' => try buffer.appendSlice(allocator, weekdays[@intCast(tm.wday)][0..3]),
-                    'A' => try buffer.appendSlice(allocator, weekdays[@intCast(tm.wday)]),
-                    'b', 'h' => try buffer.appendSlice(allocator, months[@intCast(tm.mon)][0..3]),
-                    'B' => try buffer.appendSlice(allocator, months[@intCast(tm.mon)]),
-                    'c' => {
-                        try buffer.appendSlice(allocator, weekdays[@intCast(tm.wday)][0..3]);
-                        try buffer.append(allocator, ' ');
-                        try buffer.appendSlice(allocator, months[@intCast(tm.mon)][0..3]);
-                        try buffer.append(allocator, ' ');
-                        try appendNumber(&buffer, allocator, tm.mday, 2, true);
-                        try buffer.append(allocator, ' ');
-                        try appendNumber(&buffer, allocator, tm.hour, 2, false);
-                        try buffer.append(allocator, ':');
-                        try appendNumber(&buffer, allocator, tm.min, 2, false);
-                        try buffer.append(allocator, ':');
-                        try appendNumber(&buffer, allocator, tm.sec, 2, false);
-                        try buffer.append(allocator, ' ');
-                        try appendNumber(&buffer, allocator, year, 4, false);
-                    },
-                    'C' => try appendNumber(&buffer, allocator, @divTrunc(year, 100), 2, false),
-                    'd' => try appendNumber(&buffer, allocator, tm.mday, 2, false),
-                    'D' => try buffer.appendSlice(allocator, try std.fmt.allocPrint(allocator, "{d:0>2}/{d:0>2}/{d:0>2}", .{ month, tm.mday, @mod(year, 100) })),
-                    'e' => try appendNumber(&buffer, allocator, tm.mday, 2, true),
-                    'F' => try buffer.appendSlice(allocator, try std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}", .{ year, month, tm.mday })),
-                    'H' => try appendNumber(&buffer, allocator, tm.hour, 2, false),
-                    'I' => try appendNumber(&buffer, allocator, hour12, 2, false),
-                    'j' => try appendNumber(&buffer, allocator, @as(i64, tm.yday) + 1, 3, false),
-                    'm' => try appendNumber(&buffer, allocator, month, 2, false),
-                    'M' => try appendNumber(&buffer, allocator, tm.min, 2, false),
-                    'n' => try buffer.append(allocator, '\n'),
-                    'p' => try buffer.appendSlice(allocator, if (tm.hour < 12) "AM" else "PM"),
-                    'r' => try buffer.appendSlice(allocator, try std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}:{d:0>2} {s}", .{ hour12, tm.min, tm.sec, if (tm.hour < 12) "AM" else "PM" })),
-                    'R' => try buffer.appendSlice(allocator, try std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}", .{ tm.hour, tm.min })),
-                    'S' => try appendNumber(&buffer, allocator, tm.sec, 2, false),
-                    't' => try buffer.append(allocator, '\t'),
-                    'T', 'X' => try buffer.appendSlice(allocator, try std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}:{d:0>2}", .{ tm.hour, tm.min, tm.sec })),
-                    'u' => try appendNumber(&buffer, allocator, if (tm.wday == 0) 7 else tm.wday, 1, false),
-                    'w' => try appendNumber(&buffer, allocator, tm.wday, 1, false),
-                    'x' => try buffer.appendSlice(allocator, try std.fmt.allocPrint(allocator, "{d:0>2}/{d:0>2}/{d:0>2}", .{ month, tm.mday, @mod(year, 100) })),
-                    'y' => try appendNumber(&buffer, allocator, @mod(year, 100), 2, false),
-                    'Y' => try appendNumber(&buffer, allocator, year, 4, false),
-                    'z' => {
-                        const offset = if (utc) 0 else utcOffset(tm, stamp);
-                        const sign: u8 = if (offset < 0) '-' else '+';
-                        const magnitude: i64 = @intCast(@abs(offset));
-                        try buffer.append(allocator, sign);
-                        try appendNumber(&buffer, allocator, @divTrunc(magnitude, 3600), 2, false);
-                        try appendNumber(&buffer, allocator, @divTrunc(@mod(magnitude, 3600), 60), 2, false);
-                    },
-                    'Z' => if (utc) try buffer.appendSlice(allocator, "UTC"),
-                    else => {
-                        // Keep unknown specifiers visible instead of silently
-                        // dropping them.
-                        try buffer.append(allocator, '%');
-                        try buffer.append(allocator, spec);
-                    },
-                }
+            var i: usize = 0;
+            while (i < format_string.len) {
+                const start = i;
+                while (i < format_string.len and format_string[i] != '%') i += 1;
+                try buffer.appendSlice(ctx.allocator, format_string[start..i]);
+                if (i == format_string.len) break;
+                const percent = i;
+                i += 1;
+                const allowed: []const u8 = if (i < format_string.len and format_string[i] == 'E') blk: {
+                    i += 1;
+                    break :blk "CXYcxy";
+                } else if (i < format_string.len and format_string[i] == 'O') blk: {
+                    i += 1;
+                    break :blk "HIMSUVWdemuwy";
+                } else "%ABCDFGHIMRSTUVWXYZabcdeghjmnprtuwxyz";
+                if (i == format_string.len or std.mem.indexOfScalar(u8, allowed, format_string[i]) == null)
+                    return fail(ctx, "invalid conversion specifier in date format");
+                i += 1;
+                var spec: [4]u8 = @splat(0);
+                @memcpy(spec[0 .. i - percent], format_string[percent..i]);
+                var out: [250]u8 = undefined;
+                const len = c.strftime(&out, out.len, @ptrCast(&spec), tm);
+                try buffer.appendSlice(ctx.allocator, out[0..len]);
             }
-            return try buffer.toOwnedSlice(allocator);
+            return buffer.toOwnedSlice(ctx.allocator);
         }
 
         fn date(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -265,7 +186,7 @@ pub fn Library(comptime Core: type) type {
                 try table.set(.{ .string = "isdst" }, .{ .boolean = tm.isdst > 0 });
                 return one(ctx, .{ .table = table });
             }
-            return one(ctx, .{ .string = try format(ctx, spec, tm.*, stamp, utc) });
+            return one(ctx, .{ .string = try format(ctx, spec, tm) });
         }
 
         fn getenv(ctx: *Context, args: []const Value) anyerror![]const Value {

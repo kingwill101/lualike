@@ -3770,6 +3770,26 @@ test "load accepts reader fragments and returns reader failures to Lua" {
     try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
 }
 
+test "OS date conversions validate modifiers and time fields" {
+    const source =
+        \\assert(os.date("!%Y\0%m%d", 0) == "1970\x000101")
+        \\assert(not pcall(os.date, "%Ea") and not pcall(os.date, "%"))
+        \\local ok, msg = pcall(os.time, {year=2020, month=1})
+        \\assert(not ok and string.find(msg, "field 'day' missing", 1, true))
+        \\local valid, err = pcall(os.time, {year=-2147483648, month=1, day=1})
+        \\assert(not valid and string.find(err, "field 'year' is out-of-bound", 1, true))
+        \\return os.time({year="2000", month=1, day=2}) == os.time({year=2000, month=1, day=2})
+    ;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
 test "compiled calls expose their source lines in nested functions" {
     const source =
         \\local f = function()
