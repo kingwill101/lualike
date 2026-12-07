@@ -68,7 +68,8 @@ pub fn Library(comptime Core: type) type {
             path: []const u8,
             sep: []const u8,
             rep: []const u8,
-        ) !struct { found: ?[]const u8, tried: []const u8, virtual_contents: ?[]const u8 } {
+            comptime read_contents: bool,
+        ) !struct { found: ?[]const u8, tried: []const u8, contents: ?[]const u8 } {
             const allocator = ctx.allocator;
             const replaced = if (sep.len == 0)
                 try allocator.dupe(u8, name)
@@ -77,43 +78,45 @@ pub fn Library(comptime Core: type) type {
             var tried: std.ArrayList(u8) = .empty;
             errdefer tried.deinit(allocator);
             var found: ?[]const u8 = null;
-            var virtual_contents: ?[]const u8 = null;
+            var contents: ?[]const u8 = null;
             var templates = std.mem.splitScalar(u8, path, ';');
             while (templates.next()) |template| {
                 const filename = try std.mem.replaceOwned(u8, allocator, template, "?", replaced);
                 if (try ctx.environment.readHostFile(allocator, filename, Core.max_chunk_bytes)) |bytes| {
-                    virtual_contents = bytes;
+                    contents = bytes;
                     found = filename;
                     break;
                 }
-                if (!ctx.environment.provides(.module_file) and files.exists(allocator, filename)) {
-                    found = filename;
-                    break;
+                if (!ctx.environment.provides(.module_file)) {
+                    if (read_contents) {
+                        contents = files.readFile(allocator, filename, Core.max_chunk_bytes) catch |err| {
+                            return .{ .found = null, .contents = null, .tried = try std.fmt.allocPrint(
+                                allocator,
+                                "error loading module '{s}' from file '{s}': {s}",
+                                .{ name, filename, @errorName(err) },
+                            ) };
+                        };
+                    }
+                    if (if (read_contents) contents != null else files.exists(allocator, filename)) {
+                        found = filename;
+                        break;
+                    }
                 }
                 if (tried.items.len > 0) try tried.appendSlice(allocator, "\n\t");
                 try tried.appendSlice(allocator, "no file '");
                 try tried.appendSlice(allocator, filename);
                 try tried.appendSlice(allocator, "'");
             }
-            return .{ .found = found, .virtual_contents = virtual_contents, .tried = try tried.toOwnedSlice(allocator) };
+            return .{ .found = found, .contents = contents, .tried = try tried.toOwnedSlice(allocator) };
         }
 
         fn luaSearch(ctx: *Context, name: []const u8) !Outcome {
             const package = try packageTable(ctx);
             const path = package.get(.{ .string = "path" });
             if (path != .string) return .{ .missing = "package.path is not set" };
-            const search = try searchPathIn(ctx, name, path.string, ".", "/");
+            const search = try searchPathIn(ctx, name, path.string, ".", "/", true);
             const filename = search.found orelse return .{ .missing = search.tried };
-            const source = search.virtual_contents orelse (files.readFile(ctx.allocator, filename, Core.max_chunk_bytes) catch |err|
-                return .{ .missing = try std.fmt.allocPrint(
-                    ctx.allocator,
-                    "error loading module '{s}' from file '{s}': {s}",
-                    .{ name, filename, @errorName(err) },
-                ) }) orelse return .{ .missing = try std.fmt.allocPrint(
-                ctx.allocator,
-                "cannot open '{s}'",
-                .{filename},
-            ) };
+            const source = search.contents.?;
             switch (try @import("base.zig").Library(Core).compileChunk(ctx, files.chunkBody(source), try std.fmt.allocPrint(ctx.allocator, "@{s}", .{filename}), null)) {
                 .failure => |message| return .{ .missing = try std.fmt.allocPrint(
                     ctx.allocator,
@@ -130,7 +133,7 @@ pub fn Library(comptime Core: type) type {
         fn cSearch(ctx: *Context, name: []const u8) !Outcome {
             const path = (try packageTable(ctx)).get(.{ .string = "cpath" });
             if (path != .string) return fail(ctx, "'package.cpath' must be a string");
-            const search = try searchPathIn(ctx, name, path.string, ".", "/");
+            const search = try searchPathIn(ctx, name, path.string, ".", "/", false);
             const filename = search.found orelse return .{ .missing = search.tried };
             return fail(ctx, try std.fmt.allocPrint(ctx.allocator, "error loading module from file '{s}': dynamic libraries not supported", .{filename}));
         }
@@ -263,7 +266,7 @@ pub fn Library(comptime Core: type) type {
                 return fail(ctx, "bad argument to 'searchpath' (string expected)");
             const sep = if (args.len > 2 and args[2] == .string) args[2].string else ".";
             const rep = if (args.len > 3 and args[3] == .string) args[3].string else "/";
-            const search = try searchPathIn(ctx, args[0].string, args[1].string, sep, rep);
+            const search = try searchPathIn(ctx, args[0].string, args[1].string, sep, rep, false);
             if (search.found) |filename| return one(ctx, .{ .string = filename });
             try ctx.output.appendSlice(ctx.environment.heap(), &.{
                 .nil, .{ .string = search.tried },
@@ -284,6 +287,29 @@ pub fn Library(comptime Core: type) type {
                 .nil, .{ .string = if (exists) "dynamic libraries not supported" else try std.fmt.allocPrint(ctx.allocator, "cannot load {s}", .{args[0].string}) }, .{ .string = if (exists) "init" else "absent" },
             });
             return ctx.output.items;
+        }
+
+        test "native Lua search retains file contents from the successful candidate" {
+            var env: Core.Environment = .{ .allocator = std.testing.allocator };
+            defer env.deinit();
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var output: std.ArrayList(Value) = .empty;
+            defer output.deinit(env.heap());
+            var ctx: Context = .{ .environment = &env, .allocator = arena.allocator(), .output = &output };
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "mod.lua", .data = "return 42" });
+            const path = try tmp.dir.realPathFileAlloc(std.testing.io, "mod.lua", ctx.allocator);
+            const probe = try searchPathIn(&ctx, "mod", path, ".", "/", false);
+            try std.testing.expectEqualStrings(path, probe.found.?);
+            try std.testing.expect(probe.contents == null);
+            const snapshot = try searchPathIn(&ctx, "mod", path, ".", "/", true);
+            try tmp.dir.deleteFile(std.testing.io, "mod.lua");
+            try std.testing.expectEqualStrings("return 42", snapshot.contents.?);
+            const missing = try searchPathIn(&ctx, "mod", path, ".", "/", true);
+            try std.testing.expect(missing.found == null);
+            try std.testing.expect(std.mem.indexOf(u8, missing.tried, path) != null);
         }
 
         test "loadlib probes the module provider before considering native files" {
