@@ -1,5 +1,6 @@
 //! Native Lua 5.5 bytecode execution.
 const std = @import("std");
+const chargeInstructions = @import("limits.zig").chargeInstructions;
 const opcodes = @import("opcodes.zig");
 const field = opcodes.field;
 const jumpTarget = opcodes.jumpTarget;
@@ -154,6 +155,7 @@ pub const NativeContext = struct {
         // Mark it non-suspended before invoking closers. A closer may call
         // coroutine.close on its own thread; Lua reports that as non-closeable
         // rather than recursively unwinding the same frame list.
+        const caller = self.execution orelse return error.CallbackRequiresVm;
         thread.status = .closing;
         var execution: Execution = .{
             .allocator = state.scratch_arena.allocator(),
@@ -164,10 +166,11 @@ pub const NativeContext = struct {
             .transfer = &state.transfer,
             .native_output = &state.native_output,
             .protected_output = &state.protected_output,
-            .parent = self.execution,
-            .resume_depth = (self.execution orelse return error.CallbackRequiresVm).resume_depth,
+            .parent = caller,
+            .shared_steps = caller.shared_steps orelse &caller.steps,
+            .resume_depth = caller.resume_depth,
             .thread_state_owner = thread,
-            .native_depth = (self.execution orelse return error.CallbackRequiresVm).native_depth + 1,
+            .native_depth = caller.native_depth + 1,
             .scratch_heap = &state.scratch_heap,
         };
         defer execution.native_roots.deinit(self.environment.heap());
@@ -561,8 +564,7 @@ pub const NativeContext = struct {
     pub fn charge(self: *NativeContext, count: usize) !void {
         const execution = self.execution orelse return error.CallbackRequiresVm;
         const steps = execution.shared_steps orelse &execution.steps;
-        if (count > 10_000_000 -| steps.*) return error.InstructionLimitExceeded;
-        steps.* += count;
+        try chargeInstructions(steps, count);
     }
     pub fn root(self: *NativeContext, values: []const Constant) !NativeRoots {
         const execution = self.execution orelse return error.CallbackRequiresVm;
@@ -1065,8 +1067,7 @@ const Execution = struct {
             const previous_top = frame.open_top;
             frame.open_top = null;
             const steps = self.shared_steps orelse &self.steps;
-            steps.* += 1;
-            if (steps.* > 10_000_000) return error.InstructionLimitExceeded;
+            try chargeInstructions(steps, 1);
             if (frame.owner) |thread| thread.failed_native_name = null;
             const word = proto.code[pc];
             const op = field(word, 0, 7);

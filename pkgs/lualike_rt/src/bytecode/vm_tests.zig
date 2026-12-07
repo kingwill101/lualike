@@ -979,3 +979,30 @@ test "vararg validation rejects conflicting flags and prologue reentry" {
     code[1] = testAbc(opcodes.get_vararg, 0, 0, 1);
     try std.testing.expectError(error.InvalidRegister, vm.prepare(std.testing.allocator, proto));
 }
+
+test "coroutine close callbacks charge the invoking execution's instruction budget" {
+    const Work = struct {
+        fn charge(ctx: *NativeContext, _: []const Constant) anyerror![]const Constant {
+            try ctx.charge(6_000_000);
+            return &.{};
+        }
+    };
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try vm.openLibraries(&env);
+    try env.set("work", .{ .native = Work.charge });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const chunk = try @import("compiler.zig").compile(arena.allocator(),
+        \\local t = coroutine.create(function()
+        \\  local f <close> = setmetatable({}, {__close = work})
+        \\  coroutine.yield()
+        \\end)
+        \\assert(coroutine.resume(t))
+        \\work()
+        \\local ok, message = coroutine.close(t)
+        \\return not ok and message == "InstructionLimitExceeded"
+    );
+    const result = try vm.executeWithEnvironment(arena.allocator(), chunk.*, &env);
+    try std.testing.expectEqualDeep(@as(?Constant, .{ .boolean = true }), result);
+}
