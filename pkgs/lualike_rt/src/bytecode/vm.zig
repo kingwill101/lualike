@@ -203,11 +203,15 @@ pub const Thread = struct {
         if (self.hook) |hook| try collector.value(hook);
         if (self.last_error) |error_value| try collector.value(error_value);
         if (self.resumer) |parent| try collector.value(.{ .thread = parent });
+        if (self.pending) |pending| {
+            for (pending.handlers[0..pending.prefixes]) |handler| if (handler) |value| try collector.value(value);
+        }
         if (self.state) |state| {
             for (state.stack.items) |frame| {
                 try collector.value(.{ .function = @constCast(frame.function) });
                 for (frame.registers.items) |slot| if (slot) |value| try collector.value(value);
                 for (frame.varargs.items) |value| try collector.value(value);
+                for (frame.protected_handlers[0..frame.protected_prefixes]) |handler| if (handler) |value| try collector.value(value);
                 for (frame.captures) |slot| if (slot) |cell| try collector.cell(cell);
             }
             for (state.transfer.items) |value| try collector.value(value);
@@ -437,7 +441,7 @@ pub const NativeContext = struct {
         if (thread.pending) |pending| {
             thread.pending = null;
             const completion = execution.deliver(pending.site, pending.prefixes, args, pending.handlers[0..pending.prefixes]) catch |err|
-                (execution.callFailure(pending.site, pending.prefixes, err) catch |unhandled|
+                (execution.callFailure(pending.site, pending.handlers[0..pending.prefixes], err) catch |unhandled|
                     try execution.recover(unhandled));
             execution.fireHook("return", null);
             completed = completion == .root;
@@ -1190,6 +1194,8 @@ fn escapeResult(allocator: std.mem.Allocator, result: ?Constant) !?Constant {
     return if (value == .string) .{ .string = try allocator.dupe(u8, value.string) } else value;
 }
 
+const max_native_depth: usize = 16;
+
 const Execution = struct {
     allocator: std.mem.Allocator,
     environment: ?*Environment,
@@ -1238,6 +1244,7 @@ const Execution = struct {
                     if (slot) |value| try values.append(allocator, value);
                 }
                 try values.appendSlice(allocator, frame.varargs.items);
+                for (frame.protected_handlers[0..frame.protected_prefixes]) |handler| if (handler) |value| try values.append(allocator, value);
                 for (frame.captures) |cell| {
                     if (cell) |open| try cells.append(allocator, open);
                 }
@@ -1287,7 +1294,7 @@ const Execution = struct {
     fn invoke(self: *Execution, callee: Constant, args: []const Constant, output: ?*std.ArrayList(Constant)) anyerror!Constant {
         // Native callbacks re-enter synchronously; bound that host stack
         // separately from the VM's non-recursive Lua call-frame limit.
-        if (self.native_depth >= 16) return error.CallDepthExceeded;
+        if (self.native_depth >= max_native_depth) return error.CallDepthExceeded;
         if (args.len > 253) return error.ResultLimitExceeded;
         const values = try self.allocator.alloc(Constant, args.len + 1);
         defer self.allocator.free(values);
@@ -2229,7 +2236,7 @@ const Execution = struct {
             if (callee == .native and callee.native == pairsCall and self.transfer.items.len != 0) {
                 const method = metamethod(self.env, self.transfer.items[0], "__pairs");
                 if (method != .nil) {
-                    if (call_chain >= 128) return self.callFailure(site, prefixes, error.CallDepthExceeded);
+                    if (call_chain >= 128) return self.callFailure(site, handlers[0..prefixes], error.CallDepthExceeded);
                     call_chain += 1;
                     self.transfer.shrinkRetainingCapacity(1);
                     callee = method;
@@ -2239,17 +2246,17 @@ const Execution = struct {
             if (callee != .function and callee != .native) {
                 const method = metamethod(self.env, callee, "__call");
                 if (method == .nil) break;
-                if (call_chain >= 128) return self.callFailure(site, prefixes, error.CallDepthExceeded);
+                if (call_chain >= 128) return self.callFailure(site, handlers[0..prefixes], error.CallDepthExceeded);
                 call_chain += 1;
-                if (self.transfer.items.len >= max_values) return self.callFailure(site, prefixes, error.ArgumentLimitExceeded);
-                self.transfer.insert(heap, 0, callee) catch |err| return self.callFailure(site, prefixes, err);
+                if (self.transfer.items.len >= max_values) return self.callFailure(site, handlers[0..prefixes], error.ArgumentLimitExceeded);
+                self.transfer.insert(heap, 0, callee) catch |err| return self.callFailure(site, handlers[0..prefixes], err);
                 callee = method;
                 continue;
             }
             if (callee == .native and callee.native == protectedCallWithHandler) {
                 if (self.transfer.items.len < 2)
-                    return self.callFailure(site, prefixes, error.ArgumentLimitExceeded);
-                if (prefixes >= 128) return self.callFailure(site, prefixes, error.CallDepthExceeded);
+                    return self.callFailure(site, handlers[0..prefixes], error.ArgumentLimitExceeded);
+                if (prefixes >= 128) return self.callFailure(site, handlers[0..prefixes], error.CallDepthExceeded);
                 handlers[prefixes] = self.transfer.items[1];
                 prefixes += 1;
                 _ = self.transfer.orderedRemove(1);
@@ -2259,10 +2266,10 @@ const Execution = struct {
             if (callee != .native or callee.native != protectedCall) break;
             if (self.transfer.items.len == 0) {
                 self.env.setError(.{ .string = "bad argument #1 to 'pcall' (value expected)" }) catch |err|
-                    return self.callFailure(site, prefixes, err);
-                return self.callFailure(site, prefixes, error.LuaError);
+                    return self.callFailure(site, handlers[0..prefixes], err);
+                return self.callFailure(site, handlers[0..prefixes], error.LuaError);
             }
-            if (prefixes >= 128) return self.callFailure(site, prefixes, error.CallDepthExceeded);
+            if (prefixes >= 128) return self.callFailure(site, handlers[0..prefixes], error.CallDepthExceeded);
             handlers[prefixes] = null;
             prefixes += 1;
             callee = self.transfer.orderedRemove(0);
@@ -2272,8 +2279,8 @@ const Execution = struct {
             const text = std.fmt.bufPrint(&message, "attempt to call a {s} value", .{
                 @import("../shared/base_operations.zig").typeName(std.meta.activeTag(callee)),
             }) catch unreachable;
-            self.env.setError(.{ .string = text }) catch |err| return self.callFailure(site, prefixes, err);
-            return self.callFailure(site, prefixes, error.LuaError);
+            self.env.setError(.{ .string = text }) catch |err| return self.callFailure(site, handlers[0..prefixes], err);
+            return self.callFailure(site, handlers[0..prefixes], error.LuaError);
         }
         const Base = @import("stdlib/base.zig").Library(@import("vm.zig"));
         const is_dofile = callee == .native and callee.native == Base.doFile;
@@ -2299,18 +2306,18 @@ const Execution = struct {
                     .child_count = 0,
                 };
             };
-            callee = .{ .function = self.env.newFunction(&Dispatcher.prototype) catch |err| return self.callFailure(site, prefixes, err) };
+            callee = .{ .function = self.env.newFunction(&Dispatcher.prototype) catch |err| return self.callFailure(site, handlers[0..prefixes], err) };
         }
         if (callee == .native) self.fireHook("call", null);
         if (callee == .native and callee.native == coroutineYield) {
             const thread = self.env.current_thread;
             if (thread == null or thread.?.is_main) {
                 try self.env.setError(.{ .string = "attempt to yield from outside a coroutine" });
-                return self.callFailure(site, prefixes, error.LuaError);
+                return self.callFailure(site, handlers[0..prefixes], error.LuaError);
             }
             if (thread.?.state == null or self.stack != &thread.?.state.?.stack) {
                 try self.env.setError(.{ .string = "attempt to yield across a native-call boundary" });
-                return self.callFailure(site, prefixes, error.LuaError);
+                return self.callFailure(site, handlers[0..prefixes], error.LuaError);
             }
             if (tail) try self.closeFrame(frame, 0, null);
             thread.?.pending = .{ .site = site, .prefixes = prefixes };
@@ -2336,35 +2343,35 @@ const Execution = struct {
             };
             const returned = callee.native(&context, self.transfer.items) catch |err| {
                 if (err == error.CoroutineClosed) return err;
-                return self.callFailure(site, prefixes, err);
+                return self.callFailure(site, handlers[0..prefixes], err);
             };
             self.fireHook("return", null);
-            if (returned.len > max_values) return self.callFailure(site, prefixes, error.ResultLimitExceeded);
+            if (returned.len > max_values) return self.callFailure(site, handlers[0..prefixes], error.ResultLimitExceeded);
             // Native results may borrow temporary buffers. Publish immutable
             // session values before they reach registers, captures, or tables.
             const owned = self.allocator.alloc(Constant, returned.len) catch |err|
-                return self.callFailure(site, prefixes, err);
+                return self.callFailure(site, handlers[0..prefixes], err);
             defer self.allocator.free(owned);
             for (returned, 0..) |value, index| owned[index] = self.env.ownValue(value) catch |err|
-                return self.callFailure(site, prefixes, err);
+                return self.callFailure(site, handlers[0..prefixes], err);
             return self.deliver(site, prefixes, owned, handlers[0..prefixes]) catch |err|
-                self.callFailure(site, prefixes, err);
+                self.callFailure(site, handlers[0..prefixes], err);
         }
         if (tail) {
             const inherited = frame.protected_prefixes;
             if (inherited + prefixes > 128)
-                return self.callFailure(site, prefixes, error.CallDepthExceeded);
+                return self.callFailure(site, handlers[0..prefixes], error.CallDepthExceeded);
             try self.closeFrame(frame, 0, null);
             // Reset only clears protection after all allocations succeed.
             frame.reset(heap, callee.function, self.transfer.items, frame.return_base, frame.return_count) catch |err|
-                return self.callFailure(site, prefixes, err);
+                return self.callFailure(site, handlers[0..prefixes], err);
             frame.native_frame = is_dofile;
             frame.protected_prefixes = inherited + prefixes;
             @memcpy(frame.protected_handlers[inherited..][0..prefixes], handlers[0..prefixes]);
         } else {
             frame.pc = pc + 1;
             pushFrame(heap, self.stack, self.pool, callee.function, self.transfer.items, a, site.expected) catch |err|
-                return self.callFailure(site, prefixes, err);
+                return self.callFailure(site, handlers[0..prefixes], err);
             const pushed = self.stack.items[self.stack.items.len - 1];
             pushed.native_frame = is_dofile;
             pushed.protected_prefixes = prefixes;
@@ -2392,20 +2399,30 @@ const Execution = struct {
         return .resumed;
     }
 
-    fn callFailure(self: *Execution, site: CallSite, prefixes: usize, err: anyerror) anyerror!Completion {
-        if (prefixes == 0) return err;
-        return self.deliver(site, 0, try self.protectedFailure(err, prefixes), &.{});
+    fn callFailure(self: *Execution, site: CallSite, handlers: []const ?Constant, err: anyerror) anyerror!Completion {
+        if (handlers.len == 0) return err;
+        return self.deliver(site, 0, try self.protectedFailure(err, handlers), &.{});
     }
 
-    fn protectedFailure(self: *Execution, err: anyerror, prefixes: usize) ![]const Constant {
-        const value = if (err == error.LuaError and self.env.last_error != null)
-            try self.env.ownValue(self.env.last_error.?)
-        else
-            try self.env.ownValue(.{ .string = runtimeErrorMessage(err) });
+    fn protectedFailure(self: *Execution, err: anyerror, handlers: []const ?Constant) ![]const Constant {
+        var value = try self.errorValue(err);
+        if (handlers[handlers.len - 1]) |handler| {
+            // A failing message handler receives its own error. Bound these
+            // synchronous callbacks by the VM's native re-entry limit.
+            var remaining = max_native_depth -| self.native_depth;
+            while (remaining != 0) : (remaining -= 1) {
+                value = self.invokeOne(handler, &.{value}) catch |handler_error| {
+                    value = try self.errorValue(handler_error);
+                    continue;
+                };
+                break;
+            } else value = .{ .string = "error in error handling" };
+        }
+        value = try self.env.ownValue(if (value == .nil) .{ .string = "<no error object>" } else value);
         self.env.clearError();
         self.protected_output.clearRetainingCapacity();
-        try self.protected_output.ensureTotalCapacity(self.env.heap(), prefixes + 1);
-        for (0..prefixes - 1) |_| self.protected_output.appendAssumeCapacity(.{ .boolean = true });
+        try self.protected_output.ensureTotalCapacity(self.env.heap(), handlers.len + 1);
+        for (0..handlers.len - 1) |_| self.protected_output.appendAssumeCapacity(.{ .boolean = true });
         self.protected_output.appendAssumeCapacity(.{ .boolean = false });
         self.protected_output.appendAssumeCapacity(value);
         return self.protected_output.items;
@@ -2483,24 +2500,8 @@ const Execution = struct {
                 active = closing_error;
             };
             const prefixes = frame.protected_prefixes;
-            const handler = frame.protected_handlers[prefixes - 1];
+            const values = try self.protectedFailure(active, frame.protected_handlers[0..prefixes]);
             frame.protected_prefixes = 0;
-            if (handler) |message_handler| {
-                // xpcall's handler runs at the error boundary, once. It is a
-                // synchronous native callback and cannot yield.
-                const error_value = try self.errorValue(active);
-                const handled = self.invokeOne(message_handler, &.{error_value}) catch |handler_error| {
-                    active = handler_error;
-                    continue;
-                };
-                self.protected_output.clearRetainingCapacity();
-                try self.protected_output.ensureTotalCapacity(self.env.heap(), prefixes + 1);
-                for (0..prefixes - 1) |_| self.protected_output.appendAssumeCapacity(.{ .boolean = true });
-                self.protected_output.appendAssumeCapacity(.{ .boolean = false });
-                self.protected_output.appendAssumeCapacity(try self.env.ownValue(handled));
-                return finishFrame(self.env.heap(), self.env, self.stack, self.pool, self.protected_output, self.transfer, self.protected_output.items, self);
-            }
-            const values = try self.protectedFailure(active, prefixes);
             return finishFrame(self.env.heap(), self.env, self.stack, self.pool, self.protected_output, self.transfer, values, self);
         }
         if (@import("builtin").is_test and self.native_depth == 0 and self.parent == null) {
@@ -3779,6 +3780,31 @@ test "OS date conversions validate modifiers and time fields" {
         \\local valid, err = pcall(os.time, {year=-2147483648, month=1, day=1})
         \\assert(not valid and string.find(err, "field 'year' is out-of-bound", 1, true))
         \\return os.time({year="2000", month=1, day=2}) == os.time({year=2000, month=1, day=2})
+    ;
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+}
+
+test "protected errors apply handlers to native failures and preserve nil until delivery" {
+    const source =
+        \\local ok, msg = pcall(error)
+        \\assert(not ok and msg == "<no error object>")
+        \\attempts = 0
+        \\local handler = function(reason)
+        \\  attempts = attempts + 1
+        \\  if attempts == 1 then assert(reason == nil); error("second", 0) end
+        \\  return reason
+        \\end
+        \\local outer, inner, result = pcall(xpcall, error, handler)
+        \\assert(outer and not inner and result == "second" and attempts == 2)
+        \\local failed, detail = xpcall(function() error("original") end, error)
+        \\return not failed and detail == "error in error handling"
     ;
     var env: Environment = .{ .allocator = std.testing.allocator };
     defer env.deinit();
