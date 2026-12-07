@@ -64,15 +64,17 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn setupValue(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
-            if (args.len < 3 or args[0] != .function) return error.LuaFunctionExpected;
+            if (args.len < 3 or (args[0] != .function and args[0] != .native)) return error.LuaFunctionExpected;
+            const raw = try integer(args[1]);
+            if (args[0] == .native) return &.{};
             const closure = args[0].function;
-            const index = try upvalueIndex(closure, args[1]);
+            if (raw < 1 or raw > closure.upvalues.len) return &.{};
+            const index: usize = @intCast(raw - 1);
             try closure.upvalues[index].set(ctx.environment, args[2]);
-            const name: Core.Constant = if (index < closure.prototype.upvalue_names.len)
-                if (closure.prototype.upvalue_names[index]) |text| .{ .string = text } else .nil
-            else
-                .nil;
-            try ctx.output.append(ctx.environment.heap(), name);
+            const names = closure.prototype.upvalue_names;
+            try ctx.output.append(ctx.environment.heap(), .{
+                .string = if (index < names.len) names[index] orelse "(no name)" else "(no name)",
+            });
             return ctx.output.items;
         }
 

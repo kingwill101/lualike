@@ -76,6 +76,8 @@ const Emitter = struct {
     loops: std.ArrayList(std.ArrayList(usize)) = .empty,
     loop_local_counts: std.ArrayList(usize) = .empty,
     children: std.ArrayList(vm.Prototype) = .empty,
+    descriptors: std.ArrayList(vm.UpvalueDescriptor) = .empty,
+    capture_names: std.ArrayList(?[]const u8) = .empty,
     parent: ?*Emitter = null,
     parameters: usize = 0,
     flags: u8 = 1,
@@ -91,21 +93,22 @@ const Emitter = struct {
         self.globals.deinit(self.allocator);
         self.loop_local_counts.deinit(self.allocator);
         self.debug_locals.deinit(self.allocator);
+        self.descriptors.deinit(self.allocator);
+        self.capture_names.deinit(self.allocator);
         self.children.deinit(self.allocator);
         for (self.loops.items) |*breaks| breaks.deinit(self.allocator);
         self.loops.deinit(self.allocator);
     }
 
     fn finish(self: *Emitter, statements: []const *parser.Stat) anyerror!vm.Prototype {
+        if (self.parent == null) _ = try self.resolveUpvalue("_ENV");
         self.jump_plan = try jumps.analyze(self.allocator, self.allocator, self.source, statements, self.diagnostic);
         if (self.flags & 1 != 0) try self.abc(.vararg_prep, 0, 0, 0);
         if (!try self.block(statements)) try self.abc(.ret, try self.reserve(1), 1, 0);
         for (self.pending_jumps.items) |jump|
             self.patchJump(jump.pc, self.label_pcs.get(jump.target) orelse return error.UnresolvedSourceLabel);
-        const upvalues = try self.allocator.alloc(vm.UpvalueDescriptor, 1);
-        upvalues[0] = .{ .in_stack = false, .index = 0, .kind = 0 };
-        const names = try self.allocator.alloc(?[]const u8, 1);
-        names[0] = "_ENV";
+        const upvalues = try self.descriptors.toOwnedSlice(self.allocator);
+        const names = try self.capture_names.toOwnedSlice(self.allocator);
         const children = try self.children.toOwnedSlice(self.allocator);
         for (self.debug_locals.items) |*binding| {
             if (binding.end_pc == std.math.maxInt(usize)) binding.end_pc = self.code.items.len;
@@ -117,7 +120,7 @@ const Emitter = struct {
             .max_stack = self.max_register,
             .parameter_count = self.parameters,
             .flags = self.flags,
-            .upvalue_count = 1,
+            .upvalue_count = upvalues.len,
             .upvalues = upvalues,
             .upvalue_names = names,
             .child_count = children.len,
@@ -146,13 +149,26 @@ const Emitter = struct {
         self.next_register = register;
     }
 
-    fn rejectCapture(self: *Emitter, name: []const u8) !void {
-        if (self.globalDepth(name) != null) return;
-        var parent = self.parent;
-        while (parent) |outer| : (parent = outer.parent) {
-            if (outer.globalDepth(name) != null and outer.local(name) == null) return;
-            if (outer.local(name) != null) return error.UnsupportedSourceCapture;
+    fn resolveUpvalue(self: *Emitter, name: []const u8) !?u8 {
+        const environment = std.mem.eql(u8, name, "_ENV");
+        if (!environment and self.globalDepth(name) != null) return null;
+        for (self.capture_names.items, 0..) |existing, i| {
+            if (std.mem.eql(u8, existing.?, name)) return @intCast(i);
         }
+        var descriptor = vm.UpvalueDescriptor{ .in_stack = false, .index = 0, .kind = 0 };
+        if (self.parent) |outer| {
+            if (outer.local(name)) |register| {
+                descriptor.in_stack = true;
+                descriptor.index = register;
+            } else {
+                descriptor.index = try outer.resolveUpvalue(name) orelse return null;
+            }
+        } else if (!environment) return null;
+        const index = self.descriptors.items.len;
+        if (index >= 255) return error.SourceCompileLimit;
+        try self.descriptors.append(self.allocator, descriptor);
+        try self.capture_names.append(self.allocator, try self.allocator.dupe(u8, name));
+        return @intCast(index);
     }
 
     fn local(self: *Emitter, name: []const u8) ?u8 {
@@ -252,9 +268,16 @@ const Emitter = struct {
                         last.* = (last.* & 0x00ffff80) | @as(u32, @intFromEnum(vm.Opcode.tail_call)) | (return_c << 24);
                         return true;
                     }
+                    if (ret.vals.len >= 255) {
+                        self.diagnostic.line = self.current_line;
+                        self.diagnostic.message = try std.fmt.allocPrint(self.allocator, ":{d}: too many returns (limit is 255)", .{self.current_line});
+                        return error.SourceCompileLimit;
+                    }
                     const base = try self.reserve(@max(1, ret.vals.len));
+                    const temporary_base = self.next_register;
                     var open = false;
                     for (ret.vals, 0..) |expr, index| {
+                        defer self.next_register = temporary_base;
                         const target: u8 = @intCast(@as(usize, base) + index);
                         if (index + 1 == ret.vals.len and try self.expanded(expr, target, 0)) open = true else try self.abc(.move, target, try self.expression(expr, 0), 0);
                     }
@@ -309,10 +332,9 @@ const Emitter = struct {
                                 const value = try self.expression(assignment.vals[0], 0);
                                 try self.abc(.move, slot, value, 0);
                             } else {
-                                try self.rejectCapture(name);
-                                if (std.mem.eql(u8, name, "_ENV")) {
+                                if (try self.resolveUpvalue(name)) |capture| {
                                     const value = try self.expression(assignment.vals[0], 0);
-                                    try self.abc(.set_upvalue, value, 0, 0);
+                                    try self.abc(.set_upvalue, value, capture, 0);
                                 } else {
                                     const value = try self.expression(assignment.vals[0], 0);
                                     const environment = try self.environmentRegister();
@@ -487,9 +509,9 @@ const Emitter = struct {
     }
     fn environmentRegister(self: *Emitter) !u8 {
         if (self.local("_ENV")) |slot| return slot;
-        try self.rejectCapture("_ENV");
+        const capture = (try self.resolveUpvalue("_ENV")).?;
         const slot = try self.reserve(1);
-        try self.abc(.get_upvalue, slot, 0, 0);
+        try self.abc(.get_upvalue, slot, capture, 0);
         return slot;
     }
     fn getField(self: *Emitter, destination: u8, receiver: u8, name: []const u8) !void {
@@ -502,9 +524,9 @@ const Emitter = struct {
     }
     fn getGlobal(self: *Emitter, destination: u8, name: []const u8) !void {
         if (self.local("_ENV")) |environment| return self.getField(destination, environment, name);
-        try self.rejectCapture("_ENV");
+        const capture = (try self.resolveUpvalue("_ENV")).?;
         const index = try self.constant(.{ .string = name });
-        if (index <= 255) return self.abc(.get_tab_up, destination, 0, @intCast(index));
+        if (index <= 255) return self.abc(.get_tab_up, destination, capture, @intCast(index));
         const environment = try self.environmentRegister();
         const key = try self.reserve(1);
         try self.emit(@as(u32, @intFromEnum(vm.Opcode.load_k)) |
@@ -536,6 +558,24 @@ const Emitter = struct {
         defer self.current_line = previous_line;
         try self.abc(.call, a, if (open) 0 else @intCast(args.len + 1), results);
     }
+    fn arithmeticOpcode(op: parser.BinOp) ?vm.Opcode {
+        return switch (op) {
+            .add => .add,
+            .sub => .sub,
+            .mul => .mul,
+            .div => .div,
+            .mod => .mod,
+            .pow => .pow,
+            .idiv => .idiv,
+            .band => .band,
+            .bor => .bor,
+            .bxor => .bxor,
+            .shl => .shl,
+            .shr => .shr,
+            else => null,
+        };
+    }
+
     fn expression(self: *Emitter, exp: *const parser.Exp, depth: usize) anyerror!u8 {
         if (depth > 64) return error.SourceCompileLimit;
         const a = try self.reserve(1);
@@ -606,8 +646,7 @@ const Emitter = struct {
                 if (self.local(name)) |slot| {
                     try self.abc(.move, a, slot, 0);
                 } else {
-                    try self.rejectCapture(name);
-                    if (std.mem.eql(u8, name, "_ENV")) try self.abc(.get_upvalue, a, 0, 0) else try self.getGlobal(a, name);
+                    if (try self.resolveUpvalue(name)) |capture| try self.abc(.get_upvalue, a, capture, 0) else try self.getGlobal(a, name);
                 }
             },
             .dot => |node| try self.getField(a, try self.expression(node.obj, depth + 1), node.key),
@@ -657,25 +696,22 @@ const Emitter = struct {
                     try self.abc(.load_true, a, 0, 0);
                     return a;
                 }
-                const op: vm.Opcode = switch (node.op) {
-                    .add => .add,
-                    .sub => .sub,
-                    .mul => .mul,
-                    .div => .div,
-                    .mod => .mod,
-                    .pow => .pow,
-                    .idiv => .idiv,
-                    .band => .band,
-                    .bor => .bor,
-                    .bxor => .bxor,
-                    .shl => .shl,
-                    .shr => .shr,
-                    else => return error.UnsupportedSourceExpression,
-                };
-                const b = try self.expression(node.lhs, depth + 1);
-                const c = try self.expression(node.rhs, depth + 1);
-                try self.abc(op, a, b, c);
-                try self.abc(.mm_bin, b, c, @intFromEnum(op) - @intFromEnum(vm.Opcode.add) + 6);
+                var operands: std.ArrayList(*const parser.Exp) = .empty;
+                defer operands.deinit(self.allocator);
+                var left = exp;
+                while (left.* == .binop and arithmeticOpcode(left.binop.op) != null) {
+                    try operands.append(self.allocator, left);
+                    left = left.binop.lhs;
+                }
+                if (operands.items.len == 0) return error.UnsupportedSourceExpression;
+                try self.abc(.move, a, try self.expression(left, depth + 1), 0);
+                while (operands.pop()) |operand| {
+                    self.next_register = @as(usize, a) + 1;
+                    const right = try self.expression(operand.binop.rhs, depth + 1);
+                    const op = arithmeticOpcode(operand.binop.op).?;
+                    try self.abc(op, a, a, right);
+                    try self.abc(.mm_bin, a, right, @intFromEnum(op) - @intFromEnum(vm.Opcode.add) + 6);
+                }
             },
             // Method calls and function expressions need further lowering;
             // never approximate their result counts or execute the AST instead.

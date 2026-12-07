@@ -195,8 +195,17 @@ pub fn Library(comptime Core: type) type {
             const prototype = if (binary) blk: {
                 const bytes = try allocator.dupe(u8, source);
                 const p = try allocator.create(Core.Prototype);
-                p.* = Core.parse(allocator, bytes) catch |err|
+                p.* = Core.parse(allocator, bytes) catch |err| {
+                    if (err == error.TruncatedChunk) {
+                        const label = if (name.len == 0) name else switch (name[0]) {
+                            '@', '=' => name[1..],
+                            0x1b => "binary string",
+                            else => name,
+                        };
+                        return .{ .failure = try std.fmt.allocPrint(ctx.allocator, "{s}: bad binary format (truncated chunk)", .{label}) };
+                    }
                     return .{ .failure = try ctx.allocator.dupe(u8, @errorName(err)) };
+                };
                 break :blk p;
             } else @import("../compiler.zig").compileDiagnosed(allocator, source, &diagnostic) catch |err| {
                 const message = diagnostic.message orelse @errorName(err);

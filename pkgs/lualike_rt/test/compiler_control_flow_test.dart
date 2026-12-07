@@ -35,30 +35,37 @@ void main() {
     }
   });
 
-  test(
-    'compiled function expressions preserve parameters returns and globals',
-    () {
-      final session = NativeLuaSession();
-      addTearDown(session.close);
-      for (final source in [
-        'local f=assert(load("return function(x,y) return x+y end"))(); return f(20,22)==42',
-        'local f=assert(load("return function(a,b,c,d,e) local x=a>=b or c or (d and e) or nil; return x end"))(); return f(2,1)==true and f(1,2,nil,1,"x")=="x" and f(1,2)==nil',
-        'local f=assert(load("return function(a,...) return a,... end"))(); local t=table.pack(f(1,nil,3,nil)); return t.n==4 and t[1]==1 and t[2]==nil and t[3]==3 and t[4]==nil',
-        'local f=assert(load("return function() end"))(); return select("#",f())==0',
-        'local f=assert(load("return function() return answer end",nil,"t",{answer=42}))(); return f()==42',
-        'local f=assert(load("return function() return function(x) return x end end"))()(); return f(42)==42',
-        'return assert(load("countdown=function(n) if n==0 then return 42 end; return countdown(n-1) end; return countdown(2000)"))()==42',
-        'local f,e=load("local x=1; return function() return x end"); return f==nil and e=="UnsupportedSourceCapture"',
-        'local f,e=load("local _ENV={x=1}; return function() return x end"); return f==nil and e=="UnsupportedSourceCapture"',
-      ]) {
-        expect(
-          session.executeBytecode(compile(source)),
-          isTrue,
-          reason: source,
-        );
-      }
-    },
-  );
+  test('compiled function expressions preserve parameters returns and globals', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final source in [
+      'local f=assert(load("return function(x,y) return x+y end"))(); return f(20,22)==42',
+      'local f=assert(load("return function(a,b,c,d,e) local x=a>=b or c or (d and e) or nil; return x end"))(); return f(2,1)==true and f(1,2,nil,1,"x")=="x" and f(1,2)==nil',
+      'local f=assert(load("return function(a,...) return a,... end"))(); local t=table.pack(f(1,nil,3,nil)); return t.n==4 and t[1]==1 and t[2]==nil and t[3]==3 and t[4]==nil',
+      'local f=assert(load("return function() end"))(); return select("#",f())==0',
+      'local f=assert(load("return function() return answer end",nil,"t",{answer=42}))(); return f()==42',
+      'local f=assert(load("return function() return function(x) return x end end"))()(); return f(42)==42',
+      'return assert(load("countdown=function(n) if n==0 then return 42 end; return countdown(n-1) end; return countdown(2000)"))()==42',
+      'return assert(load("local x=1; return function() return x end"))()()==1',
+      'return assert(load("local _ENV={x=1}; return function() return x end"))()()==1',
+      'local make=assert(load("local x=1; return function() return function(n) x=x+n; return x end end"))(); local a,b=make(),make(); return a(2)==3 and b(4)==7',
+    ]) {
+      expect(session.executeBytecode(compile(source)), isTrue, reason: source);
+    }
+  });
+
+  test('long arithmetic chains preserve left-to-right evaluation', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    final expression = List.filled(200, 'step()').join(' - ');
+    final program =
+        'local i=0; local step=function() i=i+1; return i end; '
+        'return $expression';
+    expect(
+      session.executeBytecode(compile('return assert(load("$program"))()')),
+      -20098,
+    );
+  });
 
   test('large constructors reuse temporaries and wide constant indices', () {
     final session = NativeLuaSession();
@@ -87,6 +94,31 @@ void main() {
       );
     }
   });
+
+  test(
+    'load preserves the native return count limit and binary diagnostics',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      expect(
+        session.executeBytecode(
+          compile('''
+      local code="return 1"..string.rep(",1",253)
+      assert(select("#",assert(load(code))())==254)
+      local f,e=load(code..",1")
+      assert(not f and string.find(e,"too many returns",1,true))
+      local chunk=string.dump(function() return 1 end)
+      for i=1,#chunk-1 do
+        local f,e=load(string.sub(chunk,1,i),"@chunk")
+        assert(not f and e=="chunk: bad binary format (truncated chunk)")
+      end
+      return true
+    '''),
+        ),
+        isTrue,
+      );
+    },
+  );
 
   test('load reports source lines and syntax expectations', () {
     final session = NativeLuaSession();

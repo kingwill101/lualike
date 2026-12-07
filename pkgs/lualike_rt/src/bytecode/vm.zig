@@ -862,8 +862,7 @@ const Reader = struct {
         for (code) |*word| word.* = try self.fixed32();
 
         const constant_count = try self.varint(max_items);
-        if (constant_count > max_items or constant_count > self.bytes.len -| self.offset)
-            return error.ChunkLimitExceeded;
+        if (constant_count > self.bytes.len -| self.offset) return error.TruncatedChunk;
         try self.reserve(constant_count * @sizeOf(Constant));
         const constants = try allocator.alloc(Constant, constant_count);
         for (constants) |*constant| {
@@ -4064,7 +4063,7 @@ test "suite attrib.lua bytecode" {
         .{ .suffix = "OK\n" },
         &.{},
         .{ .integer = 27 },
-        true,
+        .exact,
     );
 }
 
@@ -4096,7 +4095,7 @@ test "suite big.lua bytecode" {
         .{ .exact = "" },
         &.{},
         .{ .string = "a" },
-        true,
+        .exact,
     );
 }
 
@@ -4121,12 +4120,14 @@ test "suite files.lua bytecode" {
 }
 
 test "suite calls.lua bytecode" {
-    try runPinnedSuite(
+    try runPinnedSuiteResult(
         "../lualike/luascripts/test/calls.lua",
         "test/fixtures/checked_in_calls.luac",
         "3f31e9beb48b5b8759a7391dd996b7fd96662a9193638f91578fbd2447a84421",
         .{ .suffix = "OK\n" },
         &.{},
+        null,
+        .{ .global_function = "deep" },
     );
 }
 
@@ -4168,7 +4169,7 @@ test "suite verybig.lua bytecode" {
         .{ .exact = "testing RK\n" },
         &.{},
         .{ .integer = 10 },
-        true,
+        .exact,
     );
 }
 
@@ -4446,7 +4447,7 @@ test "suite events.lua bytecode" {
         .{ .suffix = "OK\n" },
         &.{},
         .{ .integer = 12 },
-        true,
+        .exact,
     );
 }
 
@@ -4548,7 +4549,7 @@ fn runPinnedSuite(
     expected: PinnedOutput,
     dependencies: []const PinnedModule,
 ) !void {
-    try runPinnedSuiteResult(source_path, chunk_path, source_hash, expected, dependencies, null, true);
+    try runPinnedSuiteResult(source_path, chunk_path, source_hash, expected, dependencies, null, .exact);
 }
 
 fn runPinnedSuiteAnyResult(
@@ -4558,7 +4559,7 @@ fn runPinnedSuiteAnyResult(
     expected: PinnedOutput,
     dependencies: []const PinnedModule,
 ) !void {
-    try runPinnedSuiteResult(source_path, chunk_path, source_hash, expected, dependencies, null, false);
+    try runPinnedSuiteResult(source_path, chunk_path, source_hash, expected, dependencies, null, .any);
 }
 
 fn runPinnedSuiteResult(
@@ -4568,7 +4569,7 @@ fn runPinnedSuiteResult(
     expected: PinnedOutput,
     dependencies: []const PinnedModule,
     expected_result: ?Constant,
-    check_result: bool,
+    result_check: union(enum) { exact, any, global_function: []const u8 },
 ) !void {
     const bytes = try readPinnedChunk(source_path, chunk_path, source_hash);
     defer std.testing.allocator.free(bytes);
@@ -4609,7 +4610,15 @@ fn runPinnedSuiteResult(
         }
         return err;
     };
-    if (check_result) try std.testing.expectEqualDeep(expected_result, result);
+    switch (result_check) {
+        .exact => try std.testing.expectEqualDeep(expected_result, result),
+        .any => {},
+        .global_function => |name| {
+            const global = (try environment.globalTable()).get(.{ .string = name });
+            try std.testing.expect(global == .function and result != null and result.? == .function);
+            try std.testing.expect(global.function == result.?.function);
+        },
+    }
     switch (expected) {
         .exact => |text| try std.testing.expectEqualStrings(text, output.bytes.items),
         .suffix => |text| try std.testing.expect(std.mem.endsWith(u8, output.bytes.items, text)),
