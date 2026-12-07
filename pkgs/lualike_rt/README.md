@@ -445,8 +445,17 @@ The `coroutine` module provides real thread identities, `running`, `create`,
 and pending call destination across suspension. Resumed arguments become the
 yield call's results, including nil holes and protected-call prefixes. Open
 captures keep their suspended owning thread alive. Main/current/resumer
-identities are tracked during nested execution. Coroutine closing and yielding
-across synchronous native callbacks remain unsupported.
+identities are tracked during nested execution. `isyieldable` reports suspended
+and directly running VM threads; `close` unwinds suspended frames and runs
+to-be-closed handlers, preserving close errors. Closing from inside a closer and
+yielding across synchronous native callbacks remain unsupported.
+
+The full upstream `coroutine.lua` pin is not yet enabled. Its remaining
+sections require continuation-safe yields through native callbacks, hook
+execution, extended debug stack metadata, and complete close-from-inside
+control transfer. Focused lifecycle tests cover the implemented state,
+yieldability, suspended close, and error-preservation paths without claiming
+full coroutine conformance.
 
 `nextvar.lua` reaches final `OK` using unchanged, hash-checked source:
 
@@ -660,9 +669,9 @@ Incremental/generational collection and other control modes (`step`, `stop`,
 conformance; in particular, strings and code are not individually traced.
 
 Other standard-library functions (including `xpcall`), full `load` compilation,
-finalization, coroutine closing, and yielding across synchronous native callbacks
-remain unsupported. To-be-closed variables execute through both native source
-lowering and upstream-compiled `TBC` instructions.
+finalization, complete coroutine closing, and yielding across synchronous native
+callbacks remain unsupported. To-be-closed variables execute through both
+native source lowering and upstream-compiled `TBC` instructions.
 Numeric `for` accepts
 numeric operands, not numeric-string coercions yet. String comparisons use byte
 ordering (the default C locale), not locale-aware collation.

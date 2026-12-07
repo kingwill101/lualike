@@ -169,13 +169,14 @@ pub const Userdata = @import("userdata.zig").FileUserdata(Table);
 
 /// A Lua execution identity with owned frames, scratch, and a suspended call site.
 pub const Thread = struct {
-    pub const Status = enum { suspended, running, normal, dead };
+    pub const Status = enum { suspended, running, normal, closing, dead };
     status: Status = .suspended,
     is_main: bool = false,
     entry: Constant = .nil,
     state: ?*ExecutionState = null,
     resumer: ?*Thread = null,
     pending: ?struct { site: Execution.CallSite, prefixes: usize } = null,
+    last_error: ?Constant = null,
 
     pub fn deinit(self: *Thread, environment: *Environment) void {
         if (self.state) |state| {
@@ -187,6 +188,7 @@ pub const Thread = struct {
 
     pub fn trace(self: *Thread, collector: anytype) anyerror!void {
         try collector.value(self.entry);
+        if (self.last_error) |error_value| try collector.value(error_value);
         if (self.resumer) |parent| try collector.value(.{ .thread = parent });
         if (self.state) |state| {
             for (state.stack.items) |frame| {
@@ -201,6 +203,7 @@ pub const Thread = struct {
         }
     }
 };
+pub const CoroutineClosed = error{CoroutineClosed};
 
 /// Synchronous typed native calls. Results may borrow arguments, static storage,
 /// context.output, or context.allocator, never the native function's stack.
@@ -228,6 +231,88 @@ pub const NativeContext = struct {
     execution: ?*Execution = null,
     call_site: ?struct { pc: usize, base: usize, protected: bool } = null,
 
+    pub fn isYieldable(self: *NativeContext) bool {
+        const thread = self.environment.current_thread orelse return false;
+        if (thread.is_main or thread.state == null) return false;
+        const execution = self.execution orelse return false;
+        return execution.stack == &thread.state.?.stack;
+    }
+
+    pub fn closeThread(self: *NativeContext, thread: *Thread) anyerror!bool {
+        if (thread.status == .closing) {
+            try self.environment.setError(.{ .string = "cannot close a closing coroutine" });
+            return false;
+        }
+        if (thread.status == .normal or thread.is_main or thread.status == .running) {
+            try self.environment.setError(.{ .string = if (thread.status == .normal)
+                "cannot close a normal coroutine"
+            else if (thread.is_main)
+                "cannot close running main coroutine"
+            else
+                "cannot close a non-suspended coroutine" });
+            return error.LuaError;
+        }
+        if (thread.status == .dead) {
+            if (thread.last_error) |error_value| {
+                try self.environment.setError(error_value);
+                thread.last_error = null;
+                return false;
+            }
+            return true;
+        }
+        const state = thread.state orelse {
+            thread.status = .dead;
+            return true;
+        };
+        // Mark it non-suspended before invoking closers. A closer may call
+        // coroutine.close on its own thread; Lua reports that as non-closeable
+        // rather than recursively unwinding the same frame list.
+        thread.status = .closing;
+        var execution: Execution = .{
+            .allocator = state.scratch_arena.allocator(),
+            .environment = self.environment,
+            .env = self.environment,
+            .stack = &state.stack,
+            .pool = &state.pool,
+            .transfer = &state.transfer,
+            .native_output = &state.native_output,
+            .protected_output = &state.protected_output,
+            .parent = self.execution,
+            .native_depth = (self.execution orelse return error.CallbackRequiresVm).native_depth + 1,
+            .scratch_heap = &state.scratch_heap,
+        };
+        defer execution.native_roots.deinit(self.environment.heap());
+        var failure: ?anyerror = null;
+        var index = state.stack.items.len;
+        while (index != 0) {
+            index -= 1;
+            execution.closeFrame(state.stack.items[index], 0, null) catch |err| {
+                failure = err;
+            };
+        }
+        state.deinit(self.environment.heap(), self.environment);
+        self.environment.heap().destroy(state);
+        thread.state = null;
+        thread.entry = .nil;
+        thread.pending = null;
+        thread.status = .dead;
+        if (failure) |err| {
+            if (self.environment.last_error == null) try self.environment.setError(.{ .string = @errorName(err) });
+            return false;
+        }
+        return true;
+    }
+
+    pub fn closeCurrent(self: *NativeContext) anyerror!void {
+        const thread = self.environment.current_thread orelse return error.CallbackRequiresVm;
+        if (thread.is_main) {
+            try self.environment.setError(.{ .string = "cannot close running main coroutine" });
+            return error.LuaError;
+        }
+        thread.status = .closing;
+        return error.CoroutineClosed;
+    }
+
     pub fn resumeThread(self: *NativeContext, thread: *Thread, args: []const Constant) anyerror!void {
         const caller = self.execution orelse return error.CallbackRequiresVm;
         if (thread.status != .suspended or thread.is_main) {
@@ -237,7 +322,6 @@ pub const NativeContext = struct {
                 "cannot resume non-suspended coroutine" });
             return error.LuaError;
         }
-        if (caller.native_depth >= 16) return error.CallDepthExceeded;
         const env = self.environment;
         const previous = env.current_thread orelse try env.mainThread();
         thread.status = .running;
@@ -251,6 +335,8 @@ pub const NativeContext = struct {
             thread.resumer = null;
             thread.status = if (suspended) .suspended else .dead;
             if (!suspended) {
+                if (env.last_error) |error_value|
+                    thread.last_error = env.ownValue(error_value) catch null;
                 thread.entry = .nil;
                 thread.pending = null;
                 thread.deinit(env);
@@ -302,7 +388,10 @@ pub const NativeContext = struct {
             .native_output = &state.native_output,
             .protected_output = &state.protected_output,
             .shared_steps = caller.shared_steps orelse &caller.steps,
-            .native_depth = caller.native_depth + 1,
+            // A coroutine resume is a VM state transition, not another
+            // synchronous native callback. Nested filters may legitimately
+            // create hundreds of coroutine wrappers.
+            .native_depth = caller.native_depth,
             .parent = caller,
             .scratch_heap = &state.scratch_heap,
             .string_budget = state.string_budget,
@@ -314,6 +403,7 @@ pub const NativeContext = struct {
             state.literal_strings = execution.literal_strings;
         }
         var completed = false;
+        var closed = false;
         if (thread.pending) |pending| {
             thread.pending = null;
             const completion = execution.deliver(pending.site, pending.prefixes, args) catch |err|
@@ -327,6 +417,10 @@ pub const NativeContext = struct {
                     suspended = true;
                     break;
                 }
+                if (err == error.CoroutineClosed) {
+                    closed = true;
+                    break;
+                }
                 switch (try execution.recover(err)) {
                     .resumed => continue,
                     .root => break,
@@ -334,7 +428,18 @@ pub const NativeContext = struct {
             };
             break;
         }
-        for (state.transfer.items) |value|
+        if (closed) {
+            var closed_error: ?anyerror = null;
+            var close_index = state.stack.items.len;
+            while (close_index != 0) {
+                close_index -= 1;
+                execution.closeFrame(state.stack.items[close_index], 0, null) catch |err| {
+                    closed_error = err;
+                };
+            }
+            if (closed_error) |err| return err;
+        }
+        if (!closed) for (state.transfer.items) |value|
             try self.output.append(env.heap(), try env.ownValue(value));
     }
 
@@ -440,6 +545,9 @@ pub const NativeContext = struct {
 pub fn protectedCall(_: *NativeContext, _: []const Constant) anyerror![]const Constant {
     return error.ProtectedCallRequiresVm;
 }
+pub fn protectedCallWithHandler(_: *NativeContext, _: []const Constant) anyerror![]const Constant {
+    return error.ProtectedCallRequiresVm;
+}
 
 pub fn coroutineYield(_: *NativeContext, _: []const Constant) anyerror![]const Constant {
     return error.YieldRequiresVm;
@@ -492,11 +600,11 @@ pub const Upvalue = struct {
     index: usize = 0,
     closed: Constant = .nil,
 
-    fn get(self: *Upvalue) !Constant {
+    pub fn get(self: *Upvalue) !Constant {
         return if (self.frame) |frame| try readRegister(frame.registers.items, self.index) else self.closed;
     }
 
-    fn set(self: *Upvalue, env: *Environment, value: Constant) !void {
+    pub fn set(self: *Upvalue, env: *Environment, value: Constant) !void {
         if (self.frame) |frame| {
             frame.registers.items[self.index] = value;
         } else {
@@ -912,6 +1020,7 @@ fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototy
     defer execution.literal_strings.deinit(heap);
     while (true) {
         const result = execution.run() catch |err| {
+            if (err == error.CoroutineClosed) return err;
             switch (try execution.recover(err)) {
                 .resumed => continue,
                 .root => |value| {
@@ -1669,6 +1778,15 @@ const Execution = struct {
                 callee = method;
                 continue;
             }
+            if (callee == .native and callee.native == protectedCallWithHandler) {
+                if (self.transfer.items.len < 2)
+                    return self.callFailure(site, prefixes, error.ArgumentLimitExceeded);
+                if (prefixes >= 128) return self.callFailure(site, prefixes, error.CallDepthExceeded);
+                prefixes += 1;
+                _ = self.transfer.orderedRemove(1);
+                callee = self.transfer.orderedRemove(0);
+                continue;
+            }
             if (callee != .native or callee.native != protectedCall) break;
             if (self.transfer.items.len == 0) {
                 self.env.setError(.{ .string = "bad argument #1 to 'pcall' (value expected)" }) catch |err|
@@ -1718,8 +1836,10 @@ const Execution = struct {
                 .execution = self,
                 .call_site = .{ .pc = pc, .base = a, .protected = prefixes != 0 },
             };
-            const returned = callee.native(&context, self.transfer.items) catch |err|
+            const returned = callee.native(&context, self.transfer.items) catch |err| {
+                if (err == error.CoroutineClosed) return err;
                 return self.callFailure(site, prefixes, err);
+            };
             if (returned.len > max_values) return self.callFailure(site, prefixes, error.ResultLimitExceeded);
             // Native results may borrow temporary buffers. Publish immutable
             // session values before they reach registers, captures, or tables.
@@ -1823,8 +1943,13 @@ const Execution = struct {
             frame.to_be_closed[index] = false;
             const value = try readRegister(frame.registers.items, index);
             _ = self.invokeOne(metamethod(self.env, value, "__close"), &.{ value, reason }) catch |err| {
-                failure = err;
-                reason = try self.errorValue(err);
+                if (err == error.CoroutineYield) {
+                    failure = error.LuaError;
+                    reason = try self.env.ownValue(.{ .string = "attempt to yield from a closing coroutine" });
+                } else {
+                    failure = err;
+                    reason = try self.errorValue(err);
+                }
                 self.native_roots.items[start] = reason;
                 continue;
             };

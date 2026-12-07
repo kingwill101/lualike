@@ -270,6 +270,7 @@ pub fn Library(comptime Core: type) type {
             try env.set("select", .{ .native = Common.selectValues });
             try env.set("error", .{ .native = Common.errorValues });
             try env.set("pcall", .{ .native = Core.protectedCall });
+            try env.set("xpcall", .{ .native = Core.protectedCallWithHandler });
             try env.set("_G", .{ .table = try env.globalTable() });
             try env.set("_VERSION", .{ .string = "Lua 5.5" });
         }

@@ -1,6 +1,4 @@
 //! Thread identities, owned suspension state, and result-preserving resume/wrap.
-//! Closing suspended threads and yielding across synchronous callbacks are not
-//! implemented here.
 pub fn Library(comptime Core: type) type {
     return struct {
         const Value = Core.Constant;
@@ -36,6 +34,32 @@ pub fn Library(comptime Core: type) type {
             try ctx.output.append(ctx.environment.heap(), .{ .string = @tagName(thread.status) });
             return ctx.output.items;
         }
+        fn isYieldable(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const explicit = args.len != 0 and args[0] != .nil;
+            const thread = if (!explicit)
+                ctx.environment.current_thread orelse try ctx.environment.mainThread()
+            else
+                try threadArgument(ctx, args);
+            const yieldable = if (explicit)
+                thread.status == .suspended or
+                    (thread.status == .running and ctx.isYieldable())
+            else
+                ctx.isYieldable();
+            try ctx.output.append(ctx.environment.heap(), .{ .boolean = yieldable });
+            return ctx.output.items;
+        }
+        fn close(ctx: *Context, args: []const Value) anyerror![]const Value {
+            if (args.len == 0) {
+                try ctx.closeCurrent();
+                unreachable;
+            }
+            const thread = try threadArgument(ctx, args);
+            const ok = try ctx.closeThread(thread);
+            try ctx.output.append(ctx.environment.heap(), .{ .boolean = ok });
+            if (!ok and ctx.environment.last_error != null)
+                try ctx.output.append(ctx.environment.heap(), try ctx.environment.ownValue(ctx.environment.last_error.?));
+            return ctx.output.items;
+        }
         fn resumeCoroutine(ctx: *Context, args: []const Value) anyerror![]const Value {
             const thread = try threadArgument(ctx, args);
             try ctx.output.append(ctx.environment.heap(), .{ .boolean = true });
@@ -43,7 +67,10 @@ pub fn Library(comptime Core: type) type {
                 const message = if (err == error.LuaError and ctx.environment.last_error != null)
                     try ctx.environment.ownValue(ctx.environment.last_error.?)
                 else
-                    Value{ .string = @errorName(err) };
+                    Value{ .string = if (err == error.CallDepthExceeded)
+                        "stack overflow"
+                    else
+                        @errorName(err) };
                 ctx.output.clearRetainingCapacity();
                 try ctx.output.appendSlice(ctx.environment.heap(), &.{ .{ .boolean = false }, message });
                 ctx.environment.clearError();
@@ -96,6 +123,8 @@ pub fn Library(comptime Core: type) type {
             try module.set(.{ .string = "running" }, .{ .native = running });
             try module.set(.{ .string = "create" }, .{ .native = create });
             try module.set(.{ .string = "status" }, .{ .native = status });
+            try module.set(.{ .string = "isyieldable" }, .{ .native = isYieldable });
+            try module.set(.{ .string = "close" }, .{ .native = close });
             try module.set(.{ .string = "resume" }, .{ .native = resumeCoroutine });
             try module.set(.{ .string = "wrap" }, .{ .native = wrap });
             try module.set(.{ .string = "yield" }, .{ .native = Core.coroutineYield });

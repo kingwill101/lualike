@@ -6,6 +6,12 @@ const numbers = @import("../../shared/base_operations.zig");
 pub fn Library(comptime Core: type) type {
     return struct {
         fn getInfo(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 1 and args[0] == .integer) {
+                const table = try ctx.environment.newTable();
+                try table.set(.{ .string = "what" }, .{ .string = "C" });
+                try ctx.output.append(ctx.environment.heap(), .{ .table = table });
+                return ctx.output.items;
+            }
             if (args.len < 2 or args[1] != .string) return error.UnsupportedDebugOptions;
             for (args[1].string) |option| {
                 if (option != 'n') return error.UnsupportedDebugOptions;
