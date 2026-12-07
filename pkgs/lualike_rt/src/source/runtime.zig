@@ -1,3 +1,14 @@
+//! Source-engine session, parser bridge, and C-compatible source ABI.
+//!
+//! This is the native source interpreter. It owns the source engine's value
+//! representation and libraries and is intentionally separate from the
+//! register bytecode VM. The bytecode engine may share frontend and utility
+//! modules, but source execution never relies on bytecode execution as an
+//! implicit fallback.
+//!
+//! The session layer owns process-facing state and the allocator used by the
+//! source runtime. Exported ABI calls retain only the result data promised by
+//! the ABI; borrowed input pointers are valid for the duration of the call.
 const std = @import("std");
 const mem = std.mem;
 const pattern = @import("../shared/pattern.zig");

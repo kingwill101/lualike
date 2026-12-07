@@ -1,3 +1,8 @@
+//! Bytecode standard-library conversions between Lua values and host forms.
+//!
+//! This library owns the Lua-facing conversion functions while the VM owns
+//! value representation and allocation. Returned strings and tables must be
+//! created through the environment so they remain visible to the collector.
 const std = @import("std");
 const vm = @import("../vm.zig");
 const ext = @import("extension.zig");

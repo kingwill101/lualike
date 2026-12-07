@@ -1,4 +1,14 @@
-//! Reusable VM frames. Open captures address a frame/index, not a movable slot.
+//! Call-frame storage for the native register VM.
+//!
+//! A frame owns the register array and the pending-call state for one active
+//! Lua function. `reset` reuses a frame and therefore must clear references to
+//! the previous function, arguments, and suspended operation before publishing
+//! the new call. `close` performs lexical-scope cleanup, including captured
+//! locals and to-be-closed values.
+//!
+//! Frame registers contain VM values, not borrowed Dart objects. Values that
+//! escape the frame must be retained by the environment or another owning
+//! object before the frame is reused.
 const std = @import("std");
 
 const reset_tripwire = @import("../testing/tripwire.zig").module(enum { register_storage, vararg_storage }, error{OutOfMemory});
@@ -23,6 +33,11 @@ pub const PendingOp = union(enum) {
     newindex: struct { pc: u32 },
 };
 
+/// Produces the call-frame type for a VM value/function/cell representation.
+///
+/// The generic parameters keep frame storage independent of the concrete
+/// engine while allowing the frame to retain exactly the pointers used by that
+/// engine.
 pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type) type {
     return struct {
         const Self = @This();
@@ -61,6 +76,11 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         pending_op: ?PendingOp = null,
         unwind_reason: ?Value = null,
 
+        /// Reinitializes a frame for a new invocation or tail call.
+        ///
+        /// Capacity is reserved before the active function and unwind state
+        /// are replaced. This ordering is essential: an allocation failure
+        /// must leave the previous invocation available for error unwinding.
         pub fn reset(self: *Self, allocator: std.mem.Allocator, function: *const Function, args: []const Value, base: usize, count: ?usize) !void {
             const proto = function.prototype;
             const extra = if (proto.flags & 3 != 0) args.len -| proto.parameter_count else 0;
@@ -101,6 +121,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.protected_prefixes = 0;
         }
 
+        /// Grows the register file and initializes new slots to null.
         pub fn ensureRegisters(self: *Self, allocator: std.mem.Allocator, count: usize) !void {
             if (count > @import("limits.zig").max_values) return error.ResultLimitExceeded;
             if (count <= self.registers.items.len) return;
@@ -109,6 +130,11 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             @memset(self.registers.items[old_len..], null);
         }
 
+        /// Closes captured cells at and above `base`.
+        ///
+        /// Each cell is attempted even when another closer fails. The first
+        /// error is returned after all reachable capture slots have been
+        /// detached from the frame.
         pub fn close(self: *Self, environment: anytype, base: usize) !void {
             var failure: ?anyerror = null;
             if (base >= self.captures.items.len) return;
@@ -124,6 +150,8 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             if (failure) |err| return err;
         }
 
+        /// Releases frame-owned buffers; the function and captured cells are
+        /// borrowed and must be released by the environment/closure owners.
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             self.captures.deinit(allocator);
             self.protected_handlers.deinit(allocator);

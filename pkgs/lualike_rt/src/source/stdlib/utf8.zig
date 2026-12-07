@@ -1,3 +1,8 @@
+//! UTF-8-library functions for the source interpreter.
+//!
+//! This adapter validates scalar arguments and creates source-engine strings;
+//! byte decoding and encoding rules come from Zig/shared helpers rather than
+//! from the bytecode VM.
 const std = @import("std");
 
 pub fn Library(comptime Core: type) type {

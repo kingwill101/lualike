@@ -1,4 +1,16 @@
-//! An execution stack for suspending a host operation. The driver
+//! An execution stack for suspending a host operation.
+//!
+//! The driver always runs embedder callbacks on its original stack. A
+//! suspended VM owns its frames, native callback locals, and cleanup scopes
+//! until the next resume. Unix targets use a Zig fiber when available;
+//! Windows uses the companion fiber implementation.
+//!
+//! A continuation is not a general-purpose thread. It is a bounded execution
+//! context for one VM job and must be resumed or destroyed by the same session
+//! that created it. The allocated stack is owned by the continuation and is
+//! released by `deinit`.
+//!
+//! The driver
 //! always runs embedder callbacks on its original stack. A suspended VM owns
 //! its frames, native callback locals and cleanup scopes until the next resume.
 const std = @import("std");
@@ -25,6 +37,10 @@ pub const Continuation = if (windows) @import("windows_continuation.zig") else i
     arg: *anyopaque,
     threadlocal var starting: ?*Self = null;
 
+    /// Allocates the alternate stack and prepares a continuation for `job`.
+    ///
+    /// `arg` is borrowed by the continuation and must remain valid until
+    /// `resumeRun` reports completion or `deinit` is called.
     pub fn init(arg: *anyopaque, job: *const fn (*anyopaque) void) !Self {
         const guard_size = std.heap.pageSize();
         const stack = try std.heap.page_allocator.alloc(u8, stack_size + guard_size);
@@ -47,7 +63,7 @@ pub const Continuation = if (windows) @import("windows_continuation.zig") else i
         unreachable;
     }
 
-    /// Returns true when the job has completed.
+    /// Resumes the job and returns true after it has completed.
     pub fn resumeRun(self: *Self) bool {
         std.debug.assert(self.state == .fresh or self.state == .waiting);
         const previous = starting;
@@ -58,12 +74,14 @@ pub const Continuation = if (windows) @import("windows_continuation.zig") else i
         return self.state == .finished;
     }
 
+    /// Returns control to the embedder while preserving the VM stack.
     pub fn suspendRun(self: *Self) void {
         std.debug.assert(self.state == .running);
         self.state = .waiting;
         _ = fiber.contextSwitch(&.{ .old = &self.vm, .new = &self.caller });
     }
 
+    /// Releases the alternate stack and clears continuation state.
     pub fn deinit(self: *Self) void {
         std.debug.assert(self.state == .finished or self.state == .fresh);
         // The guard page cannot be overwritten by Allocator.free in safety builds.

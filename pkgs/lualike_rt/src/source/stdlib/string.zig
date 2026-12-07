@@ -1,3 +1,8 @@
+//! String-library functions for the source interpreter.
+//!
+//! Pattern matching is delegated to the shared Lua-pattern implementation;
+//! this module converts matches, captures, and byte-oriented operations into
+//! source-engine values.
 const std = @import("std");
 const pattern = @import("../../shared/pattern.zig");
 

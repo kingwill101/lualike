@@ -1,4 +1,10 @@
 //! Scoped GC roots held by native operations across Lua callbacks.
+//!
+//! Native callbacks and FFI requests can keep VM values alive while the normal
+//! Lua stack is suspended or while Dart is processing a request. This module
+//! records those values as explicit roots. Roots are borrowed by the collector
+//! during tracing and must be removed on success, failure, cancellation, and
+//! session close.
 const std = @import("std");
 const Value = @import("vm.zig").Constant;
 const max_values = @import("limits.zig").max_values;
@@ -9,6 +15,10 @@ pub const NativeRoots = struct {
     start: usize,
     count: usize,
 
+    /// Appends a nested root scope to `stack`.
+    ///
+    /// The returned guard records the exact range it added. If reserve or
+    /// append fails, the parent scope remains unchanged.
     pub fn push(stack: *std.ArrayList(Value), allocator: std.mem.Allocator, values: []const Value) !NativeRoots {
         const start = stack.items.len;
         if (values.len > max_values -| start) return error.ResultLimitExceeded;
@@ -17,11 +27,13 @@ pub const NativeRoots = struct {
         return .{ .stack = stack, .start = start, .count = values.len };
     }
 
+    /// Replaces one value in the scope without changing its size.
     pub fn set(self: NativeRoots, index: usize, value: Value) void {
         std.debug.assert(index < self.count);
         self.stack.items[self.start + index] = value;
     }
 
+    /// Pops this scope. Scopes must be destroyed in LIFO order.
     pub fn deinit(self: NativeRoots) void {
         std.debug.assert(self.stack.items.len == self.start + self.count);
         self.stack.shrinkRetainingCapacity(self.start);

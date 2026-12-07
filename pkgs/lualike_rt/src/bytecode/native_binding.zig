@@ -1,4 +1,13 @@
-//! Lua closures that bind one captured value to a native callback.
+//! Native host-function registration and callback value conversion.
+//!
+//! This module is the boundary between bytecode function calls and embedder
+//! callbacks. It translates VM constants into the callback ABI and translates
+//! the callback result back into a VM value. Scalars may be copied; tables,
+//! functions, userdata, and threads require explicit session-owned handles.
+//!
+//! Callback arguments and returned buffers are borrowed according to the ABI
+//! contract. A callback must not retain a pointer after returning unless the
+//! value has first been copied or registered as a handle.
 const std = @import("std");
 const vm = @import("vm.zig");
 const opcodes = @import("opcodes.zig");

@@ -1,3 +1,8 @@
+//! Table-library functions for the source interpreter.
+//!
+//! `Library(Core)` is specialized against the source engine's table and value
+//! types. Mutating operations must use the source engine's allocation and
+//! ownership helpers so table entries remain visible to its collector.
 pub fn Library(comptime Core: type) type {
     return struct {
         const State = Core.State;

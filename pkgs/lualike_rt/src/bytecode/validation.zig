@@ -1,4 +1,14 @@
-//! Structural validation of Lua prototypes and instruction streams.
+//! Structural and resource validation for bytecode prototypes.
+//!
+//! Validation runs before execution and protects the VM from malformed
+//! offsets, invalid constant references, impossible register indices, and
+//! resource sizes outside the runtime limits. It does not prove that a chunk
+//! is semantically equivalent to source code; it establishes the invariants
+//! required by the dispatcher.
+//!
+//! Validation borrows the prototype tree. It must not mutate or retain
+//! prototype storage, and a validation failure must not transfer ownership to
+//! the execution environment.
 const std = @import("std");
 const opcodes = @import("opcodes.zig");
 const field = opcodes.field;

@@ -1,4 +1,13 @@
-//! Transfer frames between the active call stack and its reuse pool.
+//! Reusable call-frame allocation and cleanup.
+//!
+//! The pool separates frame lifetime from Lua call lifetime. Pushing a frame
+//! may grow the active stack or the spare-frame pool, so every allocation
+//! failure must leave both lists consistent. Popping a frame returns its
+//! storage to the pool only after the frame has released registers, captures,
+//! and pending operations.
+//!
+//! Tripwire points in this module exercise the boundaries where a failed
+//! reserve must not leave a half-pushed frame visible to the VM.
 const std = @import("std");
 const vm = @import("vm.zig");
 const Frame = @import("frame.zig").Frame(vm.Constant, vm.Closure, vm.Upvalue);

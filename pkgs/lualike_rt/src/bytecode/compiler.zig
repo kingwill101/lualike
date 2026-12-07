@@ -1,5 +1,15 @@
-//! Initial bounded Lua-source lowering. Emits real VM instructions, never AST
-//! execution. Unsupported statements/expressions are compilation errors.
+//! Bounded source-to-register-bytecode compiler.
+//!
+//! The compiler consumes the shared frontend AST and emits a native bytecode
+//! prototype. It owns register assignment, lexical bindings, upvalue
+//! resolution, jump patching, constants, and call-result conventions. It is
+//! intentionally bounded; unsupported syntax or resource exhaustion returns a
+//! diagnostic instead of silently selecting the source interpreter.
+//!
+//! Compiler scratch state may borrow AST nodes, while the emitted prototype
+//! owns its instruction and constant storage. The emitter must either finish
+//! and transfer the prototype to its caller or release every partially built
+//! list through `deinit`.
 const std = @import("std");
 const parser = @import("../frontend/parser.zig");
 const vm = @import("vm.zig");
@@ -11,12 +21,22 @@ pub const Diagnostic = readonly.Diagnostic;
 /// the 257-element regression case).
 pub const max_source_tokens = 4096;
 
+/// Compiles source and returns an allocator-owned bytecode prototype.
+///
+/// The parser arena is temporary; the returned prototype owns its emitted
+/// instruction, constant, child, and debug slices through `allocator`.
+/// Compilation diagnostics are freed before returning an error.
 pub fn compile(allocator: std.mem.Allocator, source: []const u8) !*vm.Prototype {
     var diagnostic: Diagnostic = .{};
     defer if (diagnostic.message) |message| allocator.free(message);
     return compileDiagnosed(allocator, source, &diagnostic);
 }
 
+/// Compiles source while preserving a caller-owned diagnostic record.
+///
+/// The diagnostic message, when present, is allocated from `allocator`.
+/// Callers own that message after this function returns and must free it when
+/// the diagnostic is no longer needed.
 pub fn compileDiagnosed(allocator: std.mem.Allocator, source: []const u8, diagnostic: *Diagnostic) !*vm.Prototype {
     if (source.len > vm.max_chunk_bytes) return error.ChunkLimitExceeded;
     var lexer = parser.Lexer.init(source);
@@ -60,6 +80,10 @@ pub fn compileDiagnosed(allocator: std.mem.Allocator, source: []const u8, diagno
     return prototype;
 }
 
+/// Mutable compiler state for one function prototype.
+///
+/// Nested function emitters point at their parent for lexical resolution.
+/// Lists are scratch state until `finish` transfers them into a prototype.
 const Emitter = struct {
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -87,6 +111,7 @@ const Emitter = struct {
     parameters: usize = 0,
     flags: u8 = 1,
 
+    /// Releases all scratch lists that were not transferred by `finish`.
     fn deinit(self: *Emitter) void {
         if (self.jump_plan) |*plan| plan.deinit();
         self.label_pcs.deinit(self.allocator);
@@ -105,6 +130,10 @@ const Emitter = struct {
         self.loops.deinit(self.allocator);
     }
 
+    /// Emits the function body and transfers completed lists into a prototype.
+    ///
+    /// The caller must not call `deinit` on transferred lists; `toOwnedSlice`
+    /// leaves those lists empty while the returned prototype owns the buffers.
     fn finish(self: *Emitter, statements: []const *parser.Stat, end_line: u32) anyerror!vm.Prototype {
         if (self.parent == null) _ = try self.resolveUpvalue("_ENV");
         self.jump_plan = try jumps.analyze(self.allocator, self.allocator, self.source, statements, self.diagnostic);
@@ -142,6 +171,7 @@ const Emitter = struct {
         return error.SourceCompileLimit;
     }
 
+    /// Records a local binding and its debug lifetime.
     fn bind(self: *Emitter, name: []const u8, register: u8) !void {
         const owned = try self.allocator.dupe(u8, name);
         const index = self.debug_locals.items.len;
@@ -154,6 +184,7 @@ const Emitter = struct {
         try self.locals.append(self.allocator, .{ .name = owned, .register = register, .debug_index = index });
     }
 
+    /// Closes locals created after `saved` and restores register allocation.
     fn closeScope(self: *Emitter, saved: usize, register: usize) !void {
         try self.closeLocals(saved);
         for (self.locals.items[saved..]) |binding|
@@ -162,6 +193,7 @@ const Emitter = struct {
         self.next_register = register;
     }
 
+    /// Resolves a lexical capture, recursively creating parent descriptors.
     fn resolveUpvalue(self: *Emitter, name: []const u8) !?u8 {
         const environment = std.mem.eql(u8, name, "_ENV");
         if (!environment and self.globalDepth(name) != null) return null;

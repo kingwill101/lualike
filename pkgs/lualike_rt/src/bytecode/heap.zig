@@ -1,3 +1,14 @@
+//! Allocation accounting used by the native bytecode environment.
+//!
+//! `Heap` wraps a backing allocator and records requested bytes, allocation
+//! pressure, optional call-site traces, and the test-only allocation limit.
+//! It is not a garbage collector: freeing an allocation updates accounting,
+//! while unreachable Lua objects are reclaimed by `Environment.collect`.
+//!
+//! The allocator returned by `allocator()` borrows the `Heap`; the heap must
+//! outlive every allocation made through that allocator. Allocation failures
+//! intentionally pass through unchanged so Tripwire and collection tests can
+//! verify cleanup paths.
 const std = @import("std");
 
 /// Tracks live requested bytes, including arena backing slabs but not their

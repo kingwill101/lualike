@@ -1,3 +1,8 @@
+//! Math-library functions for the source interpreter.
+//!
+//! `Library(Core)` adapts shared numeric rules to the source engine's value
+//! representation. The pseudo-random generator is state owned by this
+//! library, while formatting and logarithm semantics are shared utilities.
 const logarithm = @import("../../shared/math.zig").logarithm;
 
 /// Math library implementations. Core supplies the runtime value types and

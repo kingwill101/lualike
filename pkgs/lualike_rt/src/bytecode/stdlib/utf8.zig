@@ -1,3 +1,8 @@
+//! Bytecode UTF-8 standard-library bindings.
+//!
+//! The shared UTF-8 module performs validation and code-point decoding. This
+//! adapter converts those results into VM values and reports Lua-compatible
+//! argument errors without exposing shared buffers to the caller.
 const std = @import("std");
 const codec = @import("../../shared/utf8.zig");
 const numbers = @import("../../shared/base_operations.zig");

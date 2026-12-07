@@ -1,4 +1,10 @@
-//! Environment-owned userdata payloads. File handles are borrowed from the host.
+//! Userdata wrappers owned by the bytecode environment.
+//!
+//! Userdata carries host resources, currently including file-backed values.
+//! The VM treats the payload as opaque while the standard libraries perform
+//! type checks and resource operations. Finalization must release the host
+//! resource exactly once, including when allocation or session shutdown is
+//! interrupted by an error.
 const std = @import("std");
 
 pub fn FileUserdata(comptime Table: type) type {

@@ -1,3 +1,8 @@
+//! Module/package library for the source interpreter.
+//!
+//! The package tables track loaded and preloaded modules and delegate source
+//! reads to the source runtime's file/search-path implementation. Module
+//! values remain owned by the source environment and are cached by name.
 const std = @import("std");
 
 pub fn Library(comptime Core: type) type {

@@ -95,13 +95,29 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return self.tracked.allocator();
         }
 
+        /// Reports whether the embedder installed a callback for `op`.
+        ///
+        /// Capability presence is tracked separately from callback execution
+        /// so a host can intentionally provide an operation that returns a
+        /// Lua error.
         pub fn provides(self: *Self, op: Service) bool {
             return self.service_mask & (@as(u32, 1) << @intFromEnum(op)) != 0;
         }
+
+        /// Calls an installed host provider with a borrowed argument slice.
+        ///
+        /// The returned value is borrowed until the caller retains it. Missing
+        /// capabilities and missing callback context are reported as
+        /// `MissingHost`; no platform fallback is attempted here.
         pub fn service(self: *Self, op: Service, args: []const Value) !Value {
             if (!self.provides(op)) return error.MissingHost;
             return (self.service_call orelse return error.MissingHost)(self.host.context orelse return error.MissingHost, op, args);
         }
+        /// Reads a module through the virtual-file callback or module service.
+        ///
+        /// The returned bytes are copied into `allocator` ownership. A null
+        /// result means that the provider does not contain the path; callers
+        /// may then apply their own search-path policy.
         pub fn readHostFile(self: *Self, allocator: std.mem.Allocator, path: []const u8, limit: usize) !?[]u8 {
             if (try self.host.readVirtual(allocator, path, limit)) |contents| return contents;
             if (!self.provides(.module_file)) return null;
@@ -118,6 +134,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             }
         }
 
+        /// Writes stdout using the injected service, sink, or standalone
+        /// platform fallback in that order.
         pub fn writeOutput(self: *Self, bytes: []const u8) !void {
             if (self.provides(.stdout_write)) {
                 try self.checkStreamReply(try self.service(.stdout_write, &.{.{ .string = bytes }}));
@@ -128,6 +146,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             }
         }
 
+        /// Writes stderr while preserving host error replies as Lua errors.
         pub fn writeErrorOutput(self: *Self, bytes: []const u8) !void {
             if (self.provides(.stderr_write)) {
                 try self.checkStreamReply(try self.service(.stderr_write, &.{.{ .string = bytes }}));
@@ -142,6 +161,12 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             }
         }
 
+        /// Releases every object owned by the environment.
+        ///
+        /// Destruction drains finalizers and retired host handles before
+        /// freeing backing arrays. It is idempotent only in the sense that
+        /// callers must invoke it once; after return no environment pointer or
+        /// allocator borrowed from it remains valid.
         pub fn deinit(self: *Self) void {
             self.clearError();
             _ = self.sweep(std.math.maxInt(usize));
@@ -187,6 +212,10 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             self.tracked.trace.deinit(self.allocator);
         }
 
+        /// Allocates and registers a thread that initially enters `entry`.
+        ///
+        /// The environment owns the returned pointer and the thread becomes a
+        /// GC root while it is registered in `threads`.
         pub fn newThread(self: *Self, entry: Value) !*ThreadType {
             if (self.closure_budget < @sizeOf(ThreadType)) return error.ClosureMemoryLimit;
             const thread = try self.heap().create(ThreadType);
@@ -197,6 +226,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return thread;
         }
 
+        /// Returns the session's singleton main thread, creating it lazily.
         pub fn mainThread(self: *Self) !*ThreadType {
             if (self.main_thread) |thread| return thread;
             const thread = try self.newThread(.nil);
@@ -206,6 +236,10 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return thread;
         }
 
+        /// Allocates and registers an environment-owned table.
+        ///
+        /// The table receives the environment's string store and memory
+        /// budget. On failure it is not appended to the table registry.
         pub fn newTable(self: *Self) !*TableType {
             if (self.table_budget < @sizeOf(TableType)) return error.TableMemoryLimit;
             const allocator = self.heap();
@@ -217,6 +251,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return table;
         }
 
+        /// Installs a metatable and registers `__gc` tables for finalization.
         pub fn setTableMetatable(self: *Self, table: *TableType, meta: ?*TableType) !void {
             if (!table.finalizer_registered and meta != null and meta.?.get(.{ .string = "__gc" }) != .nil) {
                 try self.finalizers.append(self.heap(), table);
@@ -225,6 +260,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             table.metatable = meta;
         }
 
+        /// Returns the registry table and initializes its reserved references.
         pub fn registryTable(self: *Self) !*TableType {
             if (self.registry) |registry| return registry;
             const registry = try self.newTable();
@@ -244,6 +280,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return if (hook == .function or hook == .native) hook else null;
         }
 
+        /// Returns the session-global table, creating it on first access.
         pub fn globalTable(self: *Self) !*TableType {
             if (self.globals) |table| return table;
             const table = try self.newTable();
@@ -263,6 +300,10 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return userdata;
         }
 
+        /// Creates a provisional file userdata before a host open operation.
+        ///
+        /// The caller must invoke `finishFileOpen` after the provider returns,
+        /// including on failure, so an unused wrapper does not remain rooted.
         pub fn beginFileOpen(self: *Self) !*UserdataType {
             const file = try self.newFileUserdata(null);
             file.open_pending = true;
@@ -293,6 +334,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return id;
         }
 
+        /// Returns `package.loaded`, initializing package tables and `_G`.
         pub fn loadedModules(self: *Self) !*TableType {
             if (self.loaded_modules) |table| return table;
             const loaded = try self.newTable();
@@ -308,16 +350,19 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return loaded;
         }
 
+        /// Returns the package preload table, initializing package state first.
         pub fn preloadModules(self: *Self) !*TableType {
             _ = try self.loadedModules();
             return self.preloaded_modules.?;
         }
 
+        /// Publishes an environment-owned module under its package name.
         pub fn registerModule(self: *Self, name: []const u8, table: *TableType) !void {
             const loaded = try self.loadedModules();
             try TableType.registerModule(try self.globalTable(), loaded, name, table);
         }
 
+        /// Allocates a captured-local cell owned by the environment.
         pub fn newCell(self: *Self) !*Cell {
             if (self.closure_budget < @sizeOf(Cell)) return error.ClosureMemoryLimit;
             const allocator = self.heap();
@@ -329,6 +374,10 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return cell;
         }
 
+        /// Allocates a closure and its upvalue slots for `prototype`.
+        ///
+        /// Tripwire checks occur before each ownership transfer so a failed
+        /// closure allocation cannot leave a slot or function registered.
         pub fn newFunction(self: *Self, prototype: anytype) !*Function {
             const cost = @sizeOf(Function) + prototype.upvalue_count * @sizeOf(*Cell);
             if (self.closure_budget < cost) return error.ClosureMemoryLimit;
@@ -345,6 +394,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return function;
         }
 
+        /// Returns the session string store, creating it lazily.
         pub fn strings(self: *Self) !*@import("strings.zig").StringStore {
             if (self.string_store) |store| return store;
             const allocator = self.heap();
@@ -359,6 +409,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return .{ .string = try (try self.strings()).own(value.string) };
         }
 
+        /// Copies bytes into the session string store and returns an owned value.
         pub fn createString(self: *Self, bytes: []const u8) !Value {
             return .{ .string = try (try self.strings()).create(bytes) };
         }
@@ -382,6 +433,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             self.last_error = null;
         }
 
+        /// Replaces the pending error with an environment-owned value.
         pub fn setError(self: *Self, value: Value) !void {
             const owned = try self.ownCapture(value);
             self.clearError();
@@ -406,6 +458,11 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return &root.executing;
         }
 
+        /// Transfers an arena into the environment's retained-code list.
+        ///
+        /// The arena must use the tracked heap allocator. After a successful
+        /// transfer the caller must treat its old arena as reinitialized by
+        /// this method; the environment owns the transferred slabs.
         pub fn retainPrototype(self: *Self, arena: *std.heap.ArenaAllocator, root: ?*const Prototype) !void {
             const allocator = self.heap();
             if (arena.child_allocator.ptr != allocator.ptr or arena.child_allocator.vtable != allocator.vtable)
@@ -426,6 +483,7 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             return self.ownValue(value);
         }
 
+        /// Stores a global value, copying string storage into session ownership.
         pub fn set(self: *Self, name: []const u8, value: Value) !void {
             try (try self.globalTable()).set(.{ .string = name }, value);
         }
@@ -440,6 +498,10 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             self.gc_major_bytes = self.tracked.bytes;
         }
 
+        /// Collects only the Lua heap using the supplied external roots.
+        ///
+        /// This variant is used when native/session objects must not be
+        /// traversed as ordinary VM roots.
         pub fn collectLuaHeap(self: *Self, roots: []const Value, cells: []const *Cell) !void {
             _ = self.sweep(std.math.maxInt(usize));
             try self.markGarbage(roots, cells, false, true);
@@ -447,6 +509,10 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             self.gc_major_bytes = self.tracked.bytes;
         }
 
+        /// Performs one bounded GC step and reports whether sweeping finished.
+        ///
+        /// `roots` and `cells` remain borrowed for this call. The caller must
+        /// keep them stable until the returned step completes.
         pub fn collectStep(self: *Self, roots: []const Value, cells: []const *Cell, bytes: usize) !bool {
             if (self.sweep_queue.items.len == 0) {
                 const major_growth = self.gc_major_bytes *| self.gc_params.minormajor / 100;

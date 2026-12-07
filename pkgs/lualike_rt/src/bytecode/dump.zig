@@ -8,6 +8,11 @@ strings: std.StringHashMapUnmanaged(usize) = .empty,
 strip: bool,
 const Encoder = @This();
 
+/// Serializes a prototype tree into an official Lua 5.5 binary chunk.
+///
+/// The returned byte slice is owned by `allocator`. `strip` removes optional
+/// debug names and line information but does not change executable constants or
+/// instructions.
 pub fn encode(allocator: std.mem.Allocator, prototype: vm.Prototype, strip: bool) ![]u8 {
     var e: Encoder = .{ .allocator = allocator, .strip = strip };
     defer e.bytes.deinit(allocator);

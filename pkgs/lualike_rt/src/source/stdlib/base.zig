@@ -1,3 +1,9 @@
+//! Base-library functions for the source interpreter.
+//!
+//! `Library(Core)` is specialized with the source engine so it can use that
+//! engine's value and state representation. It must not be reused as a
+//! bytecode-library implementation; the two engines intentionally own
+//! separate value layouts.
 const std = @import("std");
 const shared = @import("../../shared/base_operations.zig");
 

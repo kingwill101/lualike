@@ -1,3 +1,8 @@
+//! Debug-library functions for the source interpreter.
+//!
+//! These callbacks read source-engine state such as the current error message
+//! and call stack. They are specialized through `Library(Core)` and therefore
+//! do not create bytecode VM values.
 const std = @import("std");
 
 pub fn Library(comptime Core: type) type {

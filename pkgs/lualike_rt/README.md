@@ -84,6 +84,127 @@ The frontend is shared with the initial bytecode compiler. General source
 compilation is still incomplete. `string.dump` serializes Lua closures in
 Lua 5.5 chunk format, with optional stripping of debug information.
 
+## Contributor guide to the Zig sources
+
+The native runtime has two execution engines. They share parsing utilities and
+small language helpers, but they do not share value layouts or heap ownership:
+
+```text
+source engine
+  frontend/parser.zig
+    -> source/runtime.zig
+    -> source/stdlib/*
+
+bytecode engine
+  frontend/parser.zig
+    -> bytecode/compiler.zig
+    -> bytecode/prototype.zig
+    -> bytecode/reader.zig
+    -> bytecode/vm.zig
+    -> bytecode/stdlib/*
+```
+
+### Entry points and boundaries
+
+| File | Responsibility |
+| --- | --- |
+| `lualike_rt.zig` | Native/AOT build root. It imports the source session so the exported runtime is linked. |
+| `native.zig` | Native-assets build root. It imports the ABI surface used by generated Dart bindings. |
+| `api.zig` | Stable scalar FFI exports. It forwards calls to the session implementation and does not own VM state. |
+| `bytecode.zig` | Public Zig embedding module exposing the bytecode VM, compiler, and host-service types. |
+| `source/runtime.zig` | Source parser/session bridge and source-engine lifecycle. |
+| `frontend/parser.zig` | Lexer, recursive-descent parser, and arena-backed source AST. |
+| `frontend/goto.zig` | Lexical validation and target resolution for labels and `goto`. |
+| `frontend/readonly.zig` | Compile-time checks for readonly locals and named varargs. |
+
+### Bytecode execution path
+
+`bytecode/reader.zig` reads and validates a binary chunk into prototypes.
+`bytecode/validation.zig` checks offsets, registers, constants, and resource
+limits before execution. `bytecode/vm.zig` owns instruction dispatch, calls,
+returns, threads, and suspension. `bytecode/environment.zig` owns globals,
+modules, heap objects, host services, and GC coordination.
+
+The supporting modules have intentionally narrow responsibilities:
+
+| Area | Files | Ownership rule |
+| --- | --- | --- |
+| Function code | `prototype.zig`, `closure.zig`, `dump.zig` | Prototypes remain alive while an executing frame or closure can reach them. |
+| Calls | `frame.zig`, `frame_pool.zig`, `call_results.zig`, `call_prototype.zig` | A reused frame must release all references to the previous call first. |
+| Values | `scalar.zig`, `registers.zig`, `strings.zig`, `table.zig`, `userdata.zig` | Borrowed values may not outlive the operation; escaping values are retained by the environment or a handle. |
+| Memory | `heap.zig`, `collector.zig`, `native_roots.zig` | The tracked heap is an allocator/accounting layer; collection is performed by the environment. |
+| Host calls | `host_services.zig`, `host_continuation.zig`, `native_binding.zig` | Callbacks use explicit capabilities, borrowed buffers, and session-owned continuation state. |
+| Libraries | `libraries.zig`, `bytecode/stdlib/*` | Bytecode libraries are specialized to bytecode values and must not construct source-engine values. |
+
+### Allocation and failure invariants
+
+The runtime deliberately tests allocation failures with Tripwire and the
+tracked heap. When adding or changing an allocation:
+
+1. Identify the allocator that owns the resulting memory.
+2. Add `errdefer` cleanup before the first ownership transfer.
+3. Do not publish a partially initialized object to the VM, GC, frame, or
+   handle table.
+4. If an `ArrayList` or map buffer is transferred, document the transfer and
+   use the matching deinitializer.
+5. Preserve the failure point when it protects a specific cleanup path.
+6. Ensure cancellation, callback failure, and session close release the same
+   roots as the successful path.
+
+`testing/tripwire.zig` provides named, test-only failure injection. A Tripwire
+point should identify a meaningful ownership boundary, such as reserving call
+results, opening a file, growing a frame, or publishing a module. It should
+not be used to hide a missing cleanup path.
+
+### Suspension and host callbacks
+
+The VM may leave the calling stack while Dart or another embedder performs a
+host operation. `host_continuation.zig` owns the alternate execution stack;
+`host_services.zig` describes capabilities; `native_binding.zig` translates
+values; and `native_roots.zig` keeps values alive across the wait.
+
+The required sequence is:
+
+```text
+enter host call
+  -> retain arguments and result destination
+  -> suspend the current thread
+  -> invoke the embedder callback
+  -> resume the same thread
+  -> release temporary roots
+```
+
+The operation must not restart after resumption, return a placeholder value, or
+retain a borrowed callback buffer. Closing a session cancels pending work and
+invalidates borrowed session pointers.
+
+### Standard-library organization
+
+`source/stdlib` contains callbacks specialized for the source engine's C-like
+state and value representation. `bytecode/stdlib` contains callbacks
+specialized for the register VM. `shared` contains only representation-neutral
+rules such as Lua patterns, UTF-8, number formatting, process-environment
+lookup, and cryptographic primitives.
+
+When adding a library function, first decide which engine owns the value being
+read or created. Do not move an engine-specific helper into `shared` merely to
+reuse an implementation.
+
+### Testing layout
+
+| Test root | Scope |
+| --- | --- |
+| `parser_tests.zig` | Frontend/parser behavior without either execution engine. |
+| `bytecode_tests.zig` | Bytecode VM and compiler test imports. |
+| `bytecode/*_tests.zig` | Focused VM, collector, standard-library, and suite coverage. |
+| `test_root.zig` | Production runtime plus test-only allocator controls. |
+| `test_runner.zig` | C-header and source-session compatibility tests. |
+| `zig_embedding_test.zig` | Public standalone Zig embedding API with injected services. |
+
+Use the narrowest test root while developing a change, then run the package's
+full documented test commands before landing it. Allocation-failure tests
+should be run with the same tracked heap used by production environments.
+
 ## Host integration and browser direction
 
 Pass a `ZigLuaRuntime` to the Dart `LuaLike` facade to run bytecode in a

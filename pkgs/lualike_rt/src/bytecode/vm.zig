@@ -1,4 +1,20 @@
-//! Native Lua 5.5 bytecode execution.
+//! Native Lua 5.5 register-bytecode execution.
+//!
+//! This module is the execution boundary for the bytecode engine. A validated
+//! prototype is loaded into an [`Environment`], a [`Thread`] owns the active
+//! call frames, and the dispatch loop evaluates instructions against registers
+//! and heap-backed values. The VM does not parse source text and does not
+//! fall back to the source interpreter.
+//!
+//! The important ownership rule is that values which outlive one instruction
+//! must be retained by the environment, a frame, a closure, or another GC
+//! root. Temporary slices passed to helpers are borrowed for the duration of
+//! the call. Errors must leave the thread and environment in a state from
+//! which the session can either report the error or close safely.
+//!
+//! Host calls can suspend execution. In that case the current frame retains
+//! the pending operation and the driver resumes the same thread; it must not
+//! restart the Lua call or manufacture a result.
 const std = @import("std");
 const chargeInstructions = @import("limits.zig").chargeInstructions;
 const opcodes = @import("opcodes.zig");
@@ -27,6 +43,13 @@ pub const max_call_frames: usize = 1024;
 /// Mirrors Lua's LUAI_MAXCCALLS: each nested coroutine resume consumes host
 /// stack, so the chain must be bounded with a catchable error.
 pub const max_resume_depth: usize = 200;
+/// A value that can live in a register, constant pool, table, closure, or
+/// host-call result.
+///
+/// Scalar fields are copied. Pointer variants are non-owning references to
+/// objects retained by the environment. A `string` slice is valid only while
+/// its string-store entry is retained; native callbacks must copy it before
+/// keeping it beyond the current call.
 pub const Constant = union(enum) {
     nil,
     boolean: bool,
@@ -43,7 +66,11 @@ pub const Constant = union(enum) {
 };
 pub const Userdata = @import("userdata.zig").FileUserdata(Table);
 
-/// A Lua execution identity with owned frames, scratch, and a suspended call site.
+/// A Lua execution identity with owned frames, scratch, and a suspended call
+/// site.
+///
+/// The thread is also the GC root for its entry value, pending protected-call
+/// handlers, frame registers, varargs, captures, and transfer buffers.
 pub const Thread = struct {
     pub const Status = enum { suspended, running, normal, closing, dead };
     status: Status = .suspended,
@@ -88,10 +115,16 @@ pub const Thread = struct {
 };
 pub const CoroutineClosed = error{CoroutineClosed};
 
-/// Synchronous typed native calls. Results may borrow arguments, static storage,
-/// context.output, or context.allocator, never the native function's stack.
+/// Synchronous typed native calls.
+///
+/// Results may borrow arguments, static storage, `context.output`, or memory
+/// owned by `context.allocator`, but never the native function's stack. A
+/// callback that needs to retain a value must copy it into the environment or
+/// create a session-owned handle before returning.
 pub const NativeFunction = *const fn (*NativeContext, []const Constant) anyerror![]const Constant;
+/// Debug-facing name and kind of a call site.
 pub const CallName = struct { name: ?[]const u8 = null, what: []const u8 = "" };
+/// Source/debug metadata associated with a callable value.
 pub const DebugInfo = struct {
     target: ?Constant = null,
     what: []const u8 = "",
@@ -104,6 +137,12 @@ pub const DebugInfo = struct {
     extra_args: usize = 0,
 };
 pub const NativeRoots = @import("native_roots.zig").NativeRoots;
+/// Operations exposed to a native library callback.
+///
+/// The context borrows the active environment, output buffer, and execution
+/// state. It is valid only during the callback and must not be stored by the
+/// callback. `root` creates a scoped GC-root record for values that must
+/// survive a nested call or collection.
 pub const NativeContext = struct {
     environment: *Environment,
     allocator: std.mem.Allocator,
@@ -112,6 +151,10 @@ pub const NativeContext = struct {
     protected_handlers: []const ?Constant = &.{},
     call_site: ?struct { pc: usize, base: usize, protected: bool } = null,
 
+    /// Reports whether the active Lua thread may suspend at this call site.
+    ///
+    /// The main thread, a missing execution state, and a callback running
+    /// outside the current frame are deliberately non-yieldable.
     pub fn isYieldable(self: *NativeContext) bool {
         const thread = self.environment.current_thread orelse return false;
         if (thread.is_main or thread.state == null) return false;
@@ -119,6 +162,11 @@ pub const NativeContext = struct {
         return execution.stack == &thread.state.?.stack;
     }
 
+    /// Closes a suspended coroutine and runs its pending close handlers.
+    ///
+    /// The status is changed to `.closing` before invoking user code so a
+    /// recursive close observes Lua's non-closeable state. `false` means the
+    /// close operation produced a Lua error; `true` means the thread is closed.
     pub fn closeThread(self: *NativeContext, thread: *Thread) anyerror!bool {
         if (thread.status == .closing) {
             try self.environment.setError(.{ .string = "cannot close a closing coroutine" });
@@ -201,6 +249,10 @@ pub const NativeContext = struct {
         return error.CoroutineClosed;
     }
 
+    /// Resumes a suspended thread with the supplied values.
+    ///
+    /// The argument slice is borrowed for the duration of the resume. The
+    /// thread owns any values copied into its transfer buffer or registers.
     pub fn resumeThread(self: *NativeContext, thread: *Thread, args: []const Constant) anyerror!void {
         const caller = self.execution orelse return error.CallbackRequiresVm;
         if (thread.status != .suspended or thread.is_main) {
@@ -526,10 +578,16 @@ pub const NativeContext = struct {
     }
 
     /// Invoke a callback for a native operation that consumes one Lua result.
+    /// Calls a value and returns its first result, applying Lua call rules.
     pub fn callOne(self: *NativeContext, callee: Constant, args: []const Constant) anyerror!Constant {
         const execution = self.execution orelse return error.CallbackRequiresVm;
         return execution.invokeOne(callee, args);
     }
+    /// Calls a value and appends all results to `output`.
+    ///
+    /// `output` remains caller-owned. If growth fails, the caller retains
+    /// ownership of any results already appended and must decide whether to
+    /// discard or reuse them.
     pub fn callAll(self: *NativeContext, callee: Constant, args: []const Constant, output: *std.ArrayList(Constant)) anyerror!void {
         const execution = self.execution orelse return error.CallbackRequiresVm;
         _ = try execution.invoke(callee, args, output);
@@ -559,16 +617,20 @@ pub const NativeContext = struct {
         const steps = execution.shared_steps orelse &execution.steps;
         try chargeInstructions(steps, count);
     }
+    /// Adds values to a scoped root list until the returned guard is destroyed.
     pub fn root(self: *NativeContext, values: []const Constant) !NativeRoots {
         const execution = self.execution orelse return error.CallbackRequiresVm;
         return NativeRoots.push(&execution.native_roots, self.environment.heap(), values);
     }
 
+    /// Runs a complete collection using the current thread and environment
+    /// roots.
     pub fn collect(self: *NativeContext) !void {
         const execution = self.execution orelse return error.CollectionRequiresVm;
         _ = try execution.collect(null);
     }
 
+    /// Performs bounded collection work and reports whether the cycle finished.
     pub fn collectStep(self: *NativeContext, bytes: usize) !bool {
         const execution = self.execution orelse return error.CollectionRequiresVm;
         return execution.collect(bytes);

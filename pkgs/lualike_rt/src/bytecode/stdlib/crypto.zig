@@ -1,3 +1,9 @@
+//! Bytecode crypto-library bindings.
+//!
+//! The Lua API is intentionally thin: argument validation and result creation
+//! happen here, while AES-CBC and padding rules live in the shared crypto
+//! implementation. Temporary buffers are owned by the call and must be freed
+//! on both success and error.
 const std = @import("std");
 const ext = @import("extension.zig");
 const Value = ext.Value;

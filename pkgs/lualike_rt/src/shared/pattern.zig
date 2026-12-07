@@ -16,64 +16,6 @@ const std = @import("std");
 const mem = std.mem;
 const ascii = std.ascii;
 
-test "terminal classes and zero-width end matches" {
-    const digit = strFind("a1b2", "%d", 0).?;
-    try std.testing.expectEqual(@as(usize, 1), digit.start);
-    try std.testing.expectEqual(@as(usize, 2), digit.end);
-    try std.testing.expect(strFind("ab", "[ab]", 0) != null);
-    try std.testing.expect(strFind("", "", 0) != null);
-    try std.testing.expect(strFind("a", "", 1) != null);
-    try std.testing.expect(strFind("a", "", 2) == null);
-    const frontier = strFind("a", "%f[%z]", 0).?;
-    try std.testing.expectEqual(@as(usize, 1), frontier.start);
-    try std.testing.expectEqual(frontier.start, frontier.end);
-}
-
-test "gmatch preserves position captures and suppresses repeated empty ends" {
-    var iterator: GMatchState = .{ .src = "ab", .pattern = "()(%a)" };
-    const first = gmatchNext(&iterator).?;
-    try std.testing.expectEqual(@as(?usize, 1), first.positions[0]);
-    try std.testing.expectEqualStrings("a", first.captures[1].?);
-    const second = gmatchNext(&iterator).?;
-    try std.testing.expectEqual(@as(?usize, 2), second.positions[0]);
-    try std.testing.expectEqualStrings("b", second.captures[1].?);
-    try std.testing.expect(gmatchNext(&iterator) == null);
-    iterator = .{ .src = "a", .pattern = "a*" };
-    try std.testing.expectEqualStrings("a", gmatchNext(&iterator).?.captures[0].?);
-    try std.testing.expect(gmatchNext(&iterator) == null);
-    iterator = .{ .src = "", .pattern = "()" };
-    try std.testing.expectEqual(@as(?usize, 1), gmatchNext(&iterator).?.positions[0]);
-    try std.testing.expect(gmatchNext(&iterator) == null);
-}
-
-test "checked patterns distinguish no match from malformed patterns" {
-    var diagnostic: Diagnostic = .{};
-    for ([_][]const u8{ "[a", "[]", "[^]", "[a%]", "%b", "%ba", "%" }) |pat| {
-        try std.testing.expectError(error.InvalidPattern, strFindChecked("a", pat, 0, &diagnostic));
-        try std.testing.expectEqualStrings("malformed pattern", diagnostic.message(&.{}));
-    }
-    try std.testing.expect((try strFindChecked("z", "a[", 0, &diagnostic)) == null);
-    try std.testing.expectError(error.InvalidPattern, strMatchChecked("a", "(.", 0, &diagnostic));
-    try std.testing.expectEqualStrings("unfinished capture", diagnostic.message(&.{}));
-    try std.testing.expectError(error.InvalidPattern, strMatchChecked("a", "()%1", 0, &diagnostic));
-    var buffer: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("invalid capture index %1", diagnostic.message(&buffer));
-    const plain = (try strMatchChecked("abc", "abc", 0, &diagnostic)).?;
-    try std.testing.expectEqual(@as(usize, 1), plain.capture_count);
-    try std.testing.expectEqualStrings("abc", plain.captures[0].?);
-}
-
-test "checked patterns bound recursive backtracking" {
-    var pattern_buffer: [602]u8 = undefined;
-    for (0..300) |i| @memcpy(pattern_buffer[i * 2 ..][0..2], "a?");
-    pattern_buffer[600] = 'b';
-    pattern_buffer[601] = '$';
-    const source = [_]u8{'a'} ** 300;
-    var diagnostic: Diagnostic = .{};
-    try std.testing.expectError(error.InvalidPattern, strMatchChecked(&source, &pattern_buffer, 0, &diagnostic));
-    try std.testing.expectEqualStrings("pattern too complex", diagnostic.message(&.{}));
-}
-
 pub const LUA_MAXCAPTURES = 32;
 pub const CAP_UNFINISHED: i32 = -1;
 pub const CAP_POSITION: i32 = -2;
@@ -629,6 +571,66 @@ pub fn gmatchNextChecked(gms: *GMatchState, diagnostic: *Diagnostic) error{Inval
 // ===========================================================================
 
 const testing = std.testing;
+
+
+
+test "terminal classes and zero-width end matches" {
+    const digit = strFind("a1b2", "%d", 0).?;
+    try std.testing.expectEqual(@as(usize, 1), digit.start);
+    try std.testing.expectEqual(@as(usize, 2), digit.end);
+    try std.testing.expect(strFind("ab", "[ab]", 0) != null);
+    try std.testing.expect(strFind("", "", 0) != null);
+    try std.testing.expect(strFind("a", "", 1) != null);
+    try std.testing.expect(strFind("a", "", 2) == null);
+    const frontier = strFind("a", "%f[%z]", 0).?;
+    try std.testing.expectEqual(@as(usize, 1), frontier.start);
+    try std.testing.expectEqual(frontier.start, frontier.end);
+}
+
+test "gmatch preserves position captures and suppresses repeated empty ends" {
+    var iterator: GMatchState = .{ .src = "ab", .pattern = "()(%a)" };
+    const first = gmatchNext(&iterator).?;
+    try std.testing.expectEqual(@as(?usize, 1), first.positions[0]);
+    try std.testing.expectEqualStrings("a", first.captures[1].?);
+    const second = gmatchNext(&iterator).?;
+    try std.testing.expectEqual(@as(?usize, 2), second.positions[0]);
+    try std.testing.expectEqualStrings("b", second.captures[1].?);
+    try std.testing.expect(gmatchNext(&iterator) == null);
+    iterator = .{ .src = "a", .pattern = "a*" };
+    try std.testing.expectEqualStrings("a", gmatchNext(&iterator).?.captures[0].?);
+    try std.testing.expect(gmatchNext(&iterator) == null);
+    iterator = .{ .src = "", .pattern = "()" };
+    try std.testing.expectEqual(@as(?usize, 1), gmatchNext(&iterator).?.positions[0]);
+    try std.testing.expect(gmatchNext(&iterator) == null);
+}
+
+test "checked patterns distinguish no match from malformed patterns" {
+    var diagnostic: Diagnostic = .{};
+    for ([_][]const u8{ "[a", "[]", "[^]", "[a%]", "%b", "%ba", "%" }) |pat| {
+        try std.testing.expectError(error.InvalidPattern, strFindChecked("a", pat, 0, &diagnostic));
+        try std.testing.expectEqualStrings("malformed pattern", diagnostic.message(&.{}));
+    }
+    try std.testing.expect((try strFindChecked("z", "a[", 0, &diagnostic)) == null);
+    try std.testing.expectError(error.InvalidPattern, strMatchChecked("a", "(.", 0, &diagnostic));
+    try std.testing.expectEqualStrings("unfinished capture", diagnostic.message(&.{}));
+    try std.testing.expectError(error.InvalidPattern, strMatchChecked("a", "()%1", 0, &diagnostic));
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("invalid capture index %1", diagnostic.message(&buffer));
+    const plain = (try strMatchChecked("abc", "abc", 0, &diagnostic)).?;
+    try std.testing.expectEqual(@as(usize, 1), plain.capture_count);
+    try std.testing.expectEqualStrings("abc", plain.captures[0].?);
+}
+
+test "checked patterns bound recursive backtracking" {
+    var pattern_buffer: [602]u8 = undefined;
+    for (0..300) |i| @memcpy(pattern_buffer[i * 2 ..][0..2], "a?");
+    pattern_buffer[600] = 'b';
+    pattern_buffer[601] = '$';
+    const source = [_]u8{'a'} ** 300;
+    var diagnostic: Diagnostic = .{};
+    try std.testing.expectError(error.InvalidPattern, strMatchChecked(&source, &pattern_buffer, 0, &diagnostic));
+    try std.testing.expectEqualStrings("pattern too complex", diagnostic.message(&.{}));
+}
 
 test "literal match" {
     const r = strFind("hello world", "world", 0);

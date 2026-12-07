@@ -1,4 +1,14 @@
-//! Bounded decoding of Lua 5.5 binary chunks.
+//! Lua 5.5 binary-chunk reader and prototype ownership boundary.
+//!
+//! The reader validates the chunk header, limits sizes before allocation, and
+//! reconstructs a tree of prototypes for the register VM. It does not execute
+//! instructions and does not invoke the source parser.
+//!
+//! `parse` returns data owned by the supplied allocator. On any error, callers
+//! must call the matching cleanup path for partially decoded prototypes. The
+//! validation limits are part of the security and reliability boundary: a
+//! malformed or intentionally oversized chunk must fail before it can request
+//! unbounded memory.
 const std = @import("std");
 const vm = @import("vm.zig");
 const Prototype = vm.Prototype;
@@ -268,6 +278,12 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Prototype {
     return result;
 }
 
+/// Frees a prototype tree returned by `parse`.
+///
+/// `proto` must still own the slices allocated by the same allocator passed to
+/// `parse`; after `ownLiterals` has promoted strings, this function still
+/// releases the prototype metadata while the environment releases string-store
+/// copies separately.
 pub fn deinit(allocator: std.mem.Allocator, proto: Prototype) void {
     for (proto.children) |child| deinit(allocator, child);
     allocator.free(proto.children);

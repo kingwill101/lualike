@@ -1,3 +1,8 @@
+//! Bytecode logging-library bindings.
+//!
+//! Logging is an embedder-visible side effect. The library validates Lua
+//! arguments and delegates output to the environment's host services; it does
+//! not assume that a process-wide stdout is available.
 const std = @import("std");
 const ext = @import("extension.zig");
 const vm = @import("../vm.zig");

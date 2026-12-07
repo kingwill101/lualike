@@ -1,3 +1,8 @@
+//! File and stream registry for the source interpreter's IO library.
+//!
+//! The registry owns handles for opened input/output streams. Individual
+//! stream implementations own their buffers and OS handles; this module owns
+//! the map and closes entries during source-state teardown.
 const std = @import("std");
 
 pub const tripwire = @import("../../testing/tripwire.zig").module(enum { create_registry, reserve_handle }, error{OutOfMemory});

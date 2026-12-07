@@ -1,8 +1,24 @@
-//! Typed raw table storage for the bytecode VM, without metamethod dispatch.
+//! Heap-backed Lua tables for the native bytecode VM.
+//!
+//! Tables combine array-like integer keys with hash-like keys and may carry a
+//! metatable. Their storage is owned by the environment heap. Table operations
+//! borrow keys and values for the duration of the operation; values that are
+//! inserted into a table must be retained according to the environment's
+//! ownership rules.
+//!
+//! This module implements table representation and raw access. Metamethod
+//! dispatch belongs to the VM and standard-library layers so the table
+//! container remains independent of call-frame policy.
 const std = @import("std");
 
 const insert_tripwire = @import("../testing/tripwire.zig").module(enum { copy_value, publish_entry }, error{OutOfMemory});
 
+/// Produces the table type for a VM value representation.
+///
+/// Entries are stored in a hash map with explicit accounting for reserved
+/// slots, removed-key cursors, and copied string keys/values. The table does
+/// not perform metamethod dispatch; callers in the VM decide whether a raw
+/// lookup should be followed by `__index` or `__newindex`.
 pub fn Table(comptime Value: type) type {
     return struct {
         const Self = @This();
@@ -71,6 +87,7 @@ pub fn Table(comptime Value: type) type {
             }
         };
 
+        /// Applies Lua's integer normalization rule to numeric keys.
         pub fn normalize(key: Value) Value {
             if (key == .number and key.number >= -0x1p63 and key.number < 0x1p63 and
                 @trunc(key.number) == key.number)
@@ -96,6 +113,7 @@ pub fn Table(comptime Value: type) type {
             if (value == .string and self.string_store == null) self.allocator.free(value.string);
         }
 
+        /// Releases entries, removed-key cursors, and reserved backing storage.
         pub fn deinit(self: *Self) void {
             var iterator = self.entries.iterator();
             while (iterator.next()) |entry| {
@@ -124,11 +142,13 @@ pub fn Table(comptime Value: type) type {
             self.reserved_slots += extra;
         }
 
+        /// Returns empty backing storage and its budget credit to the table.
         pub fn releaseEmptyStorage(self: *Self) void {
             if (self.entries.count() == 0 and self.reserved_slots == 0) self.entries.clearAndFree(self.allocator);
             if (self.removed.count() == 0) self.removed.clearAndFree(self.allocator);
         }
 
+        /// Drops a deleted-key cursor and refunds its accounting cost.
         pub fn forgetRemoved(self: *Self, key: Value) void {
             if (self.removed.fetchRemove(key)) |entry| {
                 const cost = removed_cost + self.chargedStringSize(entry.key);
@@ -160,6 +180,10 @@ pub fn Table(comptime Value: type) type {
             return self.entries.get(normalize(key)) orelse .nil;
         }
 
+        /// Returns the next key/value pair after `key` for `next`/`pairs`.
+        ///
+        /// The key is a borrowed logical value. A missing key that is not nil
+        /// is an invalid cursor, matching Lua's iteration error behavior.
         pub fn next(self: *Self, key: Value) !?struct { key: Value, value: Value } {
             const cursor: ?usize = if (key == .nil) null else blk: {
                 const normalized = normalize(key);
@@ -174,6 +198,11 @@ pub fn Table(comptime Value: type) type {
             return null;
         }
 
+        /// Inserts, replaces, or removes an entry.
+        ///
+        /// Removal storage is preflighted before the old entry is detached.
+        /// New key/value copies are made before publication so an allocation
+        /// failure cannot expose a half-written entry.
         pub fn set(self: *Self, raw_key: Value, value: Value) !void {
             if (raw_key == .nil) return error.NilTableKey;
             if (raw_key == .number and std.math.isNan(raw_key.number)) return error.NaNTableKey;
@@ -244,6 +273,10 @@ pub fn Table(comptime Value: type) type {
         }
 
         /// A valid Lua border, not a count of entries in a sparse table.
+        /// Computes a valid Lua table border for the raw integer sequence.
+        ///
+        /// Sparse tables are searched with bounded exponential probing followed
+        /// by binary search; this is not the number of entries in the table.
         pub fn length(self: *Self) i64 {
             if (self.get(.{ .integer = 1 }) == .nil) return 0;
             var low: i64 = 1;

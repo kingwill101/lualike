@@ -1,6 +1,10 @@
 //! Test-only controls over the allocator actually used by a native environment.
 //! The caller must explicitly construct this harness; production sessions do
 //! not install or expose these controls.
+//!
+//! The harness targets the same tracked heap used by the environment. Testing a
+//! different allocator would miss ownership bugs in collection, frame
+//! creation, table growth, and host-callback cleanup.
 const std = @import("std");
 const Heap = @import("../bytecode/heap.zig").Heap;
 

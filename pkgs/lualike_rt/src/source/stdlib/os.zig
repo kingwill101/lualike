@@ -1,3 +1,9 @@
+//! Operating-system library for the source interpreter.
+//!
+//! Process clocks, dates, environment access, and path operations are exposed
+//! through source-engine callbacks. Platform resources are acquired for the
+//! duration required by each operation and are not stored in Lua values unless
+//! the API explicitly creates a file or userdata object.
 const std = @import("std");
 
 pub fn Library(comptime Core: type) type {

@@ -1,7 +1,23 @@
-//! Non-mutating iterative tracing. Weak removal/sweeping starts only after
-//! tracing and its scratch allocations have completed successfully.
+//! Mark-and-sweep support for the native bytecode heap.
+//!
+//! `Collector` is generic over the VM's value, function, cell, and table
+//! representations so that the tracing algorithm stays independent of the
+//! concrete value layout. The environment supplies the roots and invokes the
+//! collector at safe points; this module does not decide when a collection is
+//! appropriate.
+//!
+//! Values and cells are borrowed while tracing. The collector must finish
+//! tracing before any caller mutates or frees the corresponding heap object.
+//! Weak tables are handled after strong reachability has been established.
+//! Failure from temporary marking structures is propagated rather than
+//! publishing a partially completed collection.
 const std = @import("std");
 
+/// Produces the iterative tracer for one VM object representation.
+///
+/// The collector records marked values/cells in allocator-backed worklists so
+/// tracing does not recurse through arbitrarily deep Lua graphs. The caller
+/// owns the root set and must keep objects stable until `trace` returns.
 pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: type, comptime Table: type) type {
     return struct {
         const Self = @This();
@@ -22,6 +38,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
         trace_strings: bool = false,
         live_strings: std.AutoHashMap(usize, void),
 
+        /// Creates empty marking worklists using `allocator`.
         pub fn init(allocator: std.mem.Allocator) Self {
             return .{
                 .allocator = allocator,
@@ -34,6 +51,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
                 .prototypes = std.AutoHashMap(PrototypePtr, void).init(allocator),
             };
         }
+        /// Releases tracing worklists; it does not free traced VM objects.
         pub fn deinit(self: *Self) void {
             self.pending.deinit(self.allocator);
             self.ephemerons.deinit(self.allocator);
@@ -45,6 +63,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
             self.threads.deinit();
             self.prototypes.deinit();
         }
+        /// Marks a value and queues any heap object it references.
         pub fn value(self: *Self, item: Value) !void {
             const known = switch (item) {
                 .string => |bytes| {
@@ -59,6 +78,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
             };
             if (!known) try self.pending.append(self.allocator, .{ .value = item });
         }
+        /// Marks a captured-local cell and queues it if newly reachable.
         pub fn cell(self: *Self, item: *Cell) !void {
             if (!(try self.cells.getOrPut(item)).found_existing)
                 try self.pending.append(self.allocator, .{ .cell = item });
@@ -67,6 +87,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
             if (!(try self.prototypes.getOrPut(item)).found_existing)
                 try self.pending.append(self.allocator, .{ .prototype = item });
         }
+        /// Reports whether a heap value was reached in the current trace.
         pub fn isMarked(self: *Self, item: Value) bool {
             return switch (item) {
                 .table => |ptr| self.tables.contains(ptr),
@@ -76,6 +97,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
                 else => true,
             };
         }
+        /// Reads weak-key/weak-value mode from a table metatable.
         pub fn weakMode(table: *Table) struct { keys: bool = false, values: bool = false } {
             const mt = table.metatable orelse return .{};
             const mode = mt.get(.{ .string = "__mode" });
@@ -129,6 +151,7 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
                 }
             }
         }
+        /// Drains the marking worklists and traces reachable object edges.
         pub fn trace(self: *Self) !void {
             while (true) {
                 try self.drain();

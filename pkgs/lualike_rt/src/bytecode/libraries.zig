@@ -1,4 +1,10 @@
-//! Install the bytecode standard libraries into one persistent environment.
+//! Registration of standard libraries for the bytecode environment.
+//!
+//! Libraries are bound to the bytecode VM's value and function types at compile
+//! time. This keeps the bytecode engine independent from the source engine and
+//! avoids converting values between representations. Registration mutates the
+//! supplied environment and therefore must happen before execution or at an
+//! explicitly synchronized VM safe point.
 const std = @import("std");
 const vm = @import("vm.zig");
 const wire = @import("../testing/tripwire.zig").module(enum { install_library }, error{OutOfMemory});

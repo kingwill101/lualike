@@ -1,5 +1,11 @@
 //! Total slots per frame or standalone argument/result buffer. This is a
 //! storage bound, not a promised result arity independent of its register base.
+//!
+//! These limits are correctness and reliability boundaries, not optimization
+//! hints. They prevent malformed chunks, runaway loops, excessive call depth,
+//! and unbounded temporary allocations from exhausting the host process.
+//! Callers should report the specific limit error rather than falling back to
+//! another execution engine.
 pub const max_values: usize = 16 * 1024;
 
 /// Maximum number of entries in a chunk section.

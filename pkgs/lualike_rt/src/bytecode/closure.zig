@@ -1,4 +1,14 @@
-//! Bytecode closures and their open or closed upvalue cells.
+//! Closures, captured locals, and upvalue lifetime management.
+//!
+//! A closure owns a reference to a prototype and the cells representing its
+//! captured lexical bindings. Open cells point into an active frame; closing a
+//! cell copies the value into heap-owned storage before the frame is reused.
+//! The environment is responsible for retaining values that remain reachable
+//! through a closure.
+//!
+//! The `retain` helper is deliberately separate from execution so allocation
+//! failures during capture can be tested without partially publishing a
+//! closure.
 const std = @import("std");
 const vm = @import("vm.zig");
 const Frame = @import("frame.zig").Frame(vm.Constant, Closure, Upvalue);

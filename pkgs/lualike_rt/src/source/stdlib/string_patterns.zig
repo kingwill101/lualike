@@ -1,3 +1,8 @@
+//! Pattern iterator helpers for the source interpreter's string library.
+//!
+//! Iterators retain their subject, pattern, and cursor in source-engine
+//! upvalues. The cursor is mutable execution state and must remain alive for
+//! direct iterator calls as well as generic-for expansion.
 const std = @import("std");
 const pattern = @import("../../shared/pattern.zig");
 
