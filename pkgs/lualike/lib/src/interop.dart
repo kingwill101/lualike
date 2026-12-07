@@ -345,15 +345,30 @@ class LuaLike {
   }
 
   /// Executes a precompiled chunk using the supplied runtime.
-  Future<Object?> executeBytecode(Uint8List bytes) async {
+  Future<Object?> executeBytecode(Uint8List bytes, {String? scriptPath}) async {
     final backend = runtime;
+    if (backend is LuaNamedBinaryRuntime) {
+      return (backend as LuaNamedBinaryRuntime).executeBytecode(
+        bytes,
+        scriptPath: scriptPath,
+      );
+    }
     if (backend is LuaBinaryRuntime) {
+      if (scriptPath != null) {
+        throw UnsupportedError(
+          'This runtime does not support named binary chunks',
+        );
+      }
       return (backend as LuaBinaryRuntime).executeBytecode(bytes);
     }
     if (engineMode != EngineMode.luaBytecode || backend is! LuaRuntime) {
       throw UnsupportedError('This runtime does not support binary chunks');
     }
-    final chunk = await backend.loadBytecode(bytes, moduleName: '=(binary)');
+    if (scriptPath != null) _updateScriptMetadata(backend, scriptPath);
+    final chunk = await backend.loadBytecode(
+      bytes,
+      moduleName: scriptPath ?? '=(binary)',
+    );
     return backend.callFunction(chunk, const []);
   }
 
@@ -456,31 +471,22 @@ class LuaLike {
   }
 
   void _updateScriptMetadata(LuaRuntime runtime, String scriptPath) {
-    final normalizedPath = path.url.joinAll(
-      path.split(path.normalize(scriptPath)),
-    );
+    final script = FileManager.scriptPaths(scriptPath);
     Logger.debugLazy(
       () =>
-          'Setting script metadata _SCRIPT_PATH=$normalizedPath (original=$scriptPath)',
+          'Setting script metadata _SCRIPT_PATH=${script.path} (original=$scriptPath)',
       category: 'Interpreter',
     );
     runtime.globals.define(
       '_SCRIPT_PATH',
-      valueFromLuaSlot(runtime, normalizedPath),
+      valueFromLuaSlot(runtime, script.path),
     );
-    runtime.callStack.setScriptPath(normalizedPath);
-
-    final scriptDir = path.dirname(scriptPath);
-    final normalizedDir = path.url.joinAll(
-      path.split(path.normalize(scriptDir)),
-    );
+    runtime.callStack.setScriptPath(script.path);
     runtime.globals.define(
       '_SCRIPT_DIR',
-      valueFromLuaSlot(runtime, normalizedDir),
+      valueFromLuaSlot(runtime, script.directory),
     );
-    if (scriptDir.isNotEmpty) {
-      runtime.fileManager.addSearchPath(scriptDir);
-    }
+    runtime.fileManager.addSearchPath(script.directory);
   }
 
   /// Get a value from LuaLike global environment

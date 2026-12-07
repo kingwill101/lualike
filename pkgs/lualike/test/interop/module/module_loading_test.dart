@@ -1,6 +1,26 @@
+import 'dart:typed_data';
 import 'package:lualike_test/test.dart';
 
 void main() {
+  test(
+    'named Dart bytecode chunks receive script metadata and a search path',
+    () async {
+      final lua = LuaLike(engineMode: EngineMode.luaBytecode);
+      final chunk = CompilePipeline(
+        config: CompilePipelineConfig.luaBytecodeOptimized(),
+      ).compileSource('observed = _SCRIPT_PATH .. ":" .. _SCRIPT_DIR');
+      await lua.executeBytecode(
+        Uint8List.fromList(chunk.serializedBytes),
+        scriptPath: 'scripts/./main.luac',
+      );
+      expect(
+        (lua.getGlobal('observed') as Value).unwrap(),
+        'scripts/main.luac:scripts',
+      );
+      expect(lua.fileManager.searchPaths, contains('scripts'));
+    },
+  );
+
   group('Module Loading and Interop', () {
     test('basic module loading with require', () async {
       final bridge = LuaLike();

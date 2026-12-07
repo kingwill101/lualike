@@ -14,7 +14,7 @@ final class ZigLuaRuntime
         LuaFileRuntime,
         LuaGlobalRuntime,
         LuaHostFunctionRuntime,
-        LuaBinaryRuntime,
+        LuaNamedBinaryRuntime,
         LuaCloseableRuntime,
         LuaErrorRuntime,
         LuaInvocationRuntime {
@@ -29,7 +29,8 @@ final class ZigLuaRuntime
   }) {
     validateMode(mode);
     this.fileManager = fileManager ?? FileManager(filesystemRuntime: this);
-    if (filesystem != null) setFileSystemProvider(filesystem, interpreter: this);
+    if (filesystem != null)
+      setFileSystemProvider(filesystem, interpreter: this);
     _files = FileServices(this);
     _session = NativeLuaSession()
       ..releaseFile = _files.release
@@ -134,12 +135,22 @@ final class ZigLuaRuntime
     final artifact = CompilePipeline(
       config: CompilePipelineConfig.luaBytecodeOptimized(),
     ).compile(program) as LuaBytecodeArtifact;
-    return executeBytecode(Uint8List.fromList(artifact.serializedBytes));
+    return executeBytecode(
+      Uint8List.fromList(artifact.serializedBytes),
+      scriptPath: scriptPath,
+    );
   }
 
   @override
-  Future<Object?> executeBytecode(Uint8List bytes) =>
-      _session.executeResumable(bytes);
+  Future<Object?> executeBytecode(Uint8List bytes, {String? scriptPath}) {
+    if (scriptPath != null) {
+      final script = FileManager.scriptPaths(scriptPath);
+      setGlobal('_SCRIPT_PATH', script.path);
+      setGlobal('_SCRIPT_DIR', script.directory);
+      fileManager.addSearchPath(script.directory);
+    }
+    return _session.executeResumable(bytes);
+  }
 
   @override
   void expose(String name, Function function) {

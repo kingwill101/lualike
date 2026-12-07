@@ -186,6 +186,14 @@ class FileManager {
     );
   }
 
+  /// Returns the normalized script path and directory exposed to Lua.
+  static ({String path, String directory}) scriptPaths(String scriptPath) {
+    final directory = path.dirname(scriptPath);
+    String normalize(String value) =>
+        path.url.joinAll(path.split(path.normalize(value)));
+    return (path: normalize(scriptPath), directory: normalize(directory));
+  }
+
   /// Adds a directory to the module search path.
   ///
   /// [searchPath] - The directory path to add to the search paths

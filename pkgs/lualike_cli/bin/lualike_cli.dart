@@ -80,7 +80,7 @@ Future<void> _runNative(List<String> args) async {
           bytes[2] == 0x75 &&
           bytes[3] == 0x61;
       if (isChunk) {
-        await lua.executeBytecode(bytes);
+        await lua.executeBytecode(bytes, scriptPath: rest.single);
       } else {
         String source;
         try {

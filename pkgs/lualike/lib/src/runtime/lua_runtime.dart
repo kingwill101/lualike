@@ -115,6 +115,12 @@ abstract interface class LuaBinaryRuntime {
   FutureOr<Object?> executeBytecode(Uint8List bytes);
 }
 
+/// A binary runtime that can resolve modules relative to a named chunk.
+abstract interface class LuaNamedBinaryRuntime implements LuaBinaryRuntime {
+  @override
+  FutureOr<Object?> executeBytecode(Uint8List bytes, {String? scriptPath});
+}
+
 abstract interface class LuaCloseableRuntime {
   FutureOr<void> close();
 }

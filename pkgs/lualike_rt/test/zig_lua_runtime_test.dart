@@ -641,6 +641,33 @@ void main() {
     },
   );
 
+  test('named source and binary chunks resolve sibling modules', () async {
+    final lua = LuaLike(runtime: ZigLuaRuntime());
+    addTearDown(lua.close);
+    lua.fileManager.registerVirtualFile('source_dir/alpha.lua', 'return 20');
+    lua.fileManager.registerVirtualFile('binary_dir/beta.lua', 'return 22');
+    expect(
+      await lua.execute("""
+      assert(_SCRIPT_PATH == 'source_dir/main.lua' and _SCRIPT_DIR == 'source_dir')
+      return require('alpha')
+    """, scriptPath: 'source_dir/main.lua'),
+      20,
+    );
+    final chunk =
+        CompilePipeline(config: CompilePipelineConfig.luaBytecodeOptimized())
+            .compileSource("""
+      assert(_SCRIPT_PATH == 'binary_dir/main.luac' and _SCRIPT_DIR == 'binary_dir')
+      return require('beta')
+    """);
+    expect(
+      await lua.executeBytecode(
+        Uint8List.fromList(chunk.serializedBytes),
+        scriptPath: 'binary_dir/main.luac',
+      ),
+      22,
+    );
+  });
+
   test('facade and binary entry point share a bytecode session', () async {
     final runtime = ZigLuaRuntime(mode: EngineMode.luaBytecode);
     addTearDown(runtime.close);
