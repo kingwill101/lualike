@@ -148,7 +148,9 @@ final class CompilePipelineConfig {
       // Keep it opt-in until it eliminates redundant computations in practice.
       enableSsaGlobalValueNumbering: false,
       enableSsaSccp: true,
-      enableSsaLicm: true,
+      // LICM discards its length-preserving instruction moves. Keep it opt-in
+      // until it can relocate instructions and repair jumps and debug ranges.
+      enableSsaLicm: false,
       enableSsaCoalesce: true,
       enableSsaEscape: true,
       // TODO(optimizer): Enable only after constants, captures, control flow,
