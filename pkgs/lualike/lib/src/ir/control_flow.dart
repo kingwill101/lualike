@@ -53,28 +53,8 @@ final class LualikeIrControlFlowGraph {
   final Map<int, int?> immediateDominatorByBlock;
   final Map<int, List<int>> dominanceFrontierByBlock;
 
-  factory LualikeIrControlFlowGraph.fromPrototype(
-    LualikeIrPrototype prototype,
-  ) {
-    final instructions = prototype.instructions;
-    if (instructions.isEmpty) {
-      const emptyBlock = LualikeIrBasicBlock(
-        index: 0,
-        startPc: 0,
-        endPc: 0,
-        instructionPcs: <int>[],
-        successors: <int>[],
-        predecessors: <int>[],
-      );
-      return LualikeIrControlFlowGraph._(
-        prototype: prototype,
-        blocks: const <LualikeIrBasicBlock>[emptyBlock],
-        blockIndexByPc: const <int, int>{},
-        immediateDominatorByBlock: const <int, int?>{},
-        dominanceFrontierByBlock: const <int, List<int>>{},
-      );
-    }
-
+  /// Instruction offsets where a new basic block starts (or the stream ends).
+  static Set<int> blockLeaders(List<LualikeIrInstruction> instructions) {
     final leaders = <int>{0};
     for (var pc = 0; pc < instructions.length; pc++) {
       final inst = instructions[pc];
@@ -118,7 +98,32 @@ final class LualikeIrControlFlowGraph {
       }
     }
 
-    final leaderList = leaders.toList()..sort();
+    return leaders;
+  }
+
+  factory LualikeIrControlFlowGraph.fromPrototype(
+    LualikeIrPrototype prototype,
+  ) {
+    final instructions = prototype.instructions;
+    if (instructions.isEmpty) {
+      const emptyBlock = LualikeIrBasicBlock(
+        index: 0,
+        startPc: 0,
+        endPc: 0,
+        instructionPcs: <int>[],
+        successors: <int>[],
+        predecessors: <int>[],
+      );
+      return LualikeIrControlFlowGraph._(
+        prototype: prototype,
+        blocks: const <LualikeIrBasicBlock>[emptyBlock],
+        blockIndexByPc: const <int, int>{},
+        immediateDominatorByBlock: const <int, int?>{},
+        dominanceFrontierByBlock: const <int, List<int>>{},
+      );
+    }
+
+    final leaderList = blockLeaders(instructions).toList()..sort();
     final blockSpecs = <_BlockSpec>[];
     for (var i = 0; i < leaderList.length; i++) {
       final startPc = leaderList[i];

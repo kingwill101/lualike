@@ -37,6 +37,7 @@
 /// prove the seed MOVE is dead.
 library;
 
+import 'control_flow.dart';
 import 'instruction.dart';
 import 'instruction_compact.dart';
 import 'opcode.dart';
@@ -473,6 +474,7 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
   final instructions = List<LualikeIrInstruction>.of(prototype.instructions);
   if (instructions.isEmpty) return null;
   final registerCount = prototype.registerCount;
+  final leaders = LualikeIrControlFlowGraph.blockLeaders(instructions);
   final debugLocals = _debugLocalRegisters(prototype);
   var changed = false;
 
@@ -504,7 +506,7 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
     var interferes = false;
     for (var j = i + 1; j < instructions.length; j++) {
       final later = instructions[j];
-      if (_isBranch(later)) {
+      if (_isBranch(later) || leaders.contains(j)) {
         break;
       }
       // If src is written before any use of dst, we can't coalesce further
@@ -560,24 +562,20 @@ LualikeIrPrototype? _runCoalesceOnce(LualikeIrPrototype prototype) {
     if (debugLocals.contains(dst)) {
       continue;
     }
-    // Live if dst is read on any path before an *unconditional* write to dst.
-    // A write after JMP may be skipped (short-circuit or/and false branch).
+    // A successor (including a backwards edge) may still read the value.
+    // Only a kill within this basic block proves the move dead locally.
     var used = false;
-    var seenBranch = false;
     for (var j = i + 1; j < instructions.length; j++) {
       final later = instructions[j];
-      if (_isBranch(later)) {
-        seenBranch = true;
+      if (_isBranch(later) || leaders.contains(j)) {
+        used = true;
+        break;
       }
       if (_reads(later, registerCount).contains(dst)) {
         used = true;
         break;
       }
       if (_writesReg(later, dst)) {
-        if (seenBranch) {
-          // Conditional kill — keep scanning for join-point uses.
-          continue;
-        }
         break;
       }
     }
