@@ -2,7 +2,7 @@
 //!
 //! Uses Zig process and filesystem APIs alongside native calendar and locale services.
 const std = @import("std");
-const shell_tripwire = @import("../../testing/tripwire.zig").module(enum { results }, error{OutOfMemory});
+const os_tripwire = @import("../../testing/tripwire.zig").module(enum { results }, error{OutOfMemory});
 const files = @import("files.zig");
 
 const c = struct {
@@ -163,8 +163,7 @@ pub fn Library(comptime Core: type) type {
         fn execute(ctx: *Context, args: []const Value) anyerror![]const Value {
             const probe = args.len == 0 or args[0] == .nil;
             const command = if (probe) "exit 0" else std.mem.sliceTo(try text(ctx, args, 0, "execute"), 0);
-            try shell_tripwire.check(.results);
-            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), 3);
+            try reserveOperationResults(ctx);
             var code: i64 = 0;
             var reason: []const u8 = "exit";
             if (@import("builtin").os.tag == .linux) {
@@ -220,6 +219,11 @@ pub fn Library(comptime Core: type) type {
             std.c.exit(code);
         }
 
+        fn reserveOperationResults(ctx: *Context) !void {
+            try os_tripwire.check(.results);
+            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), 3);
+        }
+
         fn hostPathResult(ctx: *Context, op: @import("../host_services.zig").Service, args: []const Value) !?[]const Value {
             if (!ctx.environment.provides(op)) return null;
             const reply = try ctx.environment.service(op, args);
@@ -237,6 +241,7 @@ pub fn Library(comptime Core: type) type {
 
         fn remove(ctx: *Context, args: []const Value) anyerror![]const Value {
             const path = try text(ctx, args, 0, "remove");
+            try reserveOperationResults(ctx);
             if (try hostPathResult(ctx, .path_remove, &.{.{ .string = path }})) |result| return result;
             files.remove(.cwd(), std.Io.Threaded.global_single_threaded.io(), path) catch |err| {
                 try ctx.output.appendSlice(ctx.environment.heap(), &.{
@@ -250,6 +255,7 @@ pub fn Library(comptime Core: type) type {
         fn rename(ctx: *Context, args: []const Value) anyerror![]const Value {
             const from = try text(ctx, args, 0, "rename");
             const to = try text(ctx, args, 1, "rename");
+            try reserveOperationResults(ctx);
             if (try hostPathResult(ctx, .path_rename, &.{ .{ .string = from }, .{ .string = to } })) |result| return result;
             files.rename(.cwd(), std.Io.Threaded.global_single_threaded.io(), from, to) catch |err| {
                 try ctx.output.appendSlice(ctx.environment.heap(), &.{
@@ -292,6 +298,44 @@ pub fn Library(comptime Core: type) type {
             try env.registerModule("os", table);
         }
 
+        test "path mutations reserve result space before dispatch and can retry" {
+            const Provider = struct {
+                calls: usize = 0,
+                expected: @import("../host_services.zig").Service = .path_rename,
+
+                fn call(raw: *anyopaque, op: @import("../host_services.zig").Service, args: []const Value) anyerror!Value {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try std.testing.expectEqual(self.expected, op);
+                    try std.testing.expectEqualStrings("source", args[0].string);
+                    if (op == .path_rename) try std.testing.expectEqualStrings("target", args[1].string);
+                    self.calls += 1;
+                    return .{ .boolean = true };
+                }
+            };
+            var host: Provider = .{};
+            var env: Core.Environment = .{ .allocator = std.testing.allocator, .host = .{ .context = &host }, .service_call = Provider.call, .service_mask = std.math.maxInt(u32) };
+            defer env.deinit();
+            var output: std.ArrayList(Value) = .empty;
+            defer output.deinit(env.heap());
+            var ctx: Context = .{ .environment = &env, .allocator = std.testing.allocator, .output = &output };
+            defer os_tripwire.reset();
+            inline for (.{ rename, remove }, .{ .path_rename, .path_remove }) |operation, op| {
+                host.expected = op;
+                const before = host.calls;
+                const args: []const Value = if (op == .path_rename) &.{ .{ .string = "source" }, .{ .string = "target" } } else &.{.{ .string = "source" }};
+                os_tripwire.errorAlways(.results, error.OutOfMemory);
+                try std.testing.expectError(error.OutOfMemory, operation(&ctx, args));
+                try os_tripwire.end(.reset);
+                try std.testing.expectEqual(before, host.calls);
+                try std.testing.expectEqual(0, output.items.len);
+                const result = try operation(&ctx, args);
+                try std.testing.expectEqual(1, result.len);
+                try std.testing.expect(result[0].boolean);
+                try std.testing.expectEqual(before + 1, host.calls);
+                output.clearRetainingCapacity();
+            }
+        }
+
         test "os.execute reserves results before running a shell and reports its termination" {
             const Vm = @import("../vm.zig");
             var env: Vm.Environment = .{ .allocator = std.testing.allocator };
@@ -301,10 +345,10 @@ pub fn Library(comptime Core: type) type {
             var output: std.ArrayList(Vm.Constant) = .empty;
             defer output.deinit(env.heap());
             var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &output };
-            shell_tripwire.errorAlways(.results, error.OutOfMemory);
-            defer shell_tripwire.reset();
+            os_tripwire.errorAlways(.results, error.OutOfMemory);
+            defer os_tripwire.reset();
             try std.testing.expectError(error.OutOfMemory, execute(&ctx, &.{}));
-            try shell_tripwire.end(.reset);
+            try os_tripwire.end(.reset);
             try std.testing.expect((try execute(&ctx, &.{}))[0].boolean);
             output.clearRetainingCapacity();
             const result = try execute(&ctx, &.{.{ .string = "exit 7" }});
