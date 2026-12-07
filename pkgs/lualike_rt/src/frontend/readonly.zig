@@ -124,13 +124,16 @@ const Checker = struct {
                 }
             },
             .local_assign => |node| {
-                var closing_count: usize = 0;
-                for (node.attributes) |attribute| if (attribute == .close) {
-                    closing_count += 1;
-                };
-                if (closing_count > 1) {
-                    self.diagnostic.message = try self.output.dupe(u8, "multiple to-be-closed variables in local list");
-                    return error.InvalidCloseDeclaration;
+                var has_closing = false;
+                for (node.attributes, 0..) |attribute, index| {
+                    if (attribute != .close) continue;
+                    if (has_closing) {
+                        const line = self.sourceLine(node.names[index]);
+                        self.diagnostic.line = line;
+                        self.diagnostic.message = try std.fmt.allocPrint(self.output, ":{d}: multiple to-be-closed variables in local list", .{line});
+                        return error.InvalidCloseDeclaration;
+                    }
+                    has_closing = true;
                 }
                 for (node.vals) |v| try self.expression(v);
                 for (node.names, 0..) |name, i|

@@ -28,6 +28,10 @@ pub fn compileDiagnosed(allocator: std.mem.Allocator, source: []const u8, diagno
                 diagnostic.message = try std.fmt.allocPrint(allocator, ":{d}: malformed number near '{s}'", .{ lexer.line, number });
                 return err;
             }
+            if (err == error.UnexpectedChar and lexer.start < source.len and !std.ascii.isPrint(source[lexer.start])) {
+                diagnostic.line = lexer.line;
+                diagnostic.message = try std.fmt.allocPrint(allocator, ":{d}: unexpected symbol near '<\\{d}>'", .{ lexer.line, source[lexer.start] });
+            }
             if (err == error.UnterminatedString) break;
             return err;
         };
@@ -52,7 +56,7 @@ pub fn compileDiagnosed(allocator: std.mem.Allocator, source: []const u8, diagno
     var emitter: Emitter = .{ .allocator = allocator, .source = source, .diagnostic = diagnostic, .statement_lines = &p.statement_lines };
     defer emitter.deinit();
     const prototype = try allocator.create(vm.Prototype);
-    prototype.* = try emitter.finish(chunk.stats);
+    prototype.* = try emitter.finish(chunk.stats, p.last_token_line);
     return prototype;
 }
 
@@ -79,6 +83,7 @@ const Emitter = struct {
     descriptors: std.ArrayList(vm.UpvalueDescriptor) = .empty,
     capture_names: std.ArrayList(?[]const u8) = .empty,
     parent: ?*Emitter = null,
+    definition_line: u32 = 0,
     parameters: usize = 0,
     flags: u8 = 1,
 
@@ -100,11 +105,14 @@ const Emitter = struct {
         self.loops.deinit(self.allocator);
     }
 
-    fn finish(self: *Emitter, statements: []const *parser.Stat) anyerror!vm.Prototype {
+    fn finish(self: *Emitter, statements: []const *parser.Stat, end_line: u32) anyerror!vm.Prototype {
         if (self.parent == null) _ = try self.resolveUpvalue("_ENV");
         self.jump_plan = try jumps.analyze(self.allocator, self.allocator, self.source, statements, self.diagnostic);
         if (self.flags & 1 != 0) try self.abc(.vararg_prep, 0, 0, 0);
-        if (!try self.block(statements)) try self.abc(.ret, try self.reserve(1), 1, 0);
+        if (!try self.block(statements)) {
+            self.current_line = end_line;
+            try self.abc(.ret, try self.reserve(1), 1, 0);
+        }
         for (self.pending_jumps.items) |jump|
             self.patchJump(jump.pc, self.label_pcs.get(jump.target) orelse return error.UnresolvedSourceLabel);
         const upvalues = try self.descriptors.toOwnedSlice(self.allocator);
@@ -127,6 +135,11 @@ const Emitter = struct {
             .children = children,
             .local_variables = try self.debug_locals.toOwnedSlice(self.allocator),
         };
+    }
+
+    fn functionLimit(self: *Emitter, resource: []const u8) anyerror {
+        self.diagnostic.message = std.fmt.allocPrint(self.allocator, ":{d}: too many {s} in function at line {d}", .{ self.current_line, resource, self.definition_line }) catch return error.OutOfMemory;
+        return error.SourceCompileLimit;
     }
 
     fn bind(self: *Emitter, name: []const u8, register: u8) !void {
@@ -165,7 +178,7 @@ const Emitter = struct {
             }
         } else if (!environment) return null;
         const index = self.descriptors.items.len;
-        if (index >= 255) return error.SourceCompileLimit;
+        if (index >= 255) return self.functionLimit("upvalues");
         try self.descriptors.append(self.allocator, descriptor);
         try self.capture_names.append(self.allocator, try self.allocator.dupe(u8, name));
         return @intCast(index);
@@ -283,6 +296,7 @@ const Emitter = struct {
                     return true;
                 },
                 .local_assign => |node| {
+                    if (self.locals.items.len + node.names.len > 200) return self.functionLimit("local variables");
                     const base = try self.reserve(node.names.len);
                     try self.initializers(node.vals, base, node.names.len);
                     for (node.names, 0..) |name, i| {
@@ -320,21 +334,94 @@ const Emitter = struct {
                     }
                     for (node.names) |name| try self.globals.append(self.allocator, .{ .name = name, .local_depth = self.locals.items.len });
                 },
+                .local_func_def => |node| {
+                    const slot = try self.reserve(1);
+                    try self.bind(node.name, slot);
+                    try self.emitFunction(node, slot, false);
+                },
+                .func_def => |node| {
+                    if (node.explicit_global) try self.globals.append(self.allocator, .{ .name = node.name, .local_depth = self.locals.items.len });
+                    const slot = try self.reserve(1);
+                    if (node.name_fields.len == 0 and node.method_name == null) {
+                        try self.emitFunction(node, slot, false);
+                        try self.storeName(node.name, slot);
+                    } else {
+                        const root: parser.Exp = .{ .var_name = node.name };
+                        const receiver = try self.expression(&root, 0);
+                        const count = node.name_fields.len - @intFromBool(node.method_name == null);
+                        for (node.name_fields[0..count]) |name| try self.getField(receiver, receiver, name);
+                        const key = try self.reserve(1);
+                        try self.load(key, .{ .string = node.method_name orelse node.name_fields[count] });
+                        try self.emitFunction(node, slot, node.method_name != null);
+                        try self.abc(.set_table, receiver, key, slot);
+                    }
+                },
                 .assign => |assignment| {
-                    if (assignment.vars.len != 1 or assignment.vals.len != 1)
-                        return error.UnsupportedSourceStatement;
+                    if (assignment.vars.len != 1 or assignment.vals.len != 1) {
+                        const Target = union(enum) { name: []const u8, index: struct { receiver: u8, key: u8 } };
+                        const targets = try self.allocator.alloc(Target, assignment.vars.len);
+                        defer self.allocator.free(targets);
+                        for (assignment.vars, targets, 0..) |variable, *dest, position| {
+                            dest.* = switch (variable.*) {
+                                .var_name => |name| .{ .name = name },
+                                .index => |node| .{ .index = .{
+                                    .receiver = try self.indexOperand(node.obj),
+                                    .key = try self.indexOperand(node.key),
+                                } },
+                                .dot => |node| blk: {
+                                    const receiver = try self.indexOperand(node.obj);
+                                    const key = try self.reserve(1);
+                                    try self.load(key, .{ .string = node.key });
+                                    break :blk .{ .index = .{ .receiver = receiver, .key = key } };
+                                },
+                                else => return error.UnsupportedSourceStatement,
+                            };
+                            if (dest.* == .name) {
+                                if (self.local(dest.name)) |slot| {
+                                    var snapshot: ?u8 = null;
+                                    for (targets[0..position]) |*previous| {
+                                        if (previous.* != .index or
+                                            (previous.index.receiver != slot and previous.index.key != slot)) continue;
+                                        if (snapshot == null) {
+                                            snapshot = try self.reserve(1);
+                                            try self.abc(.move, snapshot.?, slot, 0);
+                                        }
+                                        if (previous.index.receiver == slot) previous.index.receiver = snapshot.?;
+                                        if (previous.index.key == slot) previous.index.key = snapshot.?;
+                                    }
+                                }
+                            }
+                        }
+                        const base = try self.reserve(targets.len);
+                        try self.initializers(assignment.vals, base, targets.len);
+                        var i = targets.len;
+                        while (i != 0) {
+                            i -= 1;
+                            const value: u8 = @intCast(@as(usize, base) + i);
+                            switch (targets[i]) {
+                                .name => |name| try self.storeName(name, value),
+                                .index => |index| try self.abc(.set_table, index.receiver, index.key, value),
+                            }
+                        }
+                        continue;
+                    }
                     const target = assignment.vars[0];
+                    const rhs = assignment.vals[0];
+                    const store_line = if (rhs.* == .binop) rhs.binop.end_line else self.current_line;
                     switch (target.*) {
                         .var_name => |name| {
                             if (self.local(name)) |slot| {
-                                const value = try self.expression(assignment.vals[0], 0);
+                                const value = try self.expression(rhs, 0);
+                                self.current_line = store_line;
                                 try self.abc(.move, slot, value, 0);
                             } else {
                                 if (try self.resolveUpvalue(name)) |capture| {
-                                    const value = try self.expression(assignment.vals[0], 0);
+                                    const value = try self.expression(rhs, 0);
+                                    self.current_line = store_line;
                                     try self.abc(.set_upvalue, value, capture, 0);
                                 } else {
-                                    const value = try self.expression(assignment.vals[0], 0);
+                                    const value = try self.expression(rhs, 0);
+                                    self.current_line = store_line;
                                     const environment = try self.environmentRegister();
                                     const key = try self.reserve(1);
                                     try self.load(key, .{ .string = name });
@@ -349,7 +436,8 @@ const Emitter = struct {
                             try self.abc(.move, receiver, try self.expression(node.obj, 0), 0);
                             const key = try self.reserve(1);
                             try self.load(key, .{ .string = node.key });
-                            const value = try self.expression(assignment.vals[0], 0);
+                            const value = try self.expression(rhs, 0);
+                            self.current_line = store_line;
                             try self.abc(.set_table, receiver, key, value);
                         },
                         .index => |node| {
@@ -357,7 +445,8 @@ const Emitter = struct {
                             try self.abc(.move, receiver, try self.expression(node.obj, 0), 0);
                             const key = try self.reserve(1);
                             try self.abc(.move, key, try self.expression(node.key, 0), 0);
-                            const value = try self.expression(assignment.vals[0], 0);
+                            const value = try self.expression(rhs, 0);
+                            self.current_line = store_line;
                             try self.abc(.set_table, receiver, key, value);
                         },
                         else => return error.UnsupportedSourceStatement,
@@ -380,6 +469,7 @@ const Emitter = struct {
                     try self.loops.items[self.loops.items.len - 1].append(self.allocator, pc);
                 },
                 .if_stmt => |node| {
+                    self.current_line = node.cond_line;
                     const test_value = try self.expression(node.cond, 0);
                     try self.testValue(test_value, false);
                     const otherwise = try self.jumpPlaceholder();
@@ -387,6 +477,7 @@ const Emitter = struct {
                     const scope_register = self.next_register;
                     _ = try self.block(node.then_block);
                     try self.closeScope(saved, scope_register);
+                    self.current_line = @intCast(self.lines.items[self.lines.items.len - 1]);
                     const finish_jump = try self.jumpPlaceholder();
                     self.patchJump(otherwise, self.code.items.len);
                     if (node.else_block) |body| {
@@ -407,6 +498,7 @@ const Emitter = struct {
                     const saved = self.locals.items.len;
                     const scope_register = self.next_register;
                     _ = try self.block(node.body);
+                    self.current_line = @intCast(self.lines.items[self.lines.items.len - 1]);
                     try self.closeScope(saved, scope_register);
                     self.patchJump(try self.jumpPlaceholder(), start);
                     var breaks = self.loops.pop().?;
@@ -424,10 +516,37 @@ const Emitter = struct {
                     const saved = self.locals.items.len;
                     const scope_register = self.next_register;
                     _ = try self.blockScoped(node.body, false);
+                    self.current_line = node.cond_line;
                     const condition = try self.expression(node.cond, 0);
                     try self.closeScope(saved, scope_register);
                     try self.testValue(condition, false);
                     self.patchJump(try self.jumpPlaceholder(), start);
+                    var breaks = self.loops.pop().?;
+                    for (breaks.items) |pc| self.patchJump(pc, self.code.items.len);
+                    breaks.deinit(self.allocator);
+                },
+                .foreach_stmt => |node| {
+                    const saved = self.locals.items.len;
+                    const base = try self.reserve(3 + node.iter_vars.len);
+                    try self.initializers(node.iter_exprs, base, 4);
+                    for (0..3) |i| try self.bind("(for state)", base + @as(u8, @intCast(i)));
+                    self.locals.items[saved + 2].closing = true;
+                    const prep = self.code.items.len;
+                    try self.abc(.tfor_prep, base, 0, 0);
+                    for (node.iter_vars, 0..) |name, i| try self.bind(name, base + 3 + @as(u8, @intCast(i)));
+                    try self.loops.append(self.allocator, .empty);
+                    try self.loop_local_counts.append(self.allocator, saved);
+                    defer _ = self.loop_local_counts.pop();
+                    _ = try self.block(node.body);
+                    try self.closeScope(saved + 3, @as(usize, base) + 3);
+                    const call_pc = self.code.items.len;
+                    try self.abc(.tfor_call, base, 0, @intCast(node.iter_vars.len));
+                    self.lines.items[call_pc] = @intCast(node.iterator_line);
+                    try self.abc(.tfor_loop, base, 0, 0);
+                    if (call_pc + 1 - prep > 0x1ffff) return error.SourceCompileLimit;
+                    self.code.items[prep] |= @as(u32, @intCast(call_pc - prep - 1)) << 15;
+                    self.code.items[call_pc + 1] |= @as(u32, @intCast(call_pc + 1 - prep)) << 15;
+                    try self.closeScope(saved, base);
                     var breaks = self.loops.pop().?;
                     for (breaks.items) |pc| self.patchJump(pc, self.code.items.len);
                     breaks.deinit(self.allocator);
@@ -456,7 +575,6 @@ const Emitter = struct {
                     for (breaks.items) |pc| self.patchJump(pc, self.code.items.len);
                     breaks.deinit(self.allocator);
                 },
-                else => return error.UnsupportedSourceStatement,
             }
         }
         return false;
@@ -477,7 +595,7 @@ const Emitter = struct {
         self.code.items[pc] = (self.code.items[pc] & 0x7f) | (@as(u32, @intCast(offset + 0xffffff)) << 7);
     }
     fn reserve(self: *Emitter, count: usize) !u8 {
-        if (self.next_register + count > 255) return error.SourceCompileLimit;
+        if (self.next_register + count > 255) return self.functionLimit("registers");
         const start: u8 = @intCast(self.next_register);
         self.next_register += count;
         self.max_register = @max(self.max_register, self.next_register);
@@ -542,13 +660,13 @@ const Emitter = struct {
     }
 
     fn call(self: *Emitter, expr: *const parser.Exp, a: u8, results: u8, depth: usize) anyerror!void {
-        if (depth > 64) return error.SourceCompileLimit;
+        if (depth > 400) return self.functionLimit("nested expressions");
         const method = expr.* == .method_call;
         const args = if (method) expr.method_call.args else expr.call.args;
         const line = if (method) expr.method_call.line else expr.call.line;
         const first_arg: usize = if (method) 2 else 1;
         const end = @as(usize, a) + args.len + first_arg;
-        if (end > 255) return error.SourceCompileLimit;
+        if (end > 255) return self.functionLimit("registers");
         if (end > self.next_register) _ = try self.reserve(end - self.next_register);
         // Copied callee/argument temporaries are dead once placed in the call
         // window. Keep only the caller's existing live registers above it.
@@ -575,6 +693,53 @@ const Emitter = struct {
         defer self.current_line = previous_line;
         try self.abc(.call, a, if (open) 0 else @intCast(args.len + first_arg), results);
     }
+    fn emitFunction(self: *Emitter, node: anytype, a: u8, method: bool) anyerror!void {
+        if (node.vararg_name != null or node.params.len + @intFromBool(method) >= 255)
+            return error.UnsupportedSourceFunction;
+        var child: Emitter = .{
+            .allocator = self.allocator,
+            .source = self.source,
+            .diagnostic = self.diagnostic,
+            .parent = self,
+            .definition_line = node.first_line,
+            .statement_lines = self.statement_lines,
+            .current_line = self.current_line,
+            .parameters = node.params.len + @intFromBool(method),
+            .flags = if (node.is_vararg) 1 else 0,
+        };
+        defer child.deinit();
+        if (method) try child.bind("self", try child.reserve(1));
+        for (node.params) |name| {
+            const slot = try child.reserve(1);
+            try child.bind(name, slot);
+        }
+        const index = self.children.items.len;
+        if (index >= 0x20000) return error.SourceCompileLimit;
+        var prototype = try child.finish(node.body, node.last_line);
+        prototype.line_defined = @intCast(node.first_line);
+        prototype.last_line_defined = @intCast(node.last_line);
+        try self.children.append(self.allocator, prototype);
+        try self.emit(@as(u32, @intFromEnum(vm.Opcode.closure)) |
+            (@as(u32, a) << 7) | (@as(u32, @intCast(index)) << 15));
+        self.lines.items[self.lines.items.len - 1] = @intCast(node.last_line);
+    }
+
+    fn indexOperand(self: *Emitter, expr: *const parser.Exp) !u8 {
+        if (expr.* == .var_name) {
+            if (self.local(expr.var_name)) |slot| return slot;
+        }
+        return self.expression(expr, 0);
+    }
+
+    fn storeName(self: *Emitter, name: []const u8, value: u8) !void {
+        if (self.local(name)) |slot| return self.abc(.move, slot, value, 0);
+        if (try self.resolveUpvalue(name)) |capture| return self.abc(.set_upvalue, value, capture, 0);
+        const environment = try self.environmentRegister();
+        const key = try self.reserve(1);
+        try self.load(key, .{ .string = name });
+        try self.abc(.set_table, environment, key, value);
+    }
+
     fn arithmeticOpcode(op: parser.BinOp) ?vm.Opcode {
         return switch (op) {
             .add => .add,
@@ -594,7 +759,7 @@ const Emitter = struct {
     }
 
     fn expression(self: *Emitter, exp: *const parser.Exp, depth: usize) anyerror!u8 {
-        if (depth > 64) return error.SourceCompileLimit;
+        if (depth > 400) return self.functionLimit("nested expressions");
         const a = try self.reserve(1);
         // Every expression leaves only its result live. Argument/local slots
         // below this temporary range remain reserved by their callers.
@@ -607,33 +772,7 @@ const Emitter = struct {
             .string_literal => |v| try self.load(a, .{ .string = v }),
             .call, .method_call => try self.call(exp, a, 2, depth + 1),
             .vararg, .vararg_single => try self.abc(.vararg, a, @intCast(self.parameters), 2),
-            .function => |node| {
-                if (node.vararg_name != null or node.params.len >= 255)
-                    return error.UnsupportedSourceFunction;
-                var child: Emitter = .{
-                    .allocator = self.allocator,
-                    .source = self.source,
-                    .diagnostic = self.diagnostic,
-                    .parent = self,
-                    .statement_lines = self.statement_lines,
-                    .current_line = self.current_line,
-                    .parameters = node.params.len,
-                    .flags = if (node.is_vararg) 1 else 0,
-                };
-                defer child.deinit();
-                for (node.params) |name| {
-                    const slot = try child.reserve(1);
-                    try child.bind(name, slot);
-                }
-                const index = self.children.items.len;
-                if (index >= 0x20000) return error.SourceCompileLimit;
-                var prototype = try child.finish(node.body);
-                prototype.line_defined = @intCast(node.first_line);
-                prototype.last_line_defined = @intCast(node.last_line);
-                try self.children.append(self.allocator, prototype);
-                try self.emit(@as(u32, @intFromEnum(vm.Opcode.closure)) |
-                    (@as(u32, a) << 7) | (@as(u32, @intCast(index)) << 15));
-            },
+            .function => |node| try self.emitFunction(node, a, false),
             .table => |node| {
                 try self.abc(.new_table, a, 0, 0);
                 try self.abc(.extra_arg, 0, 0, 0);
@@ -643,7 +782,7 @@ const Emitter = struct {
                     if (field.* == .field) {
                         try self.abc(.set_table, a, try self.expression(field.field.key, depth + 1), try self.expression(field.field.value, depth + 1));
                     } else {
-                        if (i + 1 == node.fields.len) {
+                        if (i + 1 == node.fields.len and (openCall(field) or field.* == .vararg)) {
                             if (self.next_register <= @as(usize, a) + 1) _ = try self.reserve(1);
                             if (try self.expanded(field, a + 1, depth + 1)) {
                                 if (array_index - 1 > 1023) return error.SourceCompileLimit;
@@ -652,9 +791,14 @@ const Emitter = struct {
                                 continue;
                             }
                         }
-                        const key = try self.reserve(1);
-                        try self.load(key, .{ .integer = array_index });
-                        try self.abc(.set_table, a, key, try self.expression(field, depth + 1));
+                        const value = try self.expression(field, depth + 1);
+                        if (array_index <= 255) {
+                            try self.abc(.set_i, a, @intCast(array_index), value);
+                        } else {
+                            const key = try self.reserve(1);
+                            try self.load(key, .{ .integer = array_index });
+                            try self.abc(.set_table, a, key, value);
+                        }
                         array_index += 1;
                     }
                 }
@@ -677,6 +821,7 @@ const Emitter = struct {
                     .bnot => .bnot,
                 };
                 try self.abc(op, a, b, 0);
+                self.lines.items[self.lines.items.len - 1] = @intCast(node.line);
             },
             .binop => |node| {
                 if (node.op == .and_op or node.op == .or_op) {
@@ -721,12 +866,18 @@ const Emitter = struct {
                     left = left.binop.lhs;
                 }
                 if (operands.items.len == 0) return error.UnsupportedSourceExpression;
+                const previous_line = self.current_line;
+                defer self.current_line = previous_line;
+                self.current_line = operands.items[operands.items.len - 1].binop.line;
                 try self.abc(.move, a, try self.expression(left, depth + 1), 0);
                 while (operands.pop()) |operand| {
                     self.next_register = @as(usize, a) + 1;
+                    self.current_line = operand.binop.end_line;
                     const right = try self.expression(operand.binop.rhs, depth + 1);
+                    self.current_line = operand.binop.line;
                     const op = arithmeticOpcode(operand.binop.op).?;
                     try self.abc(op, a, a, right);
+                    self.lines.items[self.lines.items.len - 1] = @intCast(operand.binop.line);
                     try self.abc(.mm_bin, a, right, @intFromEnum(op) - @intFromEnum(vm.Opcode.add) + 6);
                 }
             },

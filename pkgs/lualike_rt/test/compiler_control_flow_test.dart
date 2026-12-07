@@ -11,6 +11,26 @@ void main() {
         .serializedBytes,
   );
 
+  test(
+    'native compiler accepts deep constructors and diagnoses local limits',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      expect(
+        session.executeBytecode(
+          compile('''
+      local f=assert(load("return "..string.rep("{",100).."9"..string.rep("}",100)))
+      local t=f()
+      for i=1,100 do t=t[1] end
+      local bad,msg=load("function inner() local "..string.rep("a,",200).."z end")
+      return t==9 and not bad and string.find(msg,"too many local variables",1,true)~=nil
+    '''),
+        ),
+        isTrue,
+      );
+    },
+  );
+
   test('compiler preserves logical values and branch predicates', () {
     final session = NativeLuaSession();
     addTearDown(session.close);

@@ -110,7 +110,13 @@ const Resolver = struct {
             .while_stmt => |node| try self.block(node.body, scope, false, &.{}),
             .repeat_stmt => |node| try self.block(node.body, scope, true, &.{}),
             .for_stmt => |node| try self.block(node.body, scope, false, &.{node.var_name}),
-            .foreach_stmt => |node| try self.block(node.body, scope, false, node.iter_vars),
+            .foreach_stmt => |node| {
+                const names = try self.scratch.alloc([]const u8, node.iter_vars.len + 3);
+                defer self.scratch.free(names);
+                @memset(names[0..3], "(for state)");
+                @memcpy(names[3..], node.iter_vars);
+                try self.block(node.body, scope, false, names);
+            },
             else => {},
         };
     }

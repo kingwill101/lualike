@@ -138,8 +138,12 @@ pub const Opcode = enum(u7) {
     new_table = opcode_new_table,
     extra_arg = opcode_extra_arg,
     set_table = opcode_set_table,
+    set_i = opcode_set_i,
     set_list = opcode_set_list,
     for_prep = opcode_for_prep,
+    tfor_prep = opcode_tfor_prep,
+    tfor_call = opcode_tfor_call,
+    tfor_loop = opcode_tfor_loop,
     for_loop = opcode_for_loop,
     eq = opcode_eq,
     lt = opcode_lt,
@@ -2707,7 +2711,7 @@ fn transferRegisters(heap: std.mem.Allocator, buffer: *std.ArrayList(Constant), 
 }
 
 fn validateTree(allocator: std.mem.Allocator, proto: Prototype, depth: usize) !void {
-    if (depth > 64 or proto.child_count != proto.children.len or proto.upvalue_count != proto.upvalues.len)
+    if (depth > 200 or proto.child_count != proto.children.len or proto.upvalue_count != proto.upvalues.len)
         return error.InvalidPrototype;
     try validateInstructions(allocator, proto);
     for (proto.children) |child| {

@@ -362,7 +362,7 @@ void main() {
       'local f,e=load("return 1","test","b"); return f==nil and type(e)=="string"',
       'return assert(load("local x=1; return x"))()==1',
       'return assert(load("return function() return 1 end"))()()==1',
-      'local f,e=load("return "..string.rep("- ",300).."1"); return f==nil and e=="source nesting limit exceeded"',
+      'local f,e=load("return "..string.rep("- ",300).."1"); return f==nil and e=="C stack overflow"',
     ]) {
       expect(session.executeBytecode(compile(source)), isTrue, reason: source);
     }
