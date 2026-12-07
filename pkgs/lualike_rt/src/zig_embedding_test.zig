@@ -91,3 +91,24 @@ test "local calendar fields round-trip and locale categories use target constant
     const result = try lua.vm.executeWithEnvironment(allocator, chunk.*, &env);
     try std.testing.expectEqualDeep(lua.vm.Constant{ .boolean = true }, result.?);
 }
+
+test "temporary names and debug local indices work across word sizes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: lua.vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try lua.vm.openLibraries(&env);
+    const allocator = arena.allocator();
+    const chunk = try lua.compiler.compile(allocator,
+        \\assert(os.tmpname() ~= os.tmpname())
+        \\local function check(...)
+        \\  assert(debug.getlocal(1, math.mininteger) == nil)
+        \\  assert(debug.setlocal(1, math.maxinteger, 1) == nil)
+        \\  local name, value = debug.getlocal(1, -1)
+        \\  return name == "(vararg)" and value == 42
+        \\end
+        \\return check(42)
+    );
+    const result = try lua.vm.executeWithEnvironment(allocator, chunk.*, &env);
+    try std.testing.expectEqualDeep(lua.vm.Constant{ .boolean = true }, result.?);
+}

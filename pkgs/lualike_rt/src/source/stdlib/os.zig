@@ -80,8 +80,13 @@ pub fn Library(comptime Core: type) type {
         }
 
         pub fn stdOsTmpname(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-            Core.pushStr(&r[0], "/tmp/lualike_XXXXXX");
             nr.* = 1;
+            const path = @import("../../shared/temp_path.zig").generate(Core.Alloc) catch {
+                Core.lualike_pushnil(&r[0]);
+                return;
+            };
+            defer Core.Alloc.free(path);
+            Core.pushStr(&r[0], path);
         }
 
         pub fn stdOsExecute(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {

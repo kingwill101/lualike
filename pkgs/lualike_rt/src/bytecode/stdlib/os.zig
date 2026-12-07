@@ -155,23 +155,9 @@ pub fn Library(comptime Core: type) type {
         }
 
         fn tmpname(ctx: *Context, _: []const Value) anyerror![]const Value {
-            const directory: []const u8 = blk: {
-                if (std.c.getenv("TMPDIR")) |value| break :blk std.mem.span(value);
-                if (std.c.getenv("TEMP")) |value| break :blk std.mem.span(value);
-                break :blk "/tmp";
-            };
-            // No Io instance is available for secure randomness, so combine the
-            // wall clock with a process-wide counter for a unique name.
-            const sequence = unique.fetchAdd(1, .monotonic);
-            const separator = if (directory.len != 0 and directory[directory.len - 1] == '/') "" else "/";
-            return one(ctx, .{ .string = try std.fmt.allocPrint(
-                ctx.allocator,
-                "{s}{s}lualike_{d}_{d}",
-                .{ directory, separator, try wallClock(ctx), sequence },
-            ) });
+            const path = try @import("../../shared/temp_path.zig").generate(ctx.allocator);
+            return one(ctx, .{ .string = path });
         }
-
-        var unique = std.atomic.Value(u64).init(0);
 
         fn execute(ctx: *Context, args: []const Value) anyerror![]const Value {
             const command = try text(ctx, args, 0, "execute");

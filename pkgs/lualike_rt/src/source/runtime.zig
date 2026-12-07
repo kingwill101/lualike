@@ -2501,6 +2501,19 @@ test "session executes and preserves scalar results" {
     try testing.expectEqual(@as(f64, 42), rt_session_number(handle));
 }
 
+test "source sessions return distinct temporary pathnames" {
+    const session = rt_session_create() orelse return error.OutOfMemory;
+    defer rt_session_destroy(session);
+    const source = "return os.tmpname()";
+    try testing.expectEqual(0, rt_session_execute(session, source.ptr, source.len));
+    const first = try testing.allocator.dupe(u8, rt_session_string(session).?[0..rt_session_string_length(session)]);
+    defer testing.allocator.free(first);
+    try testing.expectEqual(0, rt_session_execute(session, source.ptr, source.len));
+    const second = rt_session_string(session).?[0..rt_session_string_length(session)];
+    try testing.expect(std.mem.startsWith(u8, std.fs.path.basename(first), "lualike_"));
+    try testing.expect(!std.mem.eql(u8, first, second));
+}
+
 test "session does not silently ignore parsed declaration attributes" {
     const handle = rt_session_create() orelse return error.OutOfMemory;
     defer rt_session_destroy(handle);

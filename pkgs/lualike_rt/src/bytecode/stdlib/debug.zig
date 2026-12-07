@@ -351,8 +351,8 @@ pub fn Library(comptime Core: type) type {
             const execution = ctx.execution orelse return error.DebugRequiresVm;
             const other = explicit and all[0].thread != current;
             var stack = if (other) (all[0].thread.state orelse return error.InvalidDebugLevel).stack.items else execution.stack.items;
-            const depth = level;
-            if (depth < 0 or (other and depth > stack.len)) return error.InvalidDebugLevel;
+            const depth = std.math.cast(usize, level) orelse return error.InvalidDebugLevel;
+            if (other and depth > stack.len) return error.InvalidDebugLevel;
             if (depth == 0) {
                 if (other or n <= 0 or n > all.len) return one(ctx, .nil);
                 _ = try one(ctx, .{ .string = "(C temporary)" });
@@ -363,7 +363,8 @@ pub fn Library(comptime Core: type) type {
                 if (location.native != null) {
                     const owner = location.execution;
                     if (setting or n <= 0 or n < owner.hook_first_transfer) return one(ctx, .nil);
-                    const offset = @as(usize, @intCast(n)) - owner.hook_first_transfer;
+                    const transfer = std.math.cast(usize, n) orelse return one(ctx, .nil);
+                    const offset = transfer - owner.hook_first_transfer;
                     if (offset >= owner.hook_native_values.len) return one(ctx, .nil);
                     _ = try one(ctx, .{ .string = "(C temporary)" });
                     return one(ctx, owner.hook_native_values[offset]);
@@ -373,7 +374,7 @@ pub fn Library(comptime Core: type) type {
             };
             const frame = stack[frame_index];
             if (n < 0) {
-                const i = @abs(n) - 1;
+                const i = std.math.cast(usize, @abs(n) - 1) orelse return one(ctx, .nil);
                 if (i >= frame.varargs.items.len) return one(ctx, .nil);
                 if (setting) frame.varargs.items[i] = try ctx.environment.ownValue(args[2]);
                 _ = try one(ctx, .{ .string = "(vararg)" });
@@ -397,7 +398,7 @@ pub fn Library(comptime Core: type) type {
                     const owner = ctx.debugLevel(@intCast(depth)).?.execution;
                     break :blk if (owner.dispatching_hook) frame.registers.items.len else 0;
                 };
-                const reg: usize = @intCast(n - 1);
+                const reg = std.math.cast(usize, n - 1) orelse return one(ctx, .nil);
                 if (reg < limit and reg < frame.registers.items.len) {
                     if (setting) frame.registers.items[reg] = try ctx.environment.ownValue(args[2]);
                     _ = try one(ctx, .{ .string = "(temporary)" });
