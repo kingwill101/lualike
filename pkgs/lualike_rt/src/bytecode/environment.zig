@@ -154,6 +154,8 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             try package.set(.{ .string = "loaded" }, .{ .table = loaded });
             try package.set(.{ .string = "preload" }, .{ .table = preload });
             try self.set("package", .{ .table = package });
+            try loaded.set(.{ .string = "package" }, .{ .table = package });
+            try loaded.set(.{ .string = "_G" }, .{ .table = try self.globalTable() });
             self.loaded_modules = loaded;
             self.preloaded_modules = preload;
             return loaded;

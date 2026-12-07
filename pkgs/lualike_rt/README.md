@@ -384,6 +384,28 @@ quicksort, recursing only into the smaller partition. Comparisons, moves, and
 shifts charge the VM's work budget. Native operations root held values across
 callbacks, including pivots and removed results.
 
+### Native-only T test harness
+
+`src/testing/allocator.zig` provides an opt-in Zig test harness over a
+`bytecode.Heap`. Its `alloccount` sets a limit on size-changing allocator
+operations against that heap: allocations, resizes, and remaps consume one
+permit; frees and same-size resizes/remaps do not. A zero limit fails the next
+size change, and `null` disables the limit. This mirrors Lua 5.5.1
+`ltests.c`'s `alloccount` allowance semantics, but applies only to this runtime's
+tracked heap (not caller-owned input, scratch arenas, or unrelated backing
+allocator activity). The failure checks are compiled out of production builds.
+`installLua(Core, environment)` explicitly exposes the partial `T` module in
+dedicated Zig test environments; production sessions never install it.
+
+`querytab` deliberately returns `IncompatibleTableRepresentation`: this
+runtime's tables are hash maps, not Lua's private array/hash storage. `newuserdata`
+and `testC` are not provided: they require native userdata construction and the
+upstream Lua C stack/API, respectively. No partial `T` object is registered in
+full-suite pin sessions. Lua `T.alloccount()` resets the control; a nonnegative
+integer arms it. The checked-in Lua suite and installed Lua 5.5 oracle remain
+unchanged; upstream 5.5.1 `ltests` expectations must not be conflated with that
+oracle's exact revision.
+
 `os.clock()` reports process CPU time on Linux, using
 `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)`. Other targets currently report
 `UnsupportedProcessCpuClock`; no wall-time or simulated-clock fallback is used.
@@ -418,14 +440,40 @@ logical byte-and-metadata budget and is released at session close, not by GC.
 Failed code admission rolls back unpublished literals. Native-call temporary
 buffers are released after result promotion, including caught failure paths.
 
-The initial `coroutine` module provides real thread identities, `running`,
-`create`, `status`, `resume`, and `wrap` for entries that run to completion.
-Threads own separate frame/scratch state, preserve all results and error
-objects, and participate in collection. Main/current/resumer identities are
-tracked during nested execution. **Yield suspension and coroutine closing are
-not implemented**: `yield` reports an explicit unsupported error inside a
-coroutine. This is sufficient for the suite's cross-thread `gmatch` check, not
-general coroutine conformance.
+The `coroutine` module provides real thread identities, `running`, `create`,
+`status`, `resume`, `yield`, and `wrap`. Threads retain their frame/scratch state
+and pending call destination across suspension. Resumed arguments become the
+yield call's results, including nil holes and protected-call prefixes. Open
+captures keep their suspended owning thread alive. Main/current/resumer
+identities are tracked during nested execution. Coroutine closing and yielding
+across synchronous native callbacks remain unsupported.
+
+`nextvar.lua` reaches final `OK` using unchanged, hash-checked source:
+
+```sh
+zig test src/bytecode_tests.zig -lc -fllvm -flld --test-filter 'suite nextvar.lua bytecode'
+```
+
+The pin exercises suspended traversal across collection, yielding inside
+`__pairs`, and generic-for closing values. `pairs` delegates to `__pairs` on
+the VM's ordinary call path; `ipairs` uses index dispatch. Bytecode `TBC` and
+`CLOSE` run closing methods in reverse order on normal exit and error unwinding,
+preserving replacement error objects. Yielding inside closing methods is not
+supported. Native source compilation of `<close>` declarations remains separate
+work. Sparse table length probing falls back to a cardinality-bounded border
+instead of selecting enormous borders from exponential sparse keys.
+
+Regenerate the fixture from the repository root:
+
+```sh
+pkgs/lualike/.tmp/lualike_luac55_cache_linux/luac55 \
+  -o pkgs/lualike_rt/test/fixtures/checked_in_nextvar.luac \
+  pkgs/lualike/luascripts/test/nextvar.lua
+```
+
+The existing private `T` blocks remain excluded in this pin: allocator-count
+controls alone do not establish Lua array/hash layout or general userdata
+conformance.
 
 ### Strings milestone checkpoint
 
@@ -583,8 +631,9 @@ Incremental/generational collection and other control modes (`step`, `stop`,
 conformance; in particular, strings and code are not individually traced.
 
 Other standard-library functions (including `xpcall`), full `load` compilation,
-finalization and closing metamethods, coroutine suspension/closing, and
-to-be-closed (`TBC`) variables remain unsupported.
+finalization, coroutine closing, and yielding across synchronous native callbacks
+remain unsupported. Native source compilation of to-be-closed variables is not
+yet implemented, although upstream-compiled `TBC` instructions execute.
 Numeric `for` accepts
 numeric operands, not numeric-string coercions yet. String comparisons use byte
 ordering (the default C locale), not locale-aware collation.

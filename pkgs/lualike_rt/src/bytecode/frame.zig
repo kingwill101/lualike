@@ -18,6 +18,9 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
         // Nested pcall wrappers share one execution boundary. Tail calls carry
         // this count forward instead of recursively entering the host stack.
         protected_prefixes: usize = 0,
+        // Escaping open cells keep the suspended execution that owns them alive.
+        owner: ?@FieldType(Value, "thread") = null,
+        to_be_closed: [255]bool = [_]bool{false} ** 255,
 
         pub fn reset(self: *Self, allocator: std.mem.Allocator, function: *const Function, args: []const Value, base: usize, count: ?usize) !void {
             self.function = function;
@@ -28,6 +31,7 @@ pub fn Frame(comptime Value: type, comptime Function: type, comptime Cell: type)
             self.call_pc = null;
             @memset(&self.captures, null);
             @memset(&self.loop_ready, false);
+            @memset(&self.to_be_closed, false);
             const proto = function.prototype;
             try self.registers.resize(allocator, proto.max_stack);
             @memset(self.registers.items, null);

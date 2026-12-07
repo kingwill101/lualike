@@ -144,27 +144,27 @@ pub fn Library(comptime Core: type) type {
             if (args.len == 0 or args[0] != .table) return Adapter.fail(ctx, null, "table expected");
             const entry = try args[0].table.next(if (args.len > 1) args[1] else .nil) orelse return Adapter.one(ctx, .nil);
             for ([_]Core.Constant{ entry.key, entry.value }) |value| {
-                const owned = if (value == .string) Core.Constant{ .string = try ctx.allocator.dupe(u8, value.string) } else value;
+                const owned = try ctx.environment.ownValue(value);
                 try ctx.output.append(ctx.environment.heap(), owned);
             }
             return ctx.output.items;
         }
-        fn pairsValues(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
-            if (args.len == 0 or args[0] != .table) return Adapter.fail(ctx, null, "table expected");
+        pub fn pairsValues(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
+            if (args.len == 0 or args[0] != .table) return Adapter.fail(ctx, null, "bad argument #1 to 'pairs' (table expected)");
             try ctx.output.appendSlice(ctx.environment.heap(), &.{ .{ .native = nextValue }, args[0], .nil });
             return ctx.output.items;
         }
         fn ipairsNext(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len < 2 or args[0] != .table) return Adapter.fail(ctx, null, "table expected");
             const index = (try Adapter.integer(args[1])) +% 1;
-            const value = args[0].table.get(.{ .integer = index });
+            const value = try ctx.getIndex(args[0], .{ .integer = index });
             if (value == .nil) return Adapter.one(ctx, .nil);
-            const owned = if (value == .string) Core.Constant{ .string = try ctx.allocator.dupe(u8, value.string) } else value;
+            const owned = try ctx.environment.ownValue(value);
             try ctx.output.appendSlice(ctx.environment.heap(), &.{ .{ .integer = index }, owned });
             return ctx.output.items;
         }
         fn ipairsValues(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
-            if (args.len == 0 or args[0] != .table) return Adapter.fail(ctx, null, "table expected");
+            if (args.len == 0 or args[0] != .table) return Adapter.fail(ctx, null, "bad argument #1 to 'ipairs' (table expected)");
             try ctx.output.appendSlice(ctx.environment.heap(), &.{ .{ .native = ipairsNext }, args[0], .{ .integer = 0 } });
             return ctx.output.items;
         }
@@ -176,20 +176,14 @@ pub fn Library(comptime Core: type) type {
         fn rawGet(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len < 2 or args[0] != .table) return Adapter.fail(ctx, null, "table and key expected");
             const value = args[0].table.get(args[1]);
-            return Adapter.one(ctx, if (value == .string)
-                .{ .string = try ctx.allocator.dupe(u8, value.string) }
-            else
-                value);
+            return Adapter.one(ctx, try ctx.environment.ownValue(value));
         }
         fn getMetatable(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0) return Adapter.fail(ctx, null, "value expected");
             const table = Core.rawMetatable(ctx.environment, args[0]) orelse return Adapter.one(ctx, .nil);
             const protected = table.get(.{ .string = "__metatable" });
             const value: Core.Constant = if (protected != .nil) protected else .{ .table = table };
-            return Adapter.one(ctx, if (value == .string)
-                .{ .string = try ctx.allocator.dupe(u8, value.string) }
-            else
-                value);
+            return Adapter.one(ctx, try ctx.environment.ownValue(value));
         }
         fn setMetatable(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len < 2 or args[0] != .table or (args[1] != .table and args[1] != .nil))
@@ -265,7 +259,7 @@ pub fn Library(comptime Core: type) type {
             try env.set("tonumber", .{ .native = toNumber });
             try env.set("tostring", .{ .native = toString });
             try env.set("next", .{ .native = nextValue });
-            try env.set("pairs", .{ .native = pairsValues });
+            try env.set("pairs", .{ .native = Core.pairsCall });
             try env.set("ipairs", .{ .native = ipairsValues });
             try env.set("rawset", .{ .native = rawSet });
             try env.set("require", .{ .native = requireLoaded });

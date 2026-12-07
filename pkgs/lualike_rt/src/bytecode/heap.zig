@@ -8,6 +8,8 @@ pub const Heap = struct {
     /// Allocation pressure since the last successful VM collection. Freeing
     /// objects does not erase pressure; collection resets it at a safe point.
     allocation_debt: usize = 0,
+    /// Test-only analogue of Lua 5.5 ltests' allocation count limit.
+    allocation_count_limit: ?usize = null,
     const Self = @This();
     const vtable = std.mem.Allocator.VTable{
         .alloc = alloc,
@@ -19,8 +21,17 @@ pub const Heap = struct {
     pub fn allocator(self: *Self) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
     }
+    fn permitSizeChange(self: *Self) bool {
+        if (comptime !@import("builtin").is_test) return true;
+        if (self.allocation_count_limit) |*limit| {
+            if (limit.* == 0) return false;
+            limit.* -= 1;
+        }
+        return true;
+    }
     fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        if (!self.permitSizeChange()) return null;
         const result = self.backing.rawAlloc(len, alignment, ra) orelse return null;
         self.bytes += len;
         self.allocation_debt +|= len;
@@ -28,6 +39,7 @@ pub const Heap = struct {
     }
     fn resize(ptr: *anyopaque, mem: []u8, alignment: std.mem.Alignment, n: usize, ra: usize) bool {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        if (n != mem.len and !self.permitSizeChange()) return false;
         if (!self.backing.rawResize(mem, alignment, n, ra)) return false;
         if (n >= mem.len) {
             self.bytes += n - mem.len;
@@ -37,6 +49,7 @@ pub const Heap = struct {
     }
     fn remap(ptr: *anyopaque, mem: []u8, alignment: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        if (n != mem.len and !self.permitSizeChange()) return null;
         const result = self.backing.rawRemap(mem, alignment, n, ra) orelse return null;
         if (n >= mem.len) {
             self.bytes += n - mem.len;

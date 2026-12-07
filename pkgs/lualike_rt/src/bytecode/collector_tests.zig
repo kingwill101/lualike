@@ -261,6 +261,17 @@ test "environment string budget charges shared owned strings once" {
     try std.testing.expectEqual(after_first, env.table_budget);
 }
 
+test "sparse exponential keys have a cardinality-bounded sequence border" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const table = try env.newTable();
+    for (0..63) |bit| try table.set(.{ .integer = @as(i64, 1) << @intCast(bit) }, .{ .boolean = true });
+    const border = table.length();
+    try std.testing.expect(border <= table.entries.count());
+    try std.testing.expect(table.get(.{ .integer = border }) != .nil);
+    try std.testing.expect(table.get(.{ .integer = border + 1 }) == .nil);
+}
+
 test "preallocated backing is real storage with refundable entry credits" {
     var env: vm.Environment = .{ .allocator = std.testing.allocator };
     defer env.deinit();

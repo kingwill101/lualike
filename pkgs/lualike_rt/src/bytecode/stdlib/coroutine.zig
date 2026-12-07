@@ -1,5 +1,6 @@
-//! Real thread identities and isolated execution ownership. Yield suspension
-//! and closing suspended frames are deliberately not implemented yet.
+//! Thread identities, owned suspension state, and result-preserving resume/wrap.
+//! Closing suspended threads and yielding across synchronous callbacks are not
+//! implemented here.
 pub fn Library(comptime Core: type) type {
     return struct {
         const Value = Core.Constant;
@@ -89,11 +90,6 @@ pub fn Library(comptime Core: type) type {
             try ctx.output.append(ctx.environment.heap(), .{ .function = closure });
             return ctx.output.items;
         }
-        fn yieldUnsupported(ctx: *Context, _: []const Value) anyerror![]const Value {
-            const thread = ctx.environment.current_thread orelse try ctx.environment.mainThread();
-            if (thread.is_main) return fail(ctx, "attempt to yield from outside a coroutine");
-            return error.UnsupportedCoroutineYield;
-        }
         pub fn install(env: *Core.Environment) !void {
             _ = try env.mainThread();
             const module = try env.newTable();
@@ -102,7 +98,7 @@ pub fn Library(comptime Core: type) type {
             try module.set(.{ .string = "status" }, .{ .native = status });
             try module.set(.{ .string = "resume" }, .{ .native = resumeCoroutine });
             try module.set(.{ .string = "wrap" }, .{ .native = wrap });
-            try module.set(.{ .string = "yield" }, .{ .native = yieldUnsupported });
+            try module.set(.{ .string = "yield" }, .{ .native = Core.coroutineYield });
             try env.registerModule("coroutine", module);
         }
     };

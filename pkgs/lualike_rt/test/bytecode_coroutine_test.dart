@@ -23,7 +23,7 @@ void main() {
         'local f=string.gmatch("1 2 3","%d+"); assert(f()=="1"); return coroutine.wrap(f)()=="2" and f()=="3"',
         'local co=coroutine.create(type); local ok,v=coroutine.resume(co,42); return ok and v=="number"',
         'local marker=table.create(0); local co=coroutine.create(function() error(marker) end); local ok,e=coroutine.resume(co); return not ok and e==marker and coroutine.status(co)=="dead"',
-        'local co=coroutine.create(function() coroutine.yield(42) end); local ok,e=coroutine.resume(co); return not ok and e=="UnsupportedCoroutineYield" and coroutine.status(co)=="dead"',
+        'local co=coroutine.create(function() return coroutine.yield(42) end); local ok,v=coroutine.resume(co); assert(ok and v==42 and coroutine.status(co)=="suspended"); local r=table.pack(coroutine.resume(co,7,nil,9)); return r.n==4 and r[1] and r[2]==7 and r[3]==nil and r[4]==9 and coroutine.status(co)=="dead"',
       ]) {
         expect(
           session.executeBytecode(compile(source)),
@@ -56,6 +56,56 @@ void main() {
         local ok,inner,value=coroutine.resume(outer)
         return ok and inner and value==42
       '''),
+      ),
+      isTrue,
+    );
+  });
+
+  test(
+    'yield preserves frames, protected calls and resumed argument windows',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      for (final source in [
+        'local co=coroutine.wrap(function() local x=coroutine.yield(1,nil,3); return x+1 end); local r=table.pack(co()); assert(r.n==3 and r[1]==1 and r[3]==3); collectgarbage(); return co(41)==42',
+        'local co=coroutine.wrap(function() return pcall(coroutine.yield,"pause") end); assert(co()=="pause"); local ok,x,y=co(7,9); return ok and x==7 and y==9',
+        'local co=coroutine.wrap(function() return string.gsub("x","x",function() coroutine.yield() end) end); local ok,e=pcall(co); return not ok and string.find(e,"native%-call boundary")~=nil',
+        'local t=setmetatable({10,20,30},{__pairs=function(t) local inc=coroutine.yield("ready"); return function(t,i) if i>1 then return i-inc,t[i-inc] end end,t,4 end}); local co=coroutine.wrap(function() local sum=0; for _,v in pairs(t) do sum=sum+v end; return sum end); return co()=="ready" and co(1)==60',
+      ]) {
+        expect(
+          session.executeBytecode(compile(source)),
+          isTrue,
+          reason: source,
+        );
+      }
+    },
+  );
+
+  test('an escaping open capture keeps its suspended thread alive', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    session.executeBytecode(
+      compile('''
+      weakOwner=setmetatable(table.create(0),{__mode="v"})
+      local co=coroutine.create(function()
+        local state=table.create(0)
+        state.answer=42
+        getSuspended=function() return state.answer end
+        coroutine.yield()
+        state.answer=43
+      end)
+      weakOwner[1]=co
+      assert(coroutine.resume(co))
+    '''),
+    );
+    expect(
+      session.executeBytecode(
+        compile('''
+      collectgarbage()
+      assert(weakOwner[1]~=nil and getSuspended()==42)
+      assert(coroutine.resume(weakOwner[1]))
+      return getSuspended()==43
+    '''),
       ),
       isTrue,
     );

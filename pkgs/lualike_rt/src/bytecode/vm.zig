@@ -67,6 +67,7 @@ const opcode_not = 51;
 const opcode_len = 52;
 const opcode_concat = 53;
 const opcode_close = 54;
+const opcode_tbc = 55;
 const opcode_jmp = 56;
 const opcode_eq = 57;
 const opcode_lt = 58;
@@ -163,8 +164,7 @@ pub const Constant = union(enum) {
 };
 pub const Userdata = @import("userdata.zig").FileUserdata(Table);
 
-/// A Lua execution identity with its own frame/scratch owner. Suspension across
-/// yield is a separate step; the initial lifecycle executes entries to completion.
+/// A Lua execution identity with owned frames, scratch, and a suspended call site.
 pub const Thread = struct {
     pub const Status = enum { suspended, running, normal, dead };
     status: Status = .suspended,
@@ -172,6 +172,7 @@ pub const Thread = struct {
     entry: Constant = .nil,
     state: ?*ExecutionState = null,
     resumer: ?*Thread = null,
+    pending: ?struct { site: Execution.CallSite, prefixes: usize } = null,
 
     pub fn deinit(self: *Thread, environment: *Environment) void {
         if (self.state) |state| {
@@ -240,18 +241,26 @@ pub const NativeContext = struct {
         thread.resumer = previous;
         previous.status = .normal;
         env.current_thread = thread;
+        var suspended = false;
         defer {
             env.current_thread = previous;
             previous.status = .running;
             thread.resumer = null;
-            thread.status = .dead;
-            thread.entry = .nil;
-            thread.deinit(env);
+            thread.status = if (suspended) .suspended else .dead;
+            if (!suspended) {
+                thread.entry = .nil;
+                thread.pending = null;
+                thread.deinit(env);
+            }
         }
-        const state = try env.heap().create(ExecutionState);
-        state.* = .{ .scratch_heap = .{ .backing = env.allocator } };
-        state.scratch_arena = std.heap.ArenaAllocator.init(state.scratch_heap.allocator());
-        thread.state = state;
+        const fresh = thread.state == null;
+        const state = thread.state orelse blk: {
+            const created = try env.heap().create(ExecutionState);
+            created.* = .{ .scratch_heap = .{ .backing = env.allocator } };
+            created.scratch_arena = std.heap.ArenaAllocator.init(created.scratch_heap.allocator());
+            thread.state = created;
+            break :blk created;
+        };
         const Bootstrap = struct {
             const code = [_]u32{
                 opcode_vararg_prep,
@@ -272,11 +281,14 @@ pub const NativeContext = struct {
                 .upvalues = @constCast(&descriptors),
             };
         };
-        const bootstrap = try env.newFunction(&Bootstrap.prototype);
-        const cell = try env.newCell();
-        cell.closed = thread.entry;
-        bootstrap.upvalues[0] = cell;
-        try pushFrame(env.heap(), &state.stack, &state.pool, bootstrap, args, 0, null);
+        if (fresh) {
+            const bootstrap = try env.newFunction(&Bootstrap.prototype);
+            const cell = try env.newCell();
+            cell.closed = thread.entry;
+            bootstrap.upvalues[0] = cell;
+            try pushFrame(env.heap(), &state.stack, &state.pool, bootstrap, args, 0, null);
+            state.stack.items[0].owner = thread;
+        }
         var execution: Execution = .{
             .allocator = state.scratch_arena.allocator(),
             .environment = env,
@@ -290,11 +302,28 @@ pub const NativeContext = struct {
             .native_depth = caller.native_depth + 1,
             .parent = caller,
             .scratch_heap = &state.scratch_heap,
+            .string_budget = state.string_budget,
+            .literal_strings = state.literal_strings,
         };
         defer execution.native_roots.deinit(env.heap());
-        defer execution.literal_strings.deinit(env.heap());
-        while (true) {
+        defer {
+            state.string_budget = execution.string_budget;
+            state.literal_strings = execution.literal_strings;
+        }
+        var completed = false;
+        if (thread.pending) |pending| {
+            thread.pending = null;
+            const completion = execution.deliver(pending.site, pending.prefixes, args) catch |err|
+                (execution.callFailure(pending.site, pending.prefixes, err) catch |unhandled|
+                    try execution.recover(unhandled));
+            completed = completion == .root;
+        }
+        while (!completed) {
             _ = execution.run() catch |err| {
+                if (err == error.CoroutineYield) {
+                    suspended = true;
+                    break;
+                }
                 switch (try execution.recover(err)) {
                     .resumed => continue,
                     .root => break,
@@ -407,6 +436,14 @@ pub const NativeContext = struct {
 /// its global name). Aliases and calls through tables therefore work normally.
 pub fn protectedCall(_: *NativeContext, _: []const Constant) anyerror![]const Constant {
     return error.ProtectedCallRequiresVm;
+}
+
+pub fn coroutineYield(_: *NativeContext, _: []const Constant) anyerror![]const Constant {
+    return error.YieldRequiresVm;
+}
+
+pub fn pairsCall(ctx: *NativeContext, args: []const Constant) anyerror![]const Constant {
+    return @import("stdlib/base.zig").Library(@This()).pairsValues(ctx, args);
 }
 
 /// A stateful iterator uses an ordinary bytecode closure and one captured value.
@@ -894,6 +931,8 @@ const ExecutionState = struct {
     transfer: std.ArrayList(Constant) = .empty,
     native_output: std.ArrayList(Constant) = .empty,
     protected_output: std.ArrayList(Constant) = .empty,
+    literal_strings: std.AutoHashMapUnmanaged(usize, Constant) = .empty,
+    string_budget: usize = max_chunk_bytes,
 
     fn deinit(self: *ExecutionState, allocator: std.mem.Allocator, env: *Environment) void {
         for (self.stack.items) |frame| {
@@ -910,6 +949,7 @@ const ExecutionState = struct {
         self.transfer.deinit(allocator);
         self.native_output.deinit(allocator);
         self.protected_output.deinit(allocator);
+        self.literal_strings.deinit(allocator);
         self.scratch_arena.deinit();
     }
 };
@@ -1085,7 +1125,8 @@ const Execution = struct {
                     }
                     registers[a] = .{ .function = function };
                 },
-                opcode_close => try frame.close(env, a),
+                opcode_close => try self.closeFrame(frame, a, null),
+                opcode_tbc => try self.markClosing(frame, a),
                 opcode_vararg => {
                     const table = if (k) try requireTable(try readRegister(registers, b)) else null;
                     const available = if (table) |t| blk: {
@@ -1265,9 +1306,9 @@ const Execution = struct {
                 },
                 opcode_tfor_prep => {
                     const closing = try readRegister(registers, a + 3);
-                    if (truthy(closing)) return error.UnsupportedToBeClosedValue;
                     registers[a + 3] = try readRegister(registers, a + 2);
                     registers[a + 2] = closing;
+                    try self.markClosing(frame, a + 2);
                     frame.loop_ready[a] = true;
                     frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 15)), proto.code.len);
                     continue;
@@ -1374,7 +1415,7 @@ const Execution = struct {
                     else
                         b - 1;
                     try transferRegisters(heap, transfer, registers, a, count);
-                    switch (try finishFrame(heap, env, stack, pool, self.protected_output, transfer, transfer.items)) {
+                    switch (try finishFrame(heap, env, stack, pool, self.protected_output, transfer, transfer.items, self)) {
                         .root => |value| return rootResult(value, environment),
                         .resumed => continue,
                     }
@@ -1605,6 +1646,16 @@ const Execution = struct {
         // calls. Every wrapper removes one argument, so this loop is bounded.
         var call_chain: usize = 0;
         while (true) {
+            if (callee == .native and callee.native == pairsCall and self.transfer.items.len != 0) {
+                const method = metamethod(self.env, self.transfer.items[0], "__pairs");
+                if (method != .nil) {
+                    if (call_chain >= 128) return self.callFailure(site, prefixes, error.CallDepthExceeded);
+                    call_chain += 1;
+                    self.transfer.shrinkRetainingCapacity(1);
+                    callee = method;
+                    continue;
+                }
+            }
             if (callee != .function and callee != .native) {
                 const method = metamethod(self.env, callee, "__call");
                 if (method == .nil) break;
@@ -1633,8 +1684,22 @@ const Execution = struct {
             self.env.setError(.{ .string = text }) catch |err| return self.callFailure(site, prefixes, err);
             return self.callFailure(site, prefixes, error.LuaError);
         }
+        if (callee == .native and callee.native == coroutineYield) {
+            const thread = self.env.current_thread;
+            if (thread == null or thread.?.is_main) {
+                try self.env.setError(.{ .string = "attempt to yield from outside a coroutine" });
+                return self.callFailure(site, prefixes, error.LuaError);
+            }
+            if (thread.?.state == null or self.stack != &thread.?.state.?.stack) {
+                try self.env.setError(.{ .string = "attempt to yield across a native-call boundary" });
+                return self.callFailure(site, prefixes, error.LuaError);
+            }
+            if (tail) try self.closeFrame(frame, 0, null);
+            thread.?.pending = .{ .site = site, .prefixes = prefixes };
+            return error.CoroutineYield;
+        }
         if (callee == .native) {
-            if (tail) try frame.close(self.env, 0);
+            if (tail) try self.closeFrame(frame, 0, null);
             self.native_output.clearRetainingCapacity();
             // Native temporaries cannot accumulate after a caught failure.
             // Results are promoted before this scope releases their buffers.
@@ -1667,7 +1732,7 @@ const Execution = struct {
             const inherited = frame.protected_prefixes;
             if (inherited + prefixes > 128)
                 return self.callFailure(site, prefixes, error.CallDepthExceeded);
-            try frame.close(self.env, 0);
+            try self.closeFrame(frame, 0, null);
             // Reset only clears protection after all allocations succeed.
             frame.reset(heap, callee.function, self.transfer.items, frame.return_base, frame.return_count) catch |err|
                 return self.callFailure(site, prefixes, err);
@@ -1678,6 +1743,7 @@ const Execution = struct {
                 return self.callFailure(site, prefixes, err);
             self.stack.items[self.stack.items.len - 1].protected_prefixes = prefixes;
             self.stack.items[self.stack.items.len - 1].call_pc = pc;
+            self.stack.items[self.stack.items.len - 1].owner = frame.owner;
         }
         return .resumed;
     }
@@ -1689,7 +1755,7 @@ const Execution = struct {
             const inherited = site.frame.protected_prefixes;
             site.frame.protected_prefixes += prefixes;
             errdefer site.frame.protected_prefixes = inherited;
-            return finishFrame(heap, self.env, self.stack, self.pool, self.protected_output, self.transfer, returned);
+            return finishFrame(heap, self.env, self.stack, self.pool, self.protected_output, self.transfer, returned, self);
         }
         const values = try prefixResults(heap, self.protected_output, self.transfer, prefixes, returned, site.expected);
         try storeResults(heap, site.frame, site.base, site.expected, values);
@@ -1716,21 +1782,75 @@ const Execution = struct {
         return self.protected_output.items;
     }
 
+    fn markClosing(self: *Execution, frame: *Frame, index: usize) !void {
+        const value = try readRegister(frame.registers.items, index);
+        if (!truthy(value)) return;
+        if (metamethod(self.env, value, "__close") == .nil) {
+            try self.env.setError(.{ .string = "non-closable value" });
+            return error.LuaError;
+        }
+        frame.to_be_closed[index] = true;
+    }
+
+    fn errorValue(self: *Execution, err: anyerror) !Constant {
+        return self.env.ownValue(if (err == error.LuaError and self.env.last_error != null)
+            self.env.last_error.?
+        else
+            .{ .string = runtimeErrorMessage(err) });
+    }
+
+    fn closeFrame(self: *Execution, frame: *Frame, base: usize, cause: ?anyerror) anyerror!void {
+        var failure: ?anyerror = null;
+        frame.close(self.env, base) catch |err| {
+            failure = err;
+        };
+        if (std.mem.indexOfScalar(bool, frame.to_be_closed[base..], true) == null) {
+            if (failure) |err| return err;
+            return;
+        }
+        const initial_error: ?anyerror = if (failure != null) failure else cause;
+        var reason: Constant = if (initial_error) |err| try self.errorValue(err) else .nil;
+        const start = self.native_roots.items.len;
+        try self.native_roots.append(self.env.heap(), reason);
+        defer self.native_roots.shrinkRetainingCapacity(start);
+        var index = frame.to_be_closed.len;
+        while (index > base) {
+            index -= 1;
+            if (!frame.to_be_closed[index]) continue;
+            frame.to_be_closed[index] = false;
+            const value = try readRegister(frame.registers.items, index);
+            _ = self.invokeOne(metamethod(self.env, value, "__close"), &.{ value, reason }) catch |err| {
+                failure = err;
+                reason = try self.errorValue(err);
+                self.native_roots.items[start] = reason;
+                continue;
+            };
+        }
+        if (cause != null or failure != null) try self.env.setError(reason);
+        if (failure) |err| return err;
+    }
+
     fn recover(self: *Execution, err: anyerror) anyerror!Completion {
+        var active = err;
         var index = self.stack.items.len;
         while (index != 0) {
             index -= 1;
             const frame = self.stack.items[index];
             if (frame.protected_prefixes == 0) continue;
-            const values = try self.protectedFailure(err, frame.protected_prefixes);
             while (self.stack.items.len > index + 1) {
-                const discarded = self.stack.pop().?;
-                discarded.close(self.env, 0) catch {};
+                const discarded = self.stack.items[self.stack.items.len - 1];
+                self.closeFrame(discarded, 0, active) catch |closing_error| {
+                    active = closing_error;
+                };
+                _ = self.stack.pop();
                 recycleFrame(self.env.heap(), self.pool, discarded);
             }
-            frame.close(self.env, 0) catch {};
+            self.closeFrame(frame, 0, active) catch |closing_error| {
+                active = closing_error;
+            };
+            const values = try self.protectedFailure(active, frame.protected_prefixes);
             frame.protected_prefixes = 0;
-            return finishFrame(self.env.heap(), self.env, self.stack, self.pool, self.protected_output, self.transfer, values);
+            return finishFrame(self.env.heap(), self.env, self.stack, self.pool, self.protected_output, self.transfer, values, self);
         }
         if (@import("builtin").is_test and self.native_depth == 0) {
             for (self.stack.items[self.stack.items.len -| 8..]) |frame| {
@@ -1743,7 +1863,14 @@ const Execution = struct {
                 }
             }
         }
-        return err;
+        var remaining = self.stack.items.len;
+        while (remaining != 0) {
+            remaining -= 1;
+            self.closeFrame(self.stack.items[remaining], 0, active) catch |closing_error| {
+                active = closing_error;
+            };
+        }
+        return active;
     }
 };
 
@@ -1764,6 +1891,7 @@ fn runtimeErrorMessage(err: anyerror) []const u8 {
         error.ForStepZero => "'for' step is zero",
         error.CallDepthExceeded => "stack overflow",
         error.InvalidToStringResult => "'__tostring' must return a string",
+        error.InvalidNextKey => "invalid key to 'next'",
         else => @errorName(err),
     };
 }
@@ -1802,11 +1930,12 @@ fn prefixResults(heap: std.mem.Allocator, output: *std.ArrayList(Constant), scra
     return output.items;
 }
 
-fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), output: *std.ArrayList(Constant), scratch: *std.ArrayList(Constant), returned: []const Constant) !Completion {
+fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), output: *std.ArrayList(Constant), scratch: *std.ArrayList(Constant), returned: []const Constant, execution: *Execution) !Completion {
     const frame = stack.items[stack.items.len - 1];
     const expected = frame.return_count;
     const values = try prefixResults(heap, output, scratch, frame.protected_prefixes, returned, expected);
-    try frame.close(env, 0);
+    _ = env;
+    try execution.closeFrame(frame, 0, null);
     // Keep the callee (and its protected boundary) alive until delivery succeeds.
     if (stack.items.len > 1)
         try storeResults(heap, stack.items[stack.items.len - 2], frame.return_base, expected, values);
@@ -1837,6 +1966,7 @@ fn pushFrame(heap: std.mem.Allocator, stack: *std.ArrayList(*Frame), pool: *std.
         heap.destroy(frame);
     }
     try frame.reset(heap, function, args, base, count);
+    frame.owner = null;
     try stack.append(heap, frame);
 }
 
@@ -1929,7 +2059,7 @@ fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
                 if (a >= proto.max_stack) return error.InvalidRegister;
                 if (word >> 15 >= proto.children.len) return error.InvalidPrototype;
             },
-            opcode_close => {
+            opcode_close, opcode_tbc => {
                 if (a > proto.max_stack) return error.InvalidRegister;
             },
             opcode_vararg => {
@@ -3042,6 +3172,16 @@ test "failed code admission rolls back unpublished literal strings" {
     try std.testing.expectEqual(@as(i64, 0), result.integer);
 }
 
+test "suite nextvar.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/nextvar.lua",
+        "test/fixtures/checked_in_nextvar.luac",
+        "a49a917beb9e5c000d60baed697cefcdcb4ca985bba27b71d587cff8776b5029",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
 test "suite strings.lua bytecode" {
     try runPinnedSuite(
         "../lualike/luascripts/test/strings.lua",
@@ -3493,7 +3633,7 @@ test "Lua integer varints preserve the entire signed 64-bit range" {
 test "whole-prototype validation rejects code after an early return" {
     const code = [_]u32{
         opcode_return0 | (@as(u32, 1) << 16),
-        55, // TBC is unsupported, even after the returning instruction.
+        127, // Unknown opcode, even after the returning instruction.
     };
     const proto = Prototype{
         .code = @constCast(&code),

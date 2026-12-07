@@ -105,6 +105,9 @@ pub fn Collector(comptime Value: type, comptime Function: type, comptime Cell: t
                         else => unreachable,
                     },
                     .cell => |upvalue| {
+                        if (upvalue.frame) |frame| {
+                            if (frame.owner) |owner| try self.value(.{ .thread = owner });
+                        }
                         const held = if (upvalue.frame) |frame|
                             frame.registers.items[upvalue.index] orelse .nil
                         else

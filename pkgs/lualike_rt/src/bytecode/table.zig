@@ -203,6 +203,14 @@ pub fn Table(comptime Value: type) type {
             var low: i64 = 1;
             var high: i64 = 2;
             while (self.get(.{ .integer = high }) != .nil) {
+                // Sparse exponential keys must not force an enormous border.
+                // Among 1..count+1 there is necessarily an absent key; use the
+                // first such border when probing escapes the cardinality bound.
+                if (high > self.entries.count()) {
+                    var border: i64 = 1;
+                    while (self.get(.{ .integer = border + 1 }) != .nil) border += 1;
+                    return border;
+                }
                 low = high;
                 if (high == std.math.maxInt(i64)) return high;
                 high = if (high > std.math.maxInt(i64) / 2) std.math.maxInt(i64) else high * 2;
