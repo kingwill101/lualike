@@ -9,6 +9,10 @@ pub const deinit = @import("reader.zig").deinit;
 const validateTree = @import("validation.zig").validateTree;
 pub const resolveCallName = @import("call_names.zig").resolveCallName;
 const registerName = @import("call_names.zig").registerName;
+const register_ops = @import("registers.zig");
+const readRegister = register_ops.read;
+const transferRegisters = register_ops.transfer;
+const openCount = register_ops.openCount;
 const scalar = @import("scalar.zig");
 pub const numericOrder = scalar.numericOrder;
 pub const truthy = scalar.truthy;
@@ -2663,24 +2667,6 @@ fn recycleFrame(heap: std.mem.Allocator, pool: *std.ArrayList(*Frame), frame: *F
     };
 }
 
-fn openCount(top: ?usize, base: usize) !usize {
-    const end = top orelse return error.MissingOpenResults;
-    if (end < base or end > max_values) return error.InvalidOpenResults;
-    return end - base;
-}
-
-fn transferRegisters(heap: std.mem.Allocator, buffer: *std.ArrayList(Constant), registers: []const ?Constant, base: usize, count: usize) !void {
-    if (count > max_values or (count != 0 and (base > registers.len or count > registers.len - base)))
-        return error.InvalidRegister;
-    buffer.clearRetainingCapacity();
-    try buffer.ensureTotalCapacity(heap, count);
-    for (0..count) |index| buffer.appendAssumeCapacity(try readRegister(registers, base + index));
-}
-
-fn readRegister(registers: []const ?Constant, index: usize) !Constant {
-    return registers[index] orelse error.UninitializedRegister;
-}
-
 fn requireTable(value: Constant) !*Table {
     return if (value == .table) value.table else error.TableTypeError;
 }
@@ -2756,6 +2742,7 @@ test {
     _ = @import("../testing/tripwire.zig");
     _ = @import("environment.zig");
     _ = @import("frame.zig");
+    _ = @import("registers.zig");
     _ = @import("table.zig");
     _ = @import("reader.zig");
     _ = @import("opcodes.zig");
