@@ -179,23 +179,34 @@ pub fn Library(comptime Core: type) type {
         }
 
         pub fn debugConsole(ctx: *Context, _: []const Value) anyerror![]const Value {
-            const input_stream = try streamOf(ctx, try defaultInput(ctx));
-            const output_stream = try streamOf(ctx, try defaultOutput(ctx));
-            const prompt = "debug> ";
+            var scratch: std.ArrayList(Value) = .empty;
+            defer scratch.deinit(ctx.environment.heap());
+            var reader_ctx = ctx.*;
+            reader_ctx.output = &scratch;
             while (true) {
-                if (c.fwrite(prompt, 1, prompt.len, output_stream) != prompt.len or c.fflush(output_stream) != 0)
-                    return fail(ctx, "cannot write debug prompt");
-                const line = try readLine(ctx, input_stream, false) orelse break;
-                defer ctx.allocator.free(line);
-                if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r"), "cont")) break;
+                try writeAndFlush(ctx, "debug> ");
+                scratch.clearRetainingCapacity();
+                const result = try read(&reader_ctx, &.{});
+                if (result[0] == .nil) {
+                    if (result.len > 1) return fail(ctx, result[1].string);
+                    break;
+                }
+                if (result[0] != .string) return fail(ctx, "debug input must be a line of text");
+                if (std.mem.eql(u8, std.mem.trimEnd(u8, result[0].string, "\r"), "cont")) break;
             }
             return &.{};
         }
 
-        pub fn writeWarning(ctx: *Context, bytes: []const u8) !void {
-            const stream = try streamOf(ctx, try defaultOutput(ctx));
-            if (c.fwrite(bytes.ptr, 1, bytes.len, stream) != bytes.len or c.fflush(stream) != 0)
-                return fail(ctx, "cannot write warning");
+        pub fn writeAndFlush(ctx: *Context, bytes: []const u8) !void {
+            var scratch: std.ArrayList(Value) = .empty;
+            defer scratch.deinit(ctx.environment.heap());
+            var writer_ctx = ctx.*;
+            writer_ctx.output = &scratch;
+            const written = try write(&writer_ctx, &.{.{ .string = bytes }});
+            if (written[0] == .nil) return fail(ctx, written[1].string);
+            scratch.clearRetainingCapacity();
+            const flushed = try flush(&writer_ctx, &.{});
+            if (flushed[0] == .nil) return fail(ctx, flushed[1].string);
         }
 
         fn readAll(ctx: *Context, stream: *anyopaque) ![]const u8 {

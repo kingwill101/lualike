@@ -400,7 +400,7 @@ pub fn Library(comptime Core: type) type {
                     try message.writer.writeAll(try Core.valueText(&buf, value));
                 }
                 try message.writer.writeByte('\n');
-                try @import("io.zig").Library(Core).writeWarning(ctx, message.written());
+                try @import("io.zig").Library(Core).writeAndFlush(ctx, message.written());
             }
             return &.{};
         }

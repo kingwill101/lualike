@@ -244,6 +244,27 @@ void main() {
     expect(await lua.execute('return os.time()'), -1);
   });
 
+  test('debug console and warnings use selected provider streams', () async {
+    final input = LineDevice()..lines.replaceRange(0, 2, ['ignored', 'cont']);
+    final output = RecordingDevice();
+    final lua = LuaLike(
+      runtime: ZigLuaRuntime(input: input, output: output),
+    );
+    addTearDown(lua.close);
+    expect(
+      await lua.execute(
+        'debug.debug(); warn("@on"); warn("provider warning"); return 42',
+      ),
+      42,
+    );
+    expect(
+      utf8.decode(output.bytes),
+      'debug> debug> Lua warning: provider warning\n',
+    );
+    expect(output.flushes, 3);
+    expect(input.lines, isEmpty);
+  });
+
   final restriction = throwsA(
     isA<ArgumentError>().having(
       (e) => e.message,
