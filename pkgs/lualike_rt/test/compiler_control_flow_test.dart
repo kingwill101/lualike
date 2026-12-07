@@ -161,6 +161,20 @@ void main() {
         "(function() local a=2^100; return a<<2 end)()",
         "number (local 'a') has no integer representation",
       ),
+      ("1 % 0", "attempt to perform 'n%0'"),
+      ("setmetatable({}, {__name='My Type'})+1", "on a My Type value"),
+      (
+        "(function() for i=io.stdin,10 do end end)()",
+        "initial value (number expected, got FILE*)",
+      ),
+      (
+        "(function() for i=1,{} do end end)()",
+        "limit (number expected, got table)",
+      ),
+      (
+        "(function() for i=1,3,print do end end)()",
+        "step (number expected, got function)",
+      ),
       ('{} | 1', 'perform bitwise operation on a table value'),
       ('{} < 1', 'compare table with number'),
       ('{} <= {}', 'compare two table values'),

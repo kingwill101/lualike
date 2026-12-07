@@ -1600,7 +1600,7 @@ const Execution = struct {
                     }
                 },
                 opcode_for_prep => {
-                    const skip = try forPrep(registers, a);
+                    const skip = try forPrep(self, registers, a);
                     frame.loop_ready[a] = !skip;
                     if (skip) {
                         frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 15)) + 1, proto.code.len);
@@ -1758,28 +1758,34 @@ const Execution = struct {
         if (value == .string) return .{ .integer = @intCast(value.string.len) };
         return (try self.binaryMetamethod("__len", value, value)) orelse switch (value) {
             .table => |table| .{ .integer = table.length() },
-            else => self.typeFailure("attempt to get length of a {s} value", .{operandType(value)}),
+            else => self.typeFailure("attempt to get length of a {s} value", .{self.operandType(value)}),
         };
     }
 
-    fn operandType(value: Constant) []const u8 {
+    fn operandType(self: *Execution, value: Constant) []const u8 {
+        if (value == .userdata or value == .table) {
+            if (rawMetatable(self.env, value)) |meta| {
+                const name = meta.get(.{ .string = "__name" });
+                if (name == .string) return name.string;
+            }
+        }
         return @import("../shared/base_operations.zig").typeName(std.meta.activeTag(value));
     }
 
     fn typeFailure(self: *Execution, comptime format: []const u8, args: anytype) anyerror {
-        var buffer: [128]u8 = undefined;
-        const message = std.fmt.bufPrint(&buffer, format, args) catch unreachable;
+        const message = std.fmt.allocPrint(self.allocator, format, args) catch |err| return err;
+        defer self.allocator.free(message);
         self.env.setError(.{ .string = message }) catch |err| return err;
         return error.LuaError;
     }
 
     fn indexTypeError(self: *Execution, object: Constant) anyerror {
-        return self.typeFailure("attempt to index a {s} value", .{operandType(object)});
+        return self.typeFailure("attempt to index a {s} value", .{self.operandType(object)});
     }
 
     fn comparisonTypeError(self: *Execution, left: Constant, right: Constant) anyerror {
-        const l = operandType(left);
-        const r = operandType(right);
+        const l = self.operandType(left);
+        const r = self.operandType(right);
         return if (std.mem.eql(u8, l, r))
             self.typeFailure("attempt to compare two {s} values", .{l})
         else
@@ -1858,7 +1864,7 @@ const Execution = struct {
             return .suspended;
         }
         if (method != .native and metamethod(self.env, method, "__call") == .nil)
-            return self.typeFailure("attempt to call a {s} value (metamethod '{s}')", .{ operandType(method), name[2..] });
+            return self.typeFailure("attempt to call a {s} value (metamethod '{s}')", .{ self.operandType(method), name[2..] });
         return .{ .value = try self.invokeOne(method, args) };
     }
 
@@ -1952,7 +1958,7 @@ const Execution = struct {
         }
         return switch (value) {
             .table => |table| .{ .integer = table.length() },
-            else => self.typeFailure("attempt to get length of a {s} value", .{operandType(value)}),
+            else => self.typeFailure("attempt to get length of a {s} value", .{self.operandType(value)}),
         };
     }
 
@@ -1992,7 +1998,7 @@ const Execution = struct {
                 continue;
             }
             const method = self.findBinaryMetamethod("__concat", left, result);
-            if (method == .nil) return self.typeFailure("attempt to concatenate a {s} value", .{operandType(if (isConcatPrimitive(left)) result else left)});
+            if (method == .nil) return self.typeFailure("attempt to concatenate a {s} value", .{self.operandType(if (isConcatPrimitive(left)) result else left)});
             const acc = a + count;
             frame.registers.items[acc] = result;
             switch (try self.invokeOrPush(frame, acc, 1, "__concat", method, &.{ left, result }, .{ .concat = .{
@@ -2088,12 +2094,12 @@ const Execution = struct {
 
     fn namedOperandError(self: *Execution, operation: []const u8, value: Constant, name: CallName) anyerror {
         if (name.name) |label| {
-            const message = std.fmt.allocPrint(self.allocator, "attempt to {s} a {s} value ({s} '{s}')", .{ operation, operandType(value), name.what, label }) catch |err| return err;
+            const message = std.fmt.allocPrint(self.allocator, "attempt to {s} a {s} value ({s} '{s}')", .{ operation, self.operandType(value), name.what, label }) catch |err| return err;
             defer self.allocator.free(message);
             self.env.setError(.{ .string = message }) catch |err| return err;
             return error.LuaError;
         }
-        return self.typeFailure("attempt to {s} a {s} value", .{ operation, operandType(value) });
+        return self.typeFailure("attempt to {s} a {s} value", .{ operation, self.operandType(value) });
     }
 
     fn arithmeticTypeError(self: *Execution, proto: Prototype, pc: usize, value: Constant, register: ?usize) anyerror {
@@ -2236,7 +2242,7 @@ const Execution = struct {
                 operands[count] = result;
                 result = try concatenate(self.allocator, operands[0 .. count + 1], &self.string_budget);
                 index = start;
-            } else result = (try self.binaryMetamethod("__concat", left, result)) orelse return self.typeFailure("attempt to concatenate a {s} value", .{operandType(if (isConcatPrimitive(left)) result else left)});
+            } else result = (try self.binaryMetamethod("__concat", left, result)) orelse return self.typeFailure("attempt to concatenate a {s} value", .{self.operandType(if (isConcatPrimitive(left)) result else left)});
         }
         return result;
     }
@@ -2244,7 +2250,7 @@ const Execution = struct {
     fn bitwiseOperand(self: *Execution, frame: *Frame, pc: usize, register: usize) !i64 {
         const value = try readRegister(frame.registers.items, register);
         return bitwiseInteger(value) catch |err| {
-            if (err == error.BitwiseTypeError) return self.typeFailure("attempt to perform bitwise operation on a {s} value", .{operandType(value)});
+            if (err == error.BitwiseTypeError) return self.typeFailure("attempt to perform bitwise operation on a {s} value", .{self.operandType(value)});
             if (err != error.NotInteger) return err;
             const proto = frame.function.prototype;
             const info = registerName(proto.*, pc, register, 0);
@@ -2323,9 +2329,9 @@ const Execution = struct {
             else
                 CallName{};
             const message = if (info.name) |name|
-                try std.fmt.allocPrint(self.allocator, "attempt to call a {s} value ({s} '{s}')", .{ operandType(callee), info.what, name })
+                try std.fmt.allocPrint(self.allocator, "attempt to call a {s} value ({s} '{s}')", .{ self.operandType(callee), info.what, name })
             else
-                try std.fmt.allocPrint(self.allocator, "attempt to call a {s} value", .{operandType(callee)});
+                try std.fmt.allocPrint(self.allocator, "attempt to call a {s} value", .{self.operandType(callee)});
             defer self.allocator.free(message);
             self.env.setError(.{ .string = message }) catch |err| return self.callFailure(site, handlers[0..prefixes], err);
             return self.callFailure(site, handlers[0..prefixes], error.LuaError);
@@ -2583,6 +2589,7 @@ fn runtimeErrorMessage(err: anyerror) []const u8 {
         error.CallTypeError => "attempt to call a non-function value",
         error.ArithmeticTypeError => "attempt to perform arithmetic on a non-number value",
         error.IntegerDivisionByZero => "attempt to divide by zero",
+        error.IntegerModuloByZero => "attempt to perform 'n%0'",
         error.NotInteger => "number has no integer representation",
         error.TableTypeError => "attempt to index a non-table value",
         error.IndexChainLimit => "'__index' chain too long; possible loop",
@@ -3197,7 +3204,7 @@ fn comparison(op: u32, left: Constant, right: Constant) !bool {
 }
 
 // Lua 5.5 forprep/forloop use three slots: count-or-limit, step, and index.
-fn forPrep(registers: []?Constant, a: usize) !bool {
+fn forPrep(execution: *Execution, registers: []?Constant, a: usize) !bool {
     const initial = try readRegister(registers, a);
     const limit = try readRegister(registers, a + 1);
     const step = try readRegister(registers, a + 2);
@@ -3206,7 +3213,7 @@ fn forPrep(registers: []?Constant, a: usize) !bool {
         const increment = step.integer;
         if (increment == 0) return error.ForStepZero;
         const end: i64 = if (limit == .integer) limit.integer else blk: {
-            const n = try numericFloat(limit);
+            const n = numericFloat(limit) catch return execution.typeFailure("bad 'for' limit (number expected, got {s})", .{execution.operandType(limit)});
             const rounded = if (increment > 0) @floor(n) else @ceil(n);
             if (rounded >= -0x1p63 and rounded < 0x1p63) break :blk @intFromFloat(rounded);
             if (n > 0) {
@@ -3226,9 +3233,9 @@ fn forPrep(registers: []?Constant, a: usize) !bool {
         registers[a + 1] = step;
         registers[a + 2] = initial;
     } else {
-        const start = try numericFloat(initial);
-        const end = try numericFloat(limit);
-        const increment = try numericFloat(step);
+        const start = numericFloat(initial) catch return execution.typeFailure("bad 'for' initial value (number expected, got {s})", .{execution.operandType(initial)});
+        const end = numericFloat(limit) catch return execution.typeFailure("bad 'for' limit (number expected, got {s})", .{execution.operandType(limit)});
+        const increment = numericFloat(step) catch return execution.typeFailure("bad 'for' step (number expected, got {s})", .{execution.operandType(step)});
         if (increment == 0) return error.ForStepZero;
         if (if (increment > 0) end < start else start < end) return true;
         registers[a] = .{ .number = end };
@@ -3382,7 +3389,7 @@ fn integerArithmetic(op: u32, left: i64, right: i64) !i64 {
             return left *% right;
         },
         opcode_mod, opcode_mod_k => {
-            if (right == 0) return error.IntegerDivisionByZero;
+            if (right == 0) return error.IntegerModuloByZero;
             if (right == -1) return 0; // Includes minInt % -1 without overflow.
             return @mod(left, right);
         },
@@ -4886,7 +4893,7 @@ test "integer arithmetic wraps at signed 64-bit boundaries" {
     try std.testing.expectEqual(@as(i64, -2), try integerArithmetic(opcode_idiv, -5, 3));
     try std.testing.expectEqual(@as(i64, -2), try integerArithmetic(opcode_idiv, 5, -3));
     try std.testing.expectError(error.IntegerDivisionByZero, integerArithmetic(opcode_idiv, min, 0));
-    try std.testing.expectError(error.IntegerDivisionByZero, integerArithmetic(opcode_mod, max, 0));
+    try std.testing.expectError(error.IntegerModuloByZero, integerArithmetic(opcode_mod, max, 0));
 }
 
 test "mixed power matches upstream libm overflow" {
