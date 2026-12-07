@@ -227,6 +227,7 @@ pub const CoroutineClosed = error{CoroutineClosed};
 pub const NativeFunction = *const fn (*NativeContext, []const Constant) anyerror![]const Constant;
 pub const CallName = struct { name: ?[]const u8 = null, what: []const u8 = "" };
 pub const DebugInfo = struct {
+    target: ?Constant = null,
     what: []const u8 = "",
     name: ?[]const u8 = null,
     namewhat: []const u8 = "",
@@ -512,11 +513,12 @@ pub const NativeContext = struct {
         const stack = execution.stack.items;
         switch (target) {
             .function => |closure| return .{
-                .what = "Lua",
+                .target = target,
+                .what = if (closure.prototype.line_defined == 0) "main" else "Lua",
                 .linedefined = closure.prototype.line_defined,
                 .lastlinedefined = closure.prototype.last_line_defined,
             },
-            .native => return .{ .what = "C" },
+            .native => return .{ .what = "C", .target = target },
             .integer, .number => {
                 const raw: i64 = switch (target) {
                     .integer => |n| n,
@@ -535,6 +537,7 @@ pub const NativeContext = struct {
                 const line_pc = if (index == stack.len - 1) frame.pc else if (frame.pc != 0) frame.pc - 1 else 0;
                 return .{
                     .what = "Lua",
+                    .target = .{ .function = @constCast(frame.function) },
                     .linedefined = proto.line_defined,
                     .lastlinedefined = proto.last_line_defined,
                     .tail_called = frame.tail_called,
@@ -902,7 +905,7 @@ const Reader = struct {
         const absolute_lines = try self.varint(code_count);
         if (absolute_lines > max_items) return error.ChunkLimitExceeded;
         try self.reserve(absolute_lines * 8);
-        const lines = try allocator.alloc(i32, code_count);
+        const lines = try allocator.alloc(i32, if (delta_count == 0 and absolute_lines == 0) 0 else code_count);
         var current_line: i64 = @intCast(line_defined);
         var base_pc: i64 = -1;
         var absolute_index: usize = 0;
@@ -913,7 +916,7 @@ const Reader = struct {
             absolute_pc = try self.fixed32();
             absolute_line = @as(i32, @bitCast(try self.fixed32()));
         }
-        for (0..code_count) |pc| {
+        for (0..lines.len) |pc| {
             if (absolute_index < absolute_lines and pc == absolute_pc) {
                 current_line = absolute_line;
                 base_pc = @intCast(pc);
@@ -3844,6 +3847,21 @@ test "tail frames expose extra arguments and enforce the Lua call chain limit" {
         \\assert(a().extraargs == 15)
         \\local ok, msg = pcall(setmetatable({}, {__call=a}))
         \\return not ok and string.find(msg, "'__call' chain too long", 1, true) ~= nil
+    );
+}
+
+test "debug source information survives nested loads and reflects stripped line tables" {
+    try expectCompiledTrue(
+        \\local maker = assert(load("return function(x)\n return x\nend", "@some/path.lua"))
+        \\local f = maker()
+        \\local b = debug.getinfo(f, "SfuL")
+        \\assert(b.func == f and b.what == "Lua" and b.nparams == 1)
+        \\assert(b.source == "@some/path.lua" and b.short_src == "some/path.lua")
+        \\assert(b.linedefined == 1 and b.lastlinedefined == 3 and b.activelines[2])
+        \\local stripped = assert(load(string.dump(f, true)))
+        \\local c = debug.getinfo(stripped, "SL")
+        \\assert(c.short_src == "?" and next(c.activelines) == nil)
+        \\return debug.getinfo(print).short_src == "[C]" and debug.getinfo(maker).what == "main"
     );
 }
 

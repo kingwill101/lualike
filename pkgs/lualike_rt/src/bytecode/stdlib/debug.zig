@@ -4,17 +4,47 @@ const numbers = @import("../../shared/base_operations.zig");
 
 pub fn Library(comptime Core: type) type {
     return struct {
+        fn shortSource(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
+            if (std.mem.startsWith(u8, name, "=")) return name[1..][0..@min(59, name.len - 1)];
+            if (std.mem.startsWith(u8, name, "@")) {
+                if (name.len <= 60) return name[1..];
+                return std.fmt.allocPrint(allocator, "...{s}", .{name[name.len - 56 ..]});
+            }
+            const line_end = std.mem.indexOfScalar(u8, name, '\n') orelse name.len;
+            return std.fmt.allocPrint(allocator, "[string \"{s}{s}\"]", .{ name[0..@min(line_end, 45)], if (line_end != name.len or line_end >= 45) "..." else "" });
+        }
+
         fn getInfo(ctx: *Core.NativeContext, args: []const Core.Constant) anyerror![]const Core.Constant {
             if (args.len == 0) return error.InvalidDebugLevel;
-            const options: []const u8 = if (args.len > 1 and args[1] == .string) args[1].string else "nSlt";
+            const options: []const u8 = if (args.len > 1 and args[1] == .string) args[1].string else "nSltfu";
             for (options) |option| switch (option) {
-                'n', 'S', 'l', 't' => {},
+                'n', 'S', 'l', 't', 'f', 'L', 'u' => {},
                 else => return error.UnsupportedDebugOptions,
             };
             const info = try ctx.debugInfo(args[0]);
             const value: Core.Constant = if (info) |details| blk: {
                 const table = try ctx.environment.newTable();
+                const function = details.target orelse if (args[0] == .integer and args[0].integer == 0) Core.Constant{ .native = getInfo } else Core.Constant.nil;
+                const proto = if (function == .function) function.function.prototype else null;
+                if (std.mem.indexOfScalar(u8, options, 'f') != null)
+                    try table.set(.{ .string = "func" }, function);
+                if (std.mem.indexOfScalar(u8, options, 'L') != null and proto != null) {
+                    const active = try ctx.environment.newTable();
+                    for (proto.?.lines, 0..) |line, pc| {
+                        if (pc == 0 and proto.?.flags & 3 != 0 and @as(u7, @truncate(proto.?.code[pc])) == @intFromEnum(Core.Opcode.vararg_prep)) continue;
+                        try active.set(.{ .integer = line }, .{ .boolean = true });
+                    }
+                    try table.set(.{ .string = "activelines" }, .{ .table = active });
+                }
+                if (std.mem.indexOfScalar(u8, options, 'u') != null) {
+                    try table.set(.{ .string = "nups" }, .{ .integer = if (proto) |p| @intCast(p.upvalue_count) else 0 });
+                    try table.set(.{ .string = "nparams" }, .{ .integer = if (proto) |p| @intCast(p.parameter_count) else 0 });
+                    try table.set(.{ .string = "isvararg" }, .{ .boolean = if (proto) |p| p.flags & 3 != 0 else true });
+                }
                 if (std.mem.indexOfScalar(u8, options, 'S') != null) {
+                    const source = if (proto) |p| p.source_name orelse "=?" else "=[C]";
+                    try table.set(.{ .string = "source" }, .{ .string = source });
+                    try table.set(.{ .string = "short_src" }, .{ .string = try shortSource(ctx.allocator, source) });
                     try table.set(.{ .string = "what" }, .{ .string = details.what });
                     try table.set(.{ .string = "linedefined" }, .{ .integer = details.linedefined });
                     try table.set(.{ .string = "lastlinedefined" }, .{ .integer = details.lastlinedefined });

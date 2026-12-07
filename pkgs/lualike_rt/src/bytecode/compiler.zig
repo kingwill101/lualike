@@ -570,7 +570,10 @@ const Emitter = struct {
                 }
                 const index = self.children.items.len;
                 if (index >= 0x20000) return error.SourceCompileLimit;
-                try self.children.append(self.allocator, try child.finish(node.body));
+                var prototype = try child.finish(node.body);
+                prototype.line_defined = @intCast(node.first_line);
+                prototype.last_line_defined = @intCast(node.last_line);
+                try self.children.append(self.allocator, prototype);
                 try self.emit(@as(u32, @intFromEnum(vm.Opcode.closure)) |
                     (@as(u32, a) << 7) | (@as(u32, @intCast(index)) << 15));
             },

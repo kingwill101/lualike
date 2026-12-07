@@ -184,7 +184,7 @@ pub fn Library(comptime Core: type) type {
 
         /// Compiles source or a binary chunk into a closure. Failure text is
         /// allocated in `ctx.allocator` so callers can report it Lua-style.
-        pub fn compileChunk(ctx: *Core.NativeContext, source: []const u8, env_value: ?Core.Constant) anyerror!CompiledChunk {
+        pub fn compileChunk(ctx: *Core.NativeContext, source: []const u8, name: []const u8, env_value: ?Core.Constant) anyerror!CompiledChunk {
             const binary = source.len != 0 and source[0] == 0x1b;
             // The arena's backing slabs are tracked once; transferring the
             // arena to the environment changes ownership, not accounting.
@@ -200,6 +200,15 @@ pub fn Library(comptime Core: type) type {
                 break :blk p;
             } else @import("../compiler.zig").compileDiagnosed(allocator, source, &diagnostic) catch |err|
                 return .{ .failure = try ctx.allocator.dupe(u8, diagnostic.message orelse @errorName(err)) };
+            if (!binary) {
+                const Names = struct {
+                    fn apply(proto: *Core.Prototype, owned: []const u8) void {
+                        proto.source_name = owned;
+                        for (proto.children) |*child| apply(child, owned);
+                    }
+                };
+                Names.apply(prototype, try allocator.dupe(u8, name));
+            }
             _ = Core.prepare(allocator, prototype.*) catch |err|
                 return .{ .failure = try ctx.allocator.dupe(u8, @errorName(err)) };
             const strings = try ctx.environment.strings();
@@ -265,7 +274,10 @@ pub fn Library(comptime Core: type) type {
             const binary = source.len != 0 and source[0] == 0x1b;
             if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
                 return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "attempt to load a {s} chunk (mode is '{s}')", .{ if (binary) "binary" else "text", mode }));
-            const chunk = try compileChunk(ctx, source, if (args.len > 3) args[3] else null);
+            const name = if (args.len > 1 and args[1] != .nil)
+                Adapter.text(args[1]) orelse return Adapter.fail(ctx, null, "chunk name must be a string")
+            else if (args[0] == .function or args[0] == .native) "=(load)" else source;
+            const chunk = try compileChunk(ctx, source, name, if (args.len > 3) args[3] else null);
             return switch (chunk) {
                 .function => |value| Adapter.one(ctx, value),
                 .failure => |message| loadFailure(ctx, message),
@@ -283,7 +295,7 @@ pub fn Library(comptime Core: type) type {
             const binary = source.len != 0 and source[0] == 0x1b;
             if (std.mem.indexOfScalar(u8, mode, if (binary) 'b' else 't') == null)
                 return loadFailure(ctx, try std.fmt.allocPrint(ctx.allocator, "attempt to load a {s} chunk (mode is '{s}')", .{ if (binary) "binary" else "text", mode }));
-            const chunk = try compileChunk(ctx, source, if (args.len > 2) args[2] else null);
+            const chunk = try compileChunk(ctx, source, try std.fmt.allocPrint(ctx.allocator, "@{s}", .{path}), if (args.len > 2) args[2] else null);
             return switch (chunk) {
                 .function => |value| Adapter.one(ctx, value),
                 .failure => |message| loadFailure(ctx, message),

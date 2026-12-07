@@ -506,7 +506,7 @@ pub const Exp = union(enum) {
     index: struct { obj: *Exp, key: *Exp },
     dot: struct { obj: *Exp, key: []const u8 },
     method_call: struct { obj: *Exp, method: []const u8, args: []*Exp },
-    function: struct { params: [][]const u8, is_vararg: bool, body: []*Stat, vararg_name: ?[]const u8 = null },
+    function: struct { params: [][]const u8, is_vararg: bool, body: []*Stat, vararg_name: ?[]const u8 = null, first_line: u32 = 0, last_line: u32 = 0 },
 };
 
 pub const Attribute = enum { none, constant, close };
@@ -1361,7 +1361,7 @@ pub const Parser = struct {
             return self.parseSuffix(exp);
         }
         if (t.kind == .lbrace) return self.parseTableConstructor();
-        if (t.kind == .function_kw) return self.parseFuncExp();
+        if (t.kind == .function_kw) return self.parseFuncExp(t.line);
         if (t.kind == .eof) {
             if (self.diagnostic) |diagnostic| diagnostic.* = .{ .line = t.line, .message = "unexpected symbol near <eof>" };
         }
@@ -1510,15 +1510,16 @@ pub const Parser = struct {
         return self.allocExp(Exp{ .table = .{ .fields = try self.allocExps(fields.items) } });
     }
 
-    fn parseFuncExp(self: *Parser) PErr!*Exp {
+    fn parseFuncExp(self: *Parser, first_line: u32) PErr!*Exp {
         // parsePrimary has already consumed the function keyword.
         const params = try self.parseParams();
         const outer_vararg_allowed = self.vararg_allowed;
         self.vararg_allowed = params.is_vararg;
         defer self.vararg_allowed = outer_vararg_allowed;
         const body = try self.parseBlock();
+        const end = try self.peekT();
         try self.expect(.end_kw);
-        return self.allocExp(Exp{ .function = .{ .params = params.names, .is_vararg = params.is_vararg, .vararg_name = params.vararg_name, .body = body } });
+        return self.allocExp(Exp{ .function = .{ .first_line = first_line, .last_line = end.line, .params = params.names, .is_vararg = params.is_vararg, .vararg_name = params.vararg_name, .body = body } });
     }
 };
 
