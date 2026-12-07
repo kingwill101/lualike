@@ -2031,7 +2031,7 @@ const Execution = struct {
 
     fn call(self: *Execution, frame: *Frame, pc: usize, a: usize, b: usize, c: usize, top: ?usize, tail: bool) anyerror!Completion {
         const heap = self.env.heap();
-        var callee = try readRegister(frame.registers.items, a);
+        const callee = try readRegister(frame.registers.items, a);
         const count = if (b == 0) try openCount(top, a + 1) else b - 1;
         const site = CallSite{ .frame = frame, .pc = pc, .base = a, .expected = if (c == 0) null else c - 1, .tail = tail, .argument_end = a + 1 + count };
         try transferRegisters(heap, self.transfer, frame.registers.items, a + 1, count);
@@ -2039,6 +2039,17 @@ const Execution = struct {
         // above its argument window no longer keep weak keys or values alive.
         if (field(frame.function.prototype.code[pc], 0, 7) != opcodes.tfor_call)
             @memset(frame.registers.items[site.argument_end..], null);
+        if (callee == .function) return self.callFunction(site, callee.function, &.{}, false);
+        return self.callIndirect(site, callee);
+    }
+
+    fn callIndirect(self: *Execution, site: CallSite, initial: Constant) anyerror!Completion {
+        const heap = self.env.heap();
+        const frame = site.frame;
+        const pc = site.pc;
+        const a = site.base;
+        const tail = site.tail;
+        var callee = initial;
         var prefixes: usize = 0;
         var handlers: [128]?Constant = undefined;
         // pcall(pcall, ...) creates nested boundaries without recursive native
@@ -2197,36 +2208,43 @@ const Execution = struct {
             return self.deliver(site, prefixes, owned, handlers[0..prefixes]) catch |err|
                 self.callFailure(site, handlers[0..prefixes], err);
         }
-        if (tail) {
+        return self.callFunction(site, callee.function, handlers[0..prefixes], is_dofile);
+    }
+
+    fn callFunction(self: *Execution, site: CallSite, function: *const Closure, handlers: []const ?Constant, is_dofile: bool) anyerror!Completion {
+        const frame = site.frame;
+        const heap = self.env.heap();
+        const prefixes = handlers.len;
+        if (site.tail) {
             const inherited = frame.protected_prefixes;
             if (inherited + prefixes > 128)
-                return self.callFailure(site, handlers[0..prefixes], error.CallDepthExceeded);
+                return self.callFailure(site, handlers, error.CallDepthExceeded);
             try self.closeFrame(frame, 0, null);
             try frame.protected_handlers.resize(heap, inherited + prefixes);
             // Reset only clears protection after all allocations succeed.
-            frame.reset(heap, callee.function, self.transfer.items, frame.return_base, frame.return_count) catch |err|
-                return self.callFailure(site, handlers[0..prefixes], err);
+            frame.reset(heap, function, self.transfer.items, frame.return_base, frame.return_count) catch |err|
+                return self.callFailure(site, handlers, err);
             frame.tail_called = true;
             frame.native_frame = is_dofile;
             frame.protected_prefixes = inherited + prefixes;
-            @memcpy(frame.protected_handlers.items[inherited..][0..prefixes], handlers[0..prefixes]);
+            @memcpy(frame.protected_handlers.items[inherited..][0..prefixes], handlers);
         } else {
-            frame.pc = pc + 1;
-            pushFrame(heap, self.stack, self.pool, callee.function, self.transfer.items, a, site.expected) catch |err|
-                return self.callFailure(site, handlers[0..prefixes], err);
+            frame.pc = site.pc + 1;
+            pushFrame(heap, self.stack, self.pool, function, self.transfer.items, site.base, site.expected) catch |err|
+                return self.callFailure(site, handlers, err);
             const pushed = self.stack.items[self.stack.items.len - 1];
             pushed.protected_handlers.resize(heap, prefixes) catch |err| {
                 _ = self.stack.pop();
                 recycleFrame(heap, self.pool, pushed);
-                return self.callFailure(site, handlers[0..prefixes], err);
+                return self.callFailure(site, handlers, err);
             };
             pushed.native_frame = is_dofile;
             pushed.protected_prefixes = prefixes;
-            @memcpy(pushed.protected_handlers.items[0..prefixes], handlers[0..prefixes]);
-            pushed.call_pc = pc;
+            @memcpy(pushed.protected_handlers.items[0..prefixes], handlers);
+            pushed.call_pc = site.pc;
             pushed.owner = frame.owner;
         }
-        try self.fireTransferHook(if (tail) "tail call" else "call", 1, callee.function.prototype.parameter_count);
+        try self.fireTransferHook(if (site.tail) "tail call" else "call", 1, function.prototype.parameter_count);
         return .resumed;
     }
 
