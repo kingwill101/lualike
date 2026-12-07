@@ -1,9 +1,18 @@
-//! Bounded reader and small register VM for Lua 5.5 binary chunks.
+//! Native Lua 5.5 bytecode execution.
 const std = @import("std");
-
-// Match Lua's luai_numpow/libm behavior at overflow and underflow boundaries.
-// This native runtime already links libc; a Wasm host needs the same contract.
-extern "c" fn pow(f64, f64) f64;
+const opcodes = @import("opcodes.zig");
+const field = opcodes.field;
+const jumpTarget = opcodes.jumpTarget;
+pub const Opcode = opcodes.Opcode;
+pub const parse = @import("reader.zig").parse;
+pub const deinit = @import("reader.zig").deinit;
+const validateTree = @import("validation.zig").validateTree;
+pub const resolveCallName = @import("call_names.zig").resolveCallName;
+const registerName = @import("call_names.zig").registerName;
+const scalar = @import("scalar.zig");
+pub const numericOrder = scalar.numericOrder;
+pub const truthy = scalar.truthy;
+pub const valueText = scalar.valueText;
 
 pub const max_chunk_bytes: usize = 16 * 1024 * 1024;
 pub const max_values = @import("limits.zig").max_values;
@@ -12,153 +21,6 @@ pub const max_call_frames: usize = 1024;
 /// Mirrors Lua's LUAI_MAXCCALLS: each nested coroutine resume consumes host
 /// stack, so the chain must be bounded with a catchable error.
 pub const max_resume_depth: usize = 200;
-const max_items: usize = 1_000_000;
-const max_saved_strings: usize = 262_144;
-const max_source_line: usize = std.math.maxInt(i32);
-const opcode_move = 0;
-const opcode_load_i = 1;
-const opcode_load_f = 2;
-const opcode_load_k = 3;
-const opcode_load_kx = 4;
-const opcode_load_false = 5;
-const opcode_false_skip = 6;
-const opcode_load_true = 7;
-const opcode_load_nil = 8;
-const opcode_get_upvalue = 9;
-const opcode_set_upvalue = 10;
-const opcode_get_tab_up = 11;
-const opcode_get_table = 12;
-const opcode_get_i = 13;
-const opcode_get_field = 14;
-const opcode_set_tab_up = 15;
-const opcode_set_table = 16;
-const opcode_set_i = 17;
-const opcode_set_field = 18;
-const opcode_new_table = 19;
-const opcode_self = 20;
-const opcode_add_i = 21;
-const opcode_add_k = 22;
-const opcode_sub_k = 23;
-const opcode_mul_k = 24;
-const opcode_mod_k = 25;
-const opcode_pow_k = 26;
-const opcode_div_k = 27;
-const opcode_idiv_k = 28;
-const opcode_band_k = 29;
-const opcode_bor_k = 30;
-const opcode_bxor_k = 31;
-const opcode_shl_i = 32;
-const opcode_shr_i = 33;
-const opcode_add = 34;
-const opcode_sub = 35;
-const opcode_mul = 36;
-const opcode_mod = 37;
-const opcode_pow = 38;
-const opcode_div = 39;
-const opcode_idiv = 40;
-const opcode_band = 41;
-const opcode_bor = 42;
-const opcode_bxor = 43;
-const opcode_shl = 44;
-const opcode_shr = 45;
-const opcode_mm_bin = 46;
-const opcode_mm_bin_i = 47;
-const opcode_mm_bin_k = 48;
-const opcode_unm = 49;
-const opcode_bnot = 50;
-const opcode_not = 51;
-const opcode_len = 52;
-const opcode_concat = 53;
-const opcode_close = 54;
-const opcode_tbc = 55;
-const opcode_jmp = 56;
-const opcode_eq = 57;
-const opcode_lt = 58;
-const opcode_le = 59;
-const opcode_eq_k = 60;
-const opcode_eq_i = 61;
-const opcode_lt_i = 62;
-const opcode_le_i = 63;
-const opcode_gt_i = 64;
-const opcode_ge_i = 65;
-const opcode_test = 66;
-const opcode_test_set = 67;
-const opcode_call = 68;
-const opcode_tail_call = 69;
-const opcode_return = 70;
-const opcode_return0 = 71;
-const opcode_return1 = 72;
-const opcode_for_loop = 73;
-const opcode_for_prep = 74;
-const opcode_tfor_prep = 75;
-const opcode_tfor_call = 76;
-const opcode_tfor_loop = 77;
-const opcode_set_list = 78;
-const opcode_closure = 79;
-const opcode_vararg = 80;
-const opcode_get_vararg = 81;
-const opcode_err_nnil = 82;
-const opcode_vararg_prep = 83;
-const opcode_extra_arg = 84;
-
-/// Encoding names exposed to the Zig compiler; the VM remains the source of
-/// truth for Lua 5.5 instruction numbers.
-pub const Opcode = enum(u7) {
-    move = opcode_move,
-    load_k = opcode_load_k,
-    get_upvalue = opcode_get_upvalue,
-    set_upvalue = opcode_set_upvalue,
-    get_tab_up = opcode_get_tab_up,
-    get_table = opcode_get_table,
-    get_field = opcode_get_field,
-    self = opcode_self,
-    set_tab_up = opcode_set_tab_up,
-    add = opcode_add,
-    sub = opcode_sub,
-    mul = opcode_mul,
-    mod = opcode_mod,
-    pow = opcode_pow,
-    div = opcode_div,
-    idiv = opcode_idiv,
-    band = opcode_band,
-    bor = opcode_bor,
-    bxor = opcode_bxor,
-    shl = opcode_shl,
-    shr = opcode_shr,
-    mm_bin = opcode_mm_bin,
-    unm = opcode_unm,
-    bnot = opcode_bnot,
-    not_op = opcode_not,
-    len = opcode_len,
-    concat = opcode_concat,
-    call = opcode_call,
-    ret = opcode_return,
-    vararg = opcode_vararg,
-    vararg_prep = opcode_vararg_prep,
-    new_table = opcode_new_table,
-    extra_arg = opcode_extra_arg,
-    set_table = opcode_set_table,
-    set_i = opcode_set_i,
-    set_list = opcode_set_list,
-    for_prep = opcode_for_prep,
-    tfor_prep = opcode_tfor_prep,
-    tfor_call = opcode_tfor_call,
-    tfor_loop = opcode_tfor_loop,
-    for_loop = opcode_for_loop,
-    eq = opcode_eq,
-    lt = opcode_lt,
-    le = opcode_le,
-    jmp = opcode_jmp,
-    false_skip = opcode_false_skip,
-    load_true = opcode_load_true,
-    test_op = opcode_test,
-    closure = opcode_closure,
-    tail_call = opcode_tail_call,
-    close = opcode_close,
-    tbc = opcode_tbc,
-    err_nnil = opcode_err_nnil,
-};
-
 pub const Constant = union(enum) {
     nil,
     boolean: bool,
@@ -398,11 +260,11 @@ pub const NativeContext = struct {
         };
         const Bootstrap = struct {
             const code = [_]u32{
-                opcode_vararg_prep,
-                opcode_get_upvalue,
-                opcode_vararg | (1 << 7),
-                opcode_call,
-                opcode_return,
+                opcodes.vararg_prep,
+                opcodes.get_upvalue,
+                opcodes.vararg | (1 << 7),
+                opcodes.call,
+                opcodes.@"return",
             };
             const descriptors = [_]UpvalueDescriptor{.{ .in_stack = false, .index = 0, .kind = 0 }};
             const prototype: Prototype = .{
@@ -699,11 +561,11 @@ pub const NativeContext = struct {
     }
     pub fn lessThan(self: *NativeContext, left: Constant, right: Constant) anyerror!bool {
         const execution = self.execution orelse return error.CallbackRequiresVm;
-        return execution.compare(opcode_lt, left, right);
+        return execution.compare(opcodes.lt, left, right);
     }
     pub fn equal(self: *NativeContext, left: Constant, right: Constant) anyerror!bool {
         const execution = self.execution orelse return error.CallbackRequiresVm;
-        return execution.compare(opcode_eq, left, right);
+        return execution.compare(opcodes.eq, left, right);
     }
     pub fn charge(self: *NativeContext, count: usize) !void {
         const execution = self.execution orelse return error.CallbackRequiresVm;
@@ -780,11 +642,11 @@ pub fn pairsCall(ctx: *NativeContext, args: []const Constant) anyerror![]const C
 pub fn statefulIterator(ctx: *NativeContext, comptime next: NativeFunction, state: Constant) !Constant {
     const Definition = struct {
         const code = [_]u32{
-            opcode_vararg_prep,
-            opcode_load_k,
-            opcode_get_upvalue | (1 << 7),
-            opcode_call | (2 << 16),
-            opcode_return,
+            opcodes.vararg_prep,
+            opcodes.load_k,
+            opcodes.get_upvalue | (1 << 7),
+            opcodes.call | (2 << 16),
+            opcodes.@"return",
         };
         const constants = [_]Constant{.{ .native = next }};
         const descriptors = [_]UpvalueDescriptor{.{ .in_stack = false, .index = 0, .kind = 0 }};
@@ -901,273 +763,6 @@ pub fn ownLiterals(environment: *Environment, prototype: Prototype) anyerror!voi
     try Walker.run(environment, prototype, &seen);
 }
 
-const Reader = struct {
-    bytes: []const u8,
-    offset: usize = 0,
-    allocation_remaining: usize,
-    saved_strings: []?[]const u8,
-    saved_string_count: usize = 0,
-
-    fn take(self: *Reader, count: usize) ![]const u8 {
-        if (count > self.bytes.len -| self.offset) return error.TruncatedChunk;
-        const result = self.bytes[self.offset .. self.offset + count];
-        self.offset += count;
-        return result;
-    }
-
-    fn byte(self: *Reader) !u8 {
-        return (try self.take(1))[0];
-    }
-
-    fn varint(self: *Reader, limit: usize) !usize {
-        var value: usize = 0;
-        var count: usize = 0;
-        while (true) {
-            const b = try self.byte();
-            const group: usize = b & 0x7f;
-            if (value > (limit >> 7) or
-                (value == (limit >> 7) and group > (limit & 0x7f)))
-                return error.ChunkLimitExceeded;
-            value = (value << 7) | group;
-            count += 1;
-            if (count > 5) return error.InvalidVarint;
-            if ((b & 0x80) == 0) return value;
-        }
-    }
-
-    fn alignTo(self: *Reader, n: usize) !void {
-        const padding = (n - (self.offset % n)) % n;
-        _ = try self.take(padding);
-    }
-
-    fn fixed32(self: *Reader) !u32 {
-        return std.mem.readInt(u32, @ptrCast(try self.take(4)), .little);
-    }
-
-    fn fixed64(self: *Reader) !u64 {
-        return std.mem.readInt(u64, @ptrCast(try self.take(8)), .little);
-    }
-
-    fn string(self: *Reader) !?[]const u8 {
-        const encoded_len = try self.varint(max_chunk_bytes + 1);
-        if (encoded_len == 0) {
-            const index = try self.varint(self.saved_string_count);
-            if (index == 0) return null;
-            if (index > self.saved_string_count) return error.InvalidStringReference;
-            return self.saved_strings[index - 1];
-        }
-        const len = encoded_len - 1;
-        if (len > max_chunk_bytes) return error.ChunkLimitExceeded;
-        const data = try self.take(len + 1);
-        if (data[len] != 0) return error.InvalidString;
-        const value = data[0..len];
-        if (self.saved_string_count == self.saved_strings.len)
-            return error.ChunkLimitExceeded;
-        self.saved_strings[self.saved_string_count] = value;
-        self.saved_string_count += 1;
-        return value;
-    }
-
-    fn discardCount(self: *Reader, item_size: usize, limit: usize) !void {
-        const count = try self.varint(limit);
-        if (item_size != 0 and count > max_chunk_bytes / item_size)
-            return error.ChunkLimitExceeded;
-        _ = try self.take(count * item_size);
-    }
-
-    fn prototype(self: *Reader, allocator: std.mem.Allocator, depth: usize) anyerror!Prototype {
-        if (depth > 200) return error.ChunkLimitExceeded;
-        const line_defined = try self.varint(max_source_line);
-        const last_line_defined = try self.varint(max_source_line);
-        const parameters = try self.byte();
-        const flags = try self.byte();
-        const stack = try self.byte();
-        if (stack == 0 or parameters > stack or (flags & ~@as(u8, 0x07)) != 0)
-            return error.InvalidPrototype;
-
-        const code_count = try self.varint(max_items);
-        if (code_count == 0 or code_count > max_items) return error.ChunkLimitExceeded;
-        const code_padding = (4 - (self.offset % 4)) % 4;
-        if (code_padding > self.bytes.len -| self.offset or
-            code_count > (self.bytes.len - self.offset - code_padding) / @sizeOf(u32))
-            return error.TruncatedChunk;
-        try self.reserve(code_count * @sizeOf(u32));
-        try self.alignTo(4);
-        const code = try allocator.alloc(u32, code_count);
-        for (code) |*word| word.* = try self.fixed32();
-
-        const constant_count = try self.varint(max_items);
-        if (constant_count > self.bytes.len -| self.offset) return error.TruncatedChunk;
-        try self.reserve(constant_count * @sizeOf(Constant));
-        const constants = try allocator.alloc(Constant, constant_count);
-        for (constants) |*constant| {
-            constant.* = switch (try self.byte()) {
-                0x00 => .nil,
-                0x01 => .{ .boolean = false },
-                0x11 => .{ .boolean = true },
-                0x03 => .{ .integer = try self.luaInteger() },
-                0x13 => .{ .number = @bitCast(try self.fixed64()) },
-                0x04, 0x14 => .{ .string = (try self.string()) orelse return error.InvalidString },
-                else => return error.UnsupportedConstant,
-            };
-        }
-
-        const upvalues = try self.varint(255);
-        if (upvalues > max_items) return error.ChunkLimitExceeded;
-        try self.reserve(upvalues * @sizeOf(UpvalueDescriptor));
-        const descriptors = try allocator.alloc(UpvalueDescriptor, upvalues);
-        for (descriptors) |*descriptor| {
-            const in_stack = try self.byte();
-            const index = try self.byte();
-            const kind = try self.byte();
-            if (in_stack > 1 or kind > 6) return error.InvalidUpvalue;
-            descriptor.* = .{ .in_stack = in_stack == 1, .index = index, .kind = kind };
-        }
-        const children = try self.varint(max_items);
-        if (children > max_items) return error.ChunkLimitExceeded;
-        try self.reserve(children * @sizeOf(Prototype));
-        const prototypes = try allocator.alloc(Prototype, children);
-        for (prototypes) |*child| child.* = try self.prototype(allocator, depth + 1);
-
-        const source_name = try self.string();
-        // Reconstruct absolute line numbers like Lua's luaG_getfuncline:
-        // signed byte deltas per instruction, reset by absolute checkpoints.
-        const delta_count = try self.varint(code_count);
-        if (delta_count > code_count) return error.InvalidPrototype;
-        try self.reserve(delta_count);
-        const line_deltas = try self.take(delta_count);
-        const absolute_lines = try self.varint(code_count);
-        if (absolute_lines > max_items) return error.ChunkLimitExceeded;
-        try self.reserve(absolute_lines * 8);
-        const lines = try allocator.alloc(i32, if (delta_count == 0 and absolute_lines == 0) 0 else code_count);
-        var current_line: i64 = @intCast(line_defined);
-        var base_pc: i64 = -1;
-        var absolute_index: usize = 0;
-        var absolute_pc: usize = 0;
-        var absolute_line: i64 = 0;
-        if (absolute_lines != 0) {
-            try self.alignTo(4);
-            absolute_pc = try self.fixed32();
-            absolute_line = @as(i32, @bitCast(try self.fixed32()));
-        }
-        for (0..lines.len) |pc| {
-            if (absolute_index < absolute_lines and pc == absolute_pc) {
-                current_line = absolute_line;
-                base_pc = @intCast(pc);
-                absolute_index += 1;
-                if (absolute_index < absolute_lines) {
-                    absolute_pc = try self.fixed32();
-                    absolute_line = @as(i32, @bitCast(try self.fixed32()));
-                }
-            } else if (@as(i64, @intCast(pc)) > base_pc) {
-                current_line += if (pc < line_deltas.len) @as(i8, @bitCast(line_deltas[pc])) else 0;
-            }
-            lines[pc] = @intCast(current_line);
-        }
-        const locals = try self.varint(max_items);
-        if (locals > max_items) return error.ChunkLimitExceeded;
-        try self.reserve(locals * @sizeOf(LocalVariable));
-        const local_variables = try allocator.alloc(LocalVariable, locals);
-        for (local_variables) |*local| {
-            const name = (try self.string()) orelse return error.InvalidString;
-            const start = try self.varint(code_count);
-            const end = try self.varint(code_count);
-            if (start > end) return error.InvalidPrototype;
-            local.* = .{ .name = name, .start_pc = start, .end_pc = end };
-        }
-        const names = try self.varint(upvalues);
-        if (names != 0 and names != upvalues) return error.InvalidPrototype;
-        if (names > max_items) return error.ChunkLimitExceeded;
-        try self.reserve(names * @sizeOf(?[]const u8));
-        const upvalue_names = try allocator.alloc(?[]const u8, names);
-        for (upvalue_names) |*name| name.* = try self.string();
-        return .{
-            .code = code,
-            .constants = constants,
-            .max_stack = stack,
-            .parameter_count = parameters,
-            .flags = flags,
-            .upvalue_count = upvalues,
-            .child_count = children,
-            .upvalues = descriptors,
-            .children = prototypes,
-            .local_variables = local_variables,
-            .source_name = source_name,
-            .upvalue_names = upvalue_names,
-            .lines = lines,
-            .line_defined = @intCast(line_defined),
-            .last_line_defined = @intCast(last_line_defined),
-        };
-    }
-
-    fn luaInteger(self: *Reader) !i64 {
-        var value: u64 = 0;
-        var count: usize = 0;
-        while (true) {
-            const b = try self.byte();
-            const group = @as(u64, b & 0x7f);
-            if (count >= 10 or value > (std.math.maxInt(u64) >> 7) or
-                (value == (std.math.maxInt(u64) >> 7) and
-                    group > (std.math.maxInt(u64) & 0x7f)))
-                return error.InvalidInteger;
-            value = (value << 7) | group;
-            count += 1;
-            if ((b & 0x80) == 0) break;
-        }
-        const magnitude = value >> 1;
-        if ((value & 1) == 0) {
-            return @intCast(magnitude);
-        }
-        if (magnitude == std.math.maxInt(i64)) return std.math.minInt(i64);
-        return -@as(i64, @intCast(magnitude)) - 1;
-    }
-
-    fn reserve(self: *Reader, amount: usize) !void {
-        if (amount > self.allocation_remaining) return error.ChunkLimitExceeded;
-        self.allocation_remaining -= amount;
-    }
-};
-
-/// Parses only the official little-endian Lua 5.5/64-bit numeric layout.
-/// The caller must pass an arena allocator: malformed subprototypes can leave
-/// partially allocated arrays behind. Returned code/constants belong to that
-/// arena, while string values borrow slices from [bytes].
-pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Prototype {
-    if (bytes.len > max_chunk_bytes) return error.ChunkLimitExceeded;
-    const string_capacity = @min(bytes.len / 2, max_saved_strings);
-    const string_budget = string_capacity * @sizeOf(?[]const u8);
-    var reader = Reader{
-        .bytes = bytes,
-        .allocation_remaining = max_chunk_bytes - string_budget,
-        .saved_strings = try allocator.alloc(?[]const u8, string_capacity),
-    };
-    defer allocator.free(reader.saved_strings);
-    if (!std.mem.eql(u8, try reader.take(4), "\x1bLua")) return error.InvalidHeader;
-    if (try reader.byte() != 0x55 or try reader.byte() != 0) return error.UnsupportedChunkVersion;
-    if (!std.mem.eql(u8, try reader.take(6), &.{ 0x19, 0x93, 0x0d, 0x0a, 0x1a, 0x0a })) return error.InvalidHeader;
-    if (try reader.byte() != 4 or try reader.fixed32() != @as(u32, @bitCast(@as(i32, -0x5678)))) return error.UnsupportedChunkLayout;
-    if (try reader.byte() != 4 or try reader.fixed32() != 0x12345678) return error.UnsupportedChunkLayout;
-    if (try reader.byte() != 8 or try reader.fixed64() != @as(u64, @bitCast(@as(i64, -0x5678)))) return error.UnsupportedChunkLayout;
-    if (try reader.byte() != 8 or @as(f64, @bitCast(try reader.fixed64())) != -370.5) return error.UnsupportedChunkLayout;
-    const root_upvalues = try reader.byte();
-    const result = try reader.prototype(allocator, 0);
-    if (result.upvalue_count != root_upvalues) return error.InvalidPrototype;
-    if (reader.offset != bytes.len) return error.TrailingChunkData;
-    return result;
-}
-
-pub fn deinit(allocator: std.mem.Allocator, proto: Prototype) void {
-    for (proto.children) |child| deinit(allocator, child);
-    allocator.free(proto.children);
-    allocator.free(proto.upvalues);
-    allocator.free(proto.code);
-    allocator.free(proto.constants);
-}
-
-fn field(word: u32, shift: u5, bits: u5) u32 {
-    return (word >> shift) & ((@as(u32, 1) << bits) - 1);
-}
-
 /// Executes the supported register subset. Unsupported opcodes fail closed.
 pub fn execute(allocator: std.mem.Allocator, proto: Prototype) !?Constant {
     return executeWithEnvironment(allocator, proto, null);
@@ -1216,7 +811,7 @@ pub fn metamethod(environment: *Environment, value: Constant, name: []const u8) 
 }
 
 pub fn rawEqual(left: Constant, right: Constant) bool {
-    return comparison(opcode_eq, left, right) catch unreachable;
+    return scalar.comparison(opcodes.eq, left, right) catch unreachable;
 }
 
 pub fn diagnosticType(env: *Environment, value: Constant) []const u8 {
@@ -1540,11 +1135,11 @@ const Execution = struct {
         defer self.allocator.free(code);
         for (values, 0..) |_, i| {
             const r: u32 = @intCast(i);
-            code[i] = opcode_load_k | (r << 7) | (r << 15);
+            code[i] = opcodes.load_k | (r << 7) | (r << 15);
         }
-        code[values.len] = opcode_call | (@as(u32, @intCast(values.len)) << 16);
+        code[values.len] = opcodes.call | (@as(u32, @intCast(values.len)) << 16);
         if (output == null) code[values.len] |= 2 << 24;
-        code[values.len + 1] = if (output == null) opcode_return1 | (2 << 16) else opcode_return;
+        code[values.len + 1] = if (output == null) opcodes.return1 | (2 << 16) else opcodes.@"return";
         const prototype: Prototype = .{
             .code = code,
             .constants = values,
@@ -1595,7 +1190,7 @@ const Execution = struct {
                     }
                 }
             }
-            if (!frame.hook_suppressed and !(self.has_callback_dispatch and stack.items.len == 1) and field(proto.code[pc], 0, 7) != opcode_vararg_prep) {
+            if (!frame.hook_suppressed and !(self.has_callback_dispatch and stack.items.len == 1) and field(proto.code[pc], 0, 7) != opcodes.vararg_prep) {
                 const line = if (proto.lines.len == 0) -1 else proto.lines[pc];
                 const looped = pc <= frame.last_hook_pc;
                 frame.last_hook_pc = pc;
@@ -1617,31 +1212,31 @@ const Execution = struct {
             const c: usize = field(word, 24, 8);
             const k = field(word, 15, 1) != 0;
             switch (op) {
-                opcode_move => registers[a] = try readRegister(registers, b),
-                opcode_load_i => { // LOADI
+                opcodes.move => registers[a] = try readRegister(registers, b),
+                opcodes.load_i => { // LOADI
                     const bx = (word >> 15) & 0x1ffff;
                     const value = @as(i32, @intCast(bx)) - 0xffff;
                     registers[a] = .{ .integer = value };
                 },
-                opcode_load_f => registers[a] = .{ .number = @floatFromInt(@as(i32, @intCast(word >> 15)) - 0xffff) },
-                opcode_load_k => registers[a] = try self.literal(proto, word >> 15),
-                opcode_load_kx => {
+                opcodes.load_f => registers[a] = .{ .number = @floatFromInt(@as(i32, @intCast(word >> 15)) - 0xffff) },
+                opcodes.load_k => registers[a] = try self.literal(proto, word >> 15),
+                opcodes.load_kx => {
                     pc += 1;
                     registers[a] = try self.literal(proto, proto.code[pc] >> 7);
                 },
-                opcode_load_false, opcode_false_skip => {
+                opcodes.load_false, opcodes.false_skip => {
                     registers[a] = .{ .boolean = false };
-                    if (op == opcode_false_skip) pc += 1;
+                    if (op == opcodes.false_skip) pc += 1;
                 },
-                opcode_load_true => registers[a] = .{ .boolean = true },
-                opcode_load_nil => {
+                opcodes.load_true => registers[a] = .{ .boolean = true },
+                opcodes.load_nil => {
                     for (registers[a .. a + b + 1]) |*slot| slot.* = .nil;
                 },
-                opcode_get_upvalue => {
+                opcodes.get_upvalue => {
                     registers[a] = try env.ownValue(try frame.function.upvalues[b].get());
                 },
-                opcode_set_upvalue => try frame.function.upvalues[b].set(env, try readRegister(registers, a)),
-                opcode_closure => {
+                opcodes.set_upvalue => try frame.function.upvalues[b].set(env, try readRegister(registers, a)),
+                opcodes.closure => {
                     const child = &proto.children[word >> 15];
                     const function = try env.newFunction(child);
                     for (child.upvalues, 0..) |descriptor, index| {
@@ -1664,12 +1259,12 @@ const Execution = struct {
                     }
                     registers[a] = .{ .function = function };
                 },
-                opcode_close => {
+                opcodes.close => {
                     if (try self.startYieldableClose(frame, a, previous_top, null)) continue;
                     try self.closeFrame(frame, a, null);
                 },
-                opcode_tbc => try self.markClosing(frame, a),
-                opcode_vararg => {
+                opcodes.tbc => try self.markClosing(frame, a),
+                opcodes.vararg => {
                     const table = if (k) try requireTable(try readRegister(registers, b)) else null;
                     const available = if (table) |t| blk: {
                         const n = t.get(.{ .string = "n" });
@@ -1693,7 +1288,7 @@ const Execution = struct {
                     }
                     if (c == 0) frame.open_top = a + count;
                 },
-                opcode_get_vararg => {
+                opcodes.get_vararg => {
                     const key = try readRegister(registers, c);
                     const index: ?i64 = switch (key) {
                         .integer => |n| n,
@@ -1707,7 +1302,7 @@ const Execution = struct {
                     else
                         .nil;
                 },
-                opcode_err_nnil => {
+                opcodes.err_nnil => {
                     if (try readRegister(registers, a) != .nil) {
                         const index = word >> 15;
                         const name = if (index > 0 and proto.constants[index - 1] == .string)
@@ -1720,21 +1315,21 @@ const Execution = struct {
                         return error.LuaError;
                     }
                 },
-                opcode_call, opcode_tail_call => {
-                    switch (try self.call(frame, pc, a, b, c, previous_top, op == opcode_tail_call)) {
+                opcodes.call, opcodes.tail_call => {
+                    switch (try self.call(frame, pc, a, b, c, previous_top, op == opcodes.tail_call)) {
                         .root => |value| return rootResult(value, environment),
                         .resumed => continue,
                     }
                 },
-                opcode_not => {
+                opcodes.not => {
                     // Snapshot before constructing a differently tagged value
                     // in the same register (Zig result-location aliasing).
                     const result = !truthy(try readRegister(registers, b));
                     registers[a] = .{ .boolean = result };
                 },
-                opcode_bnot => {
+                opcodes.bnot => {
                     const value = try readRegister(registers, b);
-                    const integer: ?i64 = bitwiseInteger(value) catch null;
+                    const integer: ?i64 = scalar.bitwiseInteger(value) catch null;
                     if (integer) |n| {
                         registers[a] = .{ .integer = ~n };
                     } else switch (try self.metaUnary(frame, pc, a, "__bnot", value)) {
@@ -1743,7 +1338,7 @@ const Execution = struct {
                         .none => registers[a] = .{ .integer = ~try self.bitwiseOperand(frame, pc, b) },
                     }
                 },
-                opcode_unm => {
+                opcodes.unm => {
                     const value = try readRegister(registers, b);
                     switch (value) {
                         .integer => |n| registers[a] = .{ .integer = 0 -% n },
@@ -1751,7 +1346,7 @@ const Execution = struct {
                         else => switch (try self.metaUnary(frame, pc, a, "__unm", value)) {
                             .value => |result| registers[a] = result,
                             .suspended => continue,
-                            .none => registers[a] = switch (arithmeticNumber(value) catch return self.arithmeticTypeError(proto, pc, value, b)) {
+                            .none => registers[a] = switch (scalar.arithmeticNumber(value) catch return self.arithmeticTypeError(proto, pc, value, b)) {
                                 .integer => |n| .{ .integer = 0 -% n },
                                 .number => |n| .{ .number = -n },
                                 else => unreachable,
@@ -1759,18 +1354,18 @@ const Execution = struct {
                         },
                     }
                 },
-                opcode_new_table => {
+                opcodes.new_table => {
                     registers[a] = .{ .table = try env.newTable() };
                     pc += 1; // NEWTABLE always owns its EXTRAARG, including zero.
                 },
-                opcode_get_table, opcode_get_i, opcode_get_field, opcode_self => {
+                opcodes.get_table, opcodes.get_i, opcodes.get_field, opcodes.self => {
                     const receiver = try readRegister(registers, b);
                     const key: Constant = switch (op) {
-                        opcode_get_table => try readRegister(registers, c),
-                        opcode_get_i => .{ .integer = @intCast(c) },
+                        opcodes.get_table => try readRegister(registers, c),
+                        opcodes.get_i => .{ .integer = @intCast(c) },
                         else => proto.constants[c],
                     };
-                    if (op == opcode_self) {
+                    if (op == opcodes.self) {
                         try frame.ensureRegisters(heap, a + 2);
                         frame.registers.items[a + 1] = receiver;
                     }
@@ -1780,17 +1375,17 @@ const Execution = struct {
                         frame.registers.items[a] = try env.ownValue(value);
                     } else continue;
                 },
-                opcode_set_table, opcode_set_i, opcode_set_field => {
+                opcodes.set_table, opcodes.set_i, opcodes.set_field => {
                     const receiver = try readRegister(registers, a);
                     const key: Constant = switch (op) {
-                        opcode_set_table => try readRegister(registers, b),
-                        opcode_set_i => .{ .integer = @intCast(b) },
+                        opcodes.set_table => try readRegister(registers, b),
+                        opcodes.set_i => .{ .integer = @intCast(b) },
                         else => proto.constants[b],
                     };
                     const value = if (k) try self.literal(proto, c) else try readRegister(registers, c);
                     if (!try self.setIndexAt(frame, pc, receiver, key, value)) continue;
                 },
-                opcode_set_list => {
+                opcodes.set_list => {
                     const table = try requireTable(try readRegister(registers, a));
                     const encoded_count: usize = field(word, 16, 6);
                     const count = if (encoded_count == 0) try openCount(previous_top, a + 1) else encoded_count;
@@ -1802,7 +1397,7 @@ const Execution = struct {
                     for (0..count) |index|
                         try table.set(.{ .integer = offset + @as(i64, @intCast(index)) + 1 }, try readRegister(registers, a + index + 1));
                 },
-                opcode_len => {
+                opcodes.len => {
                     const value = try readRegister(registers, b);
                     const maybe = try self.lengthAt(frame, pc, a, value);
                     if (maybe) |result| {
@@ -1810,14 +1405,14 @@ const Execution = struct {
                         frame.registers.items[a] = result;
                     } else continue;
                 },
-                opcode_concat => {
+                opcodes.concat => {
                     const maybe = try self.concatAt(frame, pc, a, b);
                     if (maybe) |result| {
                         try frame.ensureRegisters(heap, a + 1);
                         frame.registers.items[a] = if (result == .string) .{ .string = try (try env.strings()).ownResult(result.string) } else result;
                     } else continue;
                 },
-                opcode_get_tab_up => {
+                opcodes.get_tab_up => {
                     const receiver = try frame.function.upvalues[b].get();
                     const maybe = try self.getIndexAt(frame, pc, a, receiver, proto.constants[c]);
                     if (maybe) |value| {
@@ -1825,28 +1420,28 @@ const Execution = struct {
                         frame.registers.items[a] = try env.ownValue(value);
                     } else continue;
                 },
-                opcode_set_tab_up => {
+                opcodes.set_tab_up => {
                     const receiver = try frame.function.upvalues[a].get();
                     const value = if (k) try self.literal(proto, c) else try readRegister(registers, c);
                     if (!try self.setIndexAt(frame, pc, receiver, proto.constants[b], value)) continue;
                 },
-                opcode_jmp => {
+                opcodes.jmp => {
                     frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len);
                     continue;
                 },
-                opcode_eq...opcode_ge_i, opcode_test, opcode_test_set => {
-                    if (op == opcode_test or op == opcode_test_set) {
-                        const condition = truthy(try readRegister(registers, if (op == opcode_test) a else b));
+                opcodes.eq...opcodes.ge_i, opcodes.@"test", opcodes.test_set => {
+                    if (op == opcodes.@"test" or op == opcodes.test_set) {
+                        const condition = truthy(try readRegister(registers, if (op == opcodes.@"test") a else b));
                         if (condition != k) {
                             pc += 1;
-                        } else if (op == opcode_test_set) {
+                        } else if (op == opcodes.test_set) {
                             registers[a] = try readRegister(registers, b);
                         }
                     } else {
                         const left = try readRegister(registers, a);
-                        const right: Constant = if (op == opcode_eq_k)
+                        const right: Constant = if (op == opcodes.eq_k)
                             proto.constants[b]
-                        else if (op >= opcode_eq_i)
+                        else if (op >= opcodes.eq_i)
                             (if (c != 0) .{ .number = @floatFromInt(@as(i64, @intCast(b)) - 127) } else .{ .integer = @as(i64, @intCast(b)) - 127 })
                         else
                             try readRegister(registers, b);
@@ -1856,7 +1451,7 @@ const Execution = struct {
                         } else continue;
                     }
                 },
-                opcode_for_prep => {
+                opcodes.for_prep => {
                     const skip = forPrep(self, registers, a) catch |err| {
                         if (err == error.LuaError) {
                             if (self.env.last_error) |message| if (message == .string)
@@ -1870,7 +1465,7 @@ const Execution = struct {
                         continue;
                     }
                 },
-                opcode_for_loop => {
+                opcodes.for_loop => {
                     if (!frame.loop_ready[a]) return error.InvalidForState;
                     if (try forLoop(registers, a)) {
                         frame.pc = try jumpTarget(pc, -@as(i64, @intCast(word >> 15)), proto.code.len);
@@ -1878,7 +1473,7 @@ const Execution = struct {
                     }
                     frame.loop_ready[a] = false;
                 },
-                opcode_tfor_prep => {
+                opcodes.tfor_prep => {
                     const closing = try readRegister(registers, a + 3);
                     registers[a + 3] = try readRegister(registers, a + 2);
                     registers[a + 2] = closing;
@@ -1887,7 +1482,7 @@ const Execution = struct {
                     frame.pc = try jumpTarget(pc, @as(i64, @intCast(word >> 15)), proto.code.len);
                     continue;
                 },
-                opcode_tfor_call => {
+                opcodes.tfor_call => {
                     if (!frame.loop_ready[a]) return error.InvalidForState;
                     const iterator = try readRegister(registers, a);
                     const state = try readRegister(registers, a + 1);
@@ -1901,7 +1496,7 @@ const Execution = struct {
                         .resumed => continue,
                     }
                 },
-                opcode_tfor_loop => {
+                opcodes.tfor_loop => {
                     if (!frame.loop_ready[a]) return error.InvalidForState;
                     if (try readRegister(registers, a + 3) != .nil) {
                         frame.pc = try jumpTarget(pc, -@as(i64, @intCast(word >> 15)), proto.code.len);
@@ -1909,7 +1504,7 @@ const Execution = struct {
                     }
                     frame.loop_ready[a] = false;
                 },
-                opcode_vararg_prep => {
+                opcodes.vararg_prep => {
                     if (proto.flags & 2 != 0) {
                         const table = try env.newTable();
                         try table.set(.{ .string = "n" }, .{ .integer = @intCast(frame.varargs.items.len) });
@@ -1921,7 +1516,7 @@ const Execution = struct {
                         registers[proto.parameter_count] = .nil;
                     }
                 },
-                opcode_add_i => {
+                opcodes.add_i => {
                     if (b >= registers.len) return error.InvalidRegister;
                     const immediate = @as(i32, @intCast(c)) - 127;
                     const value = try readRegister(registers, b);
@@ -1935,25 +1530,25 @@ const Execution = struct {
                     }
                     pc += 1; // validated numeric MMBINI companion
                 },
-                opcode_shl_i, opcode_shr_i => {
+                opcodes.shl_i, opcodes.shr_i => {
                     const value = try readRegister(registers, b);
-                    const operand: ?i64 = bitwiseInteger(value) catch null;
+                    const operand: ?i64 = scalar.bitwiseInteger(value) catch null;
                     const immediate: i64 = @as(i64, @intCast(c)) - 127;
                     // Unlike SHRI, SHLI puts the immediate on the left.
                     if (operand) |n| {
-                        registers[a] = .{ .integer = if (op == opcode_shl_i)
-                            bitwise(opcode_shl, immediate, n)
+                        registers[a] = .{ .integer = if (op == opcodes.shl_i)
+                            scalar.bitwise(opcodes.shl, immediate, n)
                         else
-                            bitwise(opcode_shr, n, immediate) };
+                            scalar.bitwise(opcodes.shr, n, immediate) };
                     } else {
                         const maybe = try self.bitwiseCompanion(frame, pc, a, b, null);
                         if (maybe) |result| registers[a] = result else continue;
                     }
                     pc += 1;
                 },
-                opcode_add_k...opcode_idiv_k, opcode_add...opcode_idiv => {
+                opcodes.add_k...opcodes.idiv_k, opcodes.add...opcodes.idiv => {
                     if (b >= registers.len) return error.InvalidRegister;
-                    const constant_rhs = op >= opcode_add_k and op <= opcode_idiv_k;
+                    const constant_rhs = op >= opcodes.add_k and op <= opcodes.idiv_k;
                     const rhs: Constant = if (constant_rhs) blk: {
                         if (c >= proto.constants.len) return error.InvalidConstant;
                         break :blk proto.constants[c];
@@ -1965,34 +1560,34 @@ const Execution = struct {
                     // Division and power always return floats, even for two integers.
                     // Read both operands before writing: A may alias B or C.
                     if (left == .integer and rhs == .integer and
-                        op != opcode_div and op != opcode_div_k and
-                        op != opcode_pow and op != opcode_pow_k)
+                        op != opcodes.div and op != opcodes.div_k and
+                        op != opcodes.pow and op != opcodes.pow_k)
                     {
-                        registers[a] = .{ .integer = integerArithmetic(op, left.integer, rhs.integer) catch |err| return self.locatedError(proto, pc, runtimeErrorMessage(err)) };
+                        registers[a] = .{ .integer = scalar.integerArithmetic(op, left.integer, rhs.integer) catch |err| return self.locatedError(proto, pc, runtimeErrorMessage(err)) };
                     } else if ((left == .integer or left == .number) and (rhs == .integer or rhs == .number)) {
-                        registers[a] = .{ .number = floatArithmetic(op, try numericFloat(left), try numericFloat(rhs)) };
+                        registers[a] = .{ .number = scalar.floatArithmetic(op, try scalar.numericFloat(left), try scalar.numericFloat(rhs)) };
                     } else {
                         const maybe = try self.arithmeticCompanion(frame, pc, a);
                         if (maybe) |result| registers[a] = result else continue;
                     }
                     pc += 1; // validated numeric MMBIN or MMBINK companion
                 },
-                opcode_band_k...opcode_bxor_k, opcode_band...opcode_shr => {
+                opcodes.band_k...opcodes.bxor_k, opcodes.band...opcodes.shr => {
                     const left_value = try readRegister(registers, b);
-                    const right_value = if (op <= opcode_bxor_k) proto.constants[c] else try readRegister(registers, c);
-                    const left: ?i64 = bitwiseInteger(left_value) catch null;
-                    const right: ?i64 = bitwiseInteger(right_value) catch null;
+                    const right_value = if (op <= opcodes.bxor_k) proto.constants[c] else try readRegister(registers, c);
+                    const left: ?i64 = scalar.bitwiseInteger(left_value) catch null;
+                    const right: ?i64 = scalar.bitwiseInteger(right_value) catch null;
                     if (left != null and right != null) {
-                        registers[a] = .{ .integer = bitwise(op, left.?, right.?) };
+                        registers[a] = .{ .integer = scalar.bitwise(op, left.?, right.?) };
                     } else {
-                        const maybe = try self.bitwiseCompanion(frame, pc, a, b, if (op <= opcode_bxor_k) null else c);
+                        const maybe = try self.bitwiseCompanion(frame, pc, a, b, if (op <= opcodes.bxor_k) null else c);
                         if (maybe) |result| registers[a] = result else continue;
                     }
                     pc += 1;
                 },
-                opcode_return, opcode_return0, opcode_return1 => {
+                opcodes.@"return", opcodes.return0, opcodes.return1 => {
                     if (try self.startYieldableClose(frame, 0, previous_top, null)) continue;
-                    const count = if (op == opcode_return0) 0 else if (op == opcode_return1) 1 else if (b == 0)
+                    const count = if (op == opcodes.return0) 0 else if (op == opcodes.return1) 1 else if (b == 0)
                         try openCount(previous_top, a)
                     else
                         b - 1;
@@ -2002,7 +1597,7 @@ const Execution = struct {
                         .resumed => continue,
                     }
                 },
-                opcode_mm_bin, opcode_mm_bin_i, opcode_mm_bin_k => return error.UnsupportedMetamethodOpcode,
+                opcodes.mm_bin, opcodes.mm_bin_i, opcodes.mm_bin_k => return error.UnsupportedMetamethodOpcode,
                 else => return error.UnsupportedOpcode,
             }
             frame.pc = pc + 1;
@@ -2136,9 +1731,9 @@ const Execution = struct {
     fn indexErrorAt(self: *Execution, proto: Prototype, pc: usize, object: Constant) anyerror {
         const word = proto.code[pc];
         const op = field(word, 0, 7);
-        const is_set = op >= opcode_set_tab_up and op <= opcode_set_field;
+        const is_set = op >= opcodes.set_tab_up and op <= opcodes.set_field;
         const slot = if (is_set) field(word, 7, 8) else field(word, 16, 8);
-        const name: CallName = if (op == opcode_get_tab_up or op == opcode_set_tab_up)
+        const name: CallName = if (op == opcodes.get_tab_up or op == opcodes.set_tab_up)
             .{ .what = "upvalue", .name = if (slot < proto.upvalue_names.len) proto.upvalue_names[slot] else null }
         else
             registerName(proto, pc, slot, 0);
@@ -2249,7 +1844,7 @@ const Execution = struct {
                 const run_length = index - start + 1;
                 @memcpy(operands[0..run_length], registers[a + start .. a + index + 1]);
                 operands[run_length] = result;
-                result = try concatenate(self.allocator, operands[0 .. run_length + 1], &self.string_budget);
+                result = try scalar.concatenate(self.allocator, operands[0 .. run_length + 1], &self.string_budget);
                 index = start;
                 continue;
             }
@@ -2319,9 +1914,9 @@ const Execution = struct {
         const event = field(word, 24, 8);
         var left = try readRegister(frame.registers.items, field(word, 7, 8));
         var right: Constant = switch (kind) {
-            opcode_mm_bin => try readRegister(frame.registers.items, field(word, 16, 8)),
-            opcode_mm_bin_k => proto.constants[field(word, 16, 8)],
-            opcode_mm_bin_i => .{ .integer = @as(i64, @intCast(field(word, 16, 8))) - 127 },
+            opcodes.mm_bin => try readRegister(frame.registers.items, field(word, 16, 8)),
+            opcodes.mm_bin_k => proto.constants[field(word, 16, 8)],
+            opcodes.mm_bin_i => .{ .integer = @as(i64, @intCast(field(word, 16, 8))) - 127 },
             else => unreachable,
         };
         const original_right = right;
@@ -2348,7 +1943,7 @@ const Execution = struct {
         // Preserve precise conversion errors (and register provenance) when no
         // metamethod is installed. Numeric strings are not a built-in shortcut.
         _ = try self.bitwiseOperand(frame, pc, register);
-        if (right_register) |reg| _ = try self.bitwiseOperand(frame, pc, reg) else _ = try bitwiseInteger(original_right);
+        if (right_register) |reg| _ = try self.bitwiseOperand(frame, pc, reg) else _ = try scalar.bitwiseInteger(original_right);
         return error.BitwiseTypeError;
     }
 
@@ -2386,9 +1981,9 @@ const Execution = struct {
         const event = field(word, 24, 8);
         var left = try readRegister(frame.registers.items, field(word, 7, 8));
         var right: Constant = switch (kind) {
-            opcode_mm_bin => try readRegister(frame.registers.items, field(word, 16, 8)),
-            opcode_mm_bin_k => proto.constants[field(word, 16, 8)],
-            opcode_mm_bin_i => .{ .integer = @as(i64, @intCast(field(word, 16, 8))) - 127 },
+            opcodes.mm_bin => try readRegister(frame.registers.items, field(word, 16, 8)),
+            opcodes.mm_bin_k => proto.constants[field(word, 16, 8)],
+            opcodes.mm_bin_i => .{ .integer = @as(i64, @intCast(field(word, 16, 8))) - 127 },
             else => unreachable,
         };
         if (field(word, 15, 1) != 0) std.mem.swap(Constant, &left, &right);
@@ -2405,16 +2000,16 @@ const Execution = struct {
             }
         }
         // Preserve numeric-string coercion after explicit metamethod lookup.
-        const op: u32 = opcode_add + event - 6;
+        const op: u32 = opcodes.add + event - 6;
         const first: ?usize = field(word, 7, 8);
-        const second: ?usize = if (kind == opcode_mm_bin) field(word, 16, 8) else null;
+        const second: ?usize = if (kind == opcodes.mm_bin) field(word, 16, 8) else null;
         const swapped = field(word, 15, 1) != 0;
-        const l = arithmeticNumber(left) catch return self.arithmeticTypeError(proto.*, pc, left, if (swapped) second else first);
-        const r = arithmeticNumber(right) catch return self.arithmeticTypeError(proto.*, pc, right, if (swapped) first else second);
-        return if (l == .integer and r == .integer and op != opcode_div and op != opcode_pow)
-            .{ .integer = try integerArithmetic(op, l.integer, r.integer) }
+        const l = scalar.arithmeticNumber(left) catch return self.arithmeticTypeError(proto.*, pc, left, if (swapped) second else first);
+        const r = scalar.arithmeticNumber(right) catch return self.arithmeticTypeError(proto.*, pc, right, if (swapped) first else second);
+        return if (l == .integer and r == .integer and op != opcodes.div and op != opcodes.pow)
+            .{ .integer = try scalar.integerArithmetic(op, l.integer, r.integer) }
         else
-            .{ .number = floatArithmetic(op, try numericFloat(l), try numericFloat(r)) };
+            .{ .number = scalar.floatArithmetic(op, try scalar.numericFloat(l), try scalar.numericFloat(r)) };
     }
 
     /// Comparisons do not store their result in a register (the following
@@ -2428,9 +2023,9 @@ const Execution = struct {
     }
 
     fn compareAt(self: *Execution, frame: *Frame, pc: usize, op: u32, k: bool, left: Constant, right: Constant) anyerror!?bool {
-        if (op == opcode_eq or op == opcode_eq_k or op == opcode_eq_i) {
-            if (try comparison(op, left, right)) return true;
-            if (op != opcode_eq or std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+        if (op == opcodes.eq or op == opcodes.eq_k or op == opcodes.eq_i) {
+            if (try scalar.comparison(op, left, right)) return true;
+            if (op != opcodes.eq or std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
             if (left != .table and left != .userdata) return false;
             const method = self.findBinaryMetamethod("__eq", left, right);
             if (method == .nil) return false;
@@ -2447,9 +2042,9 @@ const Execution = struct {
         }
         if ((left == .string and right == .string) or
             ((left == .integer or left == .number) and (right == .integer or right == .number)))
-            return @as(?bool, try comparison(op, left, right));
-        const reversed = op == opcode_gt_i or op == opcode_ge_i;
-        const use_le = op == opcode_le or op == opcode_le_i or op == opcode_ge_i;
+            return @as(?bool, try scalar.comparison(op, left, right));
+        const reversed = op == opcodes.gt_i or op == opcodes.ge_i;
+        const use_le = op == opcodes.le or op == opcodes.le_i or op == opcodes.ge_i;
         const l = if (reversed) right else left;
         const r = if (reversed) left else right;
         const name: []const u8 = if (use_le) "__le" else "__lt";
@@ -2468,18 +2063,18 @@ const Execution = struct {
     }
 
     fn compare(self: *Execution, op: u32, left: Constant, right: Constant) anyerror!bool {
-        if (op == opcode_eq or op == opcode_eq_k or op == opcode_eq_i) {
-            if (try comparison(op, left, right)) return true;
-            if (op != opcode_eq or std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+        if (op == opcodes.eq or op == opcodes.eq_k or op == opcodes.eq_i) {
+            if (try scalar.comparison(op, left, right)) return true;
+            if (op != opcodes.eq or std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
             if (left != .table and left != .userdata) return false;
             if (try self.binaryMetamethod("__eq", left, right)) |value| return truthy(value);
             return false;
         }
         if ((left == .string and right == .string) or
             ((left == .integer or left == .number) and (right == .integer or right == .number)))
-            return comparison(op, left, right);
-        const reversed = op == opcode_gt_i or op == opcode_ge_i;
-        const name: []const u8 = if (op == opcode_le or op == opcode_le_i or op == opcode_ge_i) "__le" else "__lt";
+            return scalar.comparison(op, left, right);
+        const reversed = op == opcodes.gt_i or op == opcodes.ge_i;
+        const name: []const u8 = if (op == opcodes.le or op == opcodes.le_i or op == opcodes.ge_i) "__le" else "__lt";
         if (try self.binaryMetamethod(name, if (reversed) right else left, if (reversed) left else right)) |value|
             return truthy(value);
         return self.comparisonTypeError(if (reversed) right else left, if (reversed) left else right);
@@ -2491,7 +2086,7 @@ const Execution = struct {
             const value = slot orelse return error.UninitializedRegister;
             if (value != .string and value != .integer and value != .number) all_primitive = false;
         }
-        if (all_primitive) return concatenate(self.allocator, registers, &self.string_budget);
+        if (all_primitive) return scalar.concatenate(self.allocator, registers, &self.string_budget);
         var result = registers[registers.len - 1].?;
         var index = registers.len - 1;
         while (index != 0) {
@@ -2512,7 +2107,7 @@ const Execution = struct {
                 const count = index - start + 1;
                 @memcpy(operands[0..count], registers[start .. index + 1]);
                 operands[count] = result;
-                result = try concatenate(self.allocator, operands[0 .. count + 1], &self.string_budget);
+                result = try scalar.concatenate(self.allocator, operands[0 .. count + 1], &self.string_budget);
                 index = start;
             } else result = (try self.binaryMetamethod("__concat", left, result)) orelse return self.typeFailure("attempt to concatenate a {s} value", .{diagnosticType(self.env, if (isConcatPrimitive(left)) result else left)});
         }
@@ -2521,7 +2116,7 @@ const Execution = struct {
 
     fn bitwiseOperand(self: *Execution, frame: *Frame, pc: usize, register: usize) !i64 {
         const value = try readRegister(frame.registers.items, register);
-        return bitwiseInteger(value) catch |err| {
+        return scalar.bitwiseInteger(value) catch |err| {
             if (err == error.BitwiseTypeError) return self.typeFailure("attempt to perform bitwise operation on a {s} value", .{diagnosticType(self.env, value)});
             if (err != error.NotInteger) return err;
             const proto = frame.function.prototype;
@@ -2545,7 +2140,7 @@ const Execution = struct {
         try transferRegisters(heap, self.transfer, frame.registers.items, a + 1, count);
         // A CALL establishes the stack top. Registers left by prior expressions
         // above its argument window no longer keep weak keys or values alive.
-        if (field(frame.function.prototype.code[pc], 0, 7) != opcode_tfor_call)
+        if (field(frame.function.prototype.code[pc], 0, 7) != opcodes.tfor_call)
             @memset(frame.registers.items[site.argument_end..], null);
         var prefixes: usize = 0;
         var handlers: [128]?Constant = undefined;
@@ -2622,11 +2217,11 @@ const Execution = struct {
             // loader only opens and compiles it before the second CALL.
             const Dispatcher = struct {
                 const code = [_]u32{
-                    opcode_move | (1 << 7),
-                    opcode_load_k,
-                    opcode_call | (2 << 16) | (2 << 24),
-                    opcode_call | (1 << 16),
-                    opcode_return,
+                    opcodes.move | (1 << 7),
+                    opcodes.load_k,
+                    opcodes.call | (2 << 16) | (2 << 24),
+                    opcodes.call | (1 << 16),
+                    opcodes.@"return",
                 };
                 const constants = [_]Constant{.{ .native = Base.doFileLoader }};
                 const prototype: Prototype = .{
@@ -3096,501 +2691,12 @@ fn transferRegisters(heap: std.mem.Allocator, buffer: *std.ArrayList(Constant), 
     for (0..count) |index| buffer.appendAssumeCapacity(try readRegister(registers, base + index));
 }
 
-fn validateTree(allocator: std.mem.Allocator, proto: Prototype, depth: usize) !void {
-    if (depth > 200 or proto.child_count != proto.children.len or proto.upvalue_count != proto.upvalues.len)
-        return error.InvalidPrototype;
-    try validateInstructions(allocator, proto);
-    for (proto.children) |child| {
-        for (child.upvalues) |descriptor| {
-            const limit = if (descriptor.in_stack) proto.max_stack else proto.upvalue_count;
-            if (descriptor.index >= limit) return error.InvalidUpvalue;
-        }
-        try validateTree(allocator, child, depth + 1);
-    }
-}
-
-fn validateInstructions(allocator: std.mem.Allocator, proto: Prototype) !void {
-    if (proto.max_stack == 0 or proto.max_stack > 255 or proto.parameter_count > proto.max_stack or
-        proto.upvalue_count > 255 or proto.code.len == 0 or proto.code.len > max_items)
-        return error.InvalidPrototype;
-    const starts = try allocator.alloc(bool, proto.code.len);
-    defer allocator.free(starts);
-    @memset(starts, false);
-    const has_vararg_metadata = (proto.flags & 0x03) != 0;
-    const has_hidden_varargs = (proto.flags & 0x01) != 0;
-    if (proto.flags & 3 == 3 or (proto.flags & 2 != 0 and proto.parameter_count >= proto.max_stack))
-        return error.InvalidPrototype;
-    if (has_vararg_metadata and
-        field(proto.code[0], 0, 7) != opcode_vararg_prep)
-        return error.MissingVarargPrep;
-    var pc: usize = 0;
-    while (pc < proto.code.len) : (pc += 1) {
-        starts[pc] = true;
-        const word = proto.code[pc];
-        const op = field(word, 0, 7);
-        const a: usize = field(word, 7, 8);
-        const b: usize = field(word, 16, 8);
-        const c: usize = field(word, 24, 8);
-        const k = field(word, 15, 1) != 0;
-        switch (op) {
-            opcode_load_i, opcode_load_f, opcode_load_k, opcode_load_kx, opcode_load_false, opcode_load_true, opcode_false_skip => {
-                if (a >= proto.max_stack) return error.InvalidRegister;
-                if (op == opcode_load_k) {
-                    const bx = word >> 15;
-                    if (bx >= proto.constants.len) return error.InvalidConstant;
-                }
-                if (op == opcode_load_kx) {
-                    if (pc + 1 >= proto.code.len or field(proto.code[pc + 1], 0, 7) != opcode_extra_arg)
-                        return error.InvalidExtraArg;
-                    if (proto.code[pc + 1] >> 7 >= proto.constants.len)
-                        return error.InvalidConstant;
-                    pc += 1;
-                }
-            },
-            opcode_load_nil => {
-                if (a + b >= proto.max_stack) return error.InvalidRegister;
-            },
-            opcode_move, opcode_unm, opcode_bnot, opcode_not, opcode_len, opcode_test_set => {
-                if (a >= proto.max_stack or b >= proto.max_stack) return error.InvalidRegister;
-            },
-            opcode_concat => {
-                if (b == 0 or a + b > proto.max_stack) return error.InvalidRegister;
-            },
-            opcode_get_upvalue, opcode_set_upvalue => {
-                if (a >= proto.max_stack) return error.InvalidRegister;
-                if (b >= proto.upvalue_count) return error.InvalidUpvalue;
-            },
-            opcode_closure => {
-                if (a >= proto.max_stack) return error.InvalidRegister;
-                if (word >> 15 >= proto.children.len) return error.InvalidPrototype;
-            },
-            opcode_close, opcode_tbc => {
-                if (a > proto.max_stack) return error.InvalidRegister;
-            },
-            opcode_vararg => {
-                if (k) {
-                    if (proto.flags & 2 == 0 or b >= proto.max_stack) return error.InvalidVarargPrep;
-                } else if (proto.flags & 1 == 0) return error.InvalidVarargPrep;
-                if (a >= proto.max_stack or (c != 0 and a + c - 1 > proto.max_stack)) return error.InvalidRegister;
-            },
-            opcode_get_vararg => {
-                if (!has_hidden_varargs or k or b != proto.parameter_count) return error.InvalidVarargPrep;
-                if (a >= proto.max_stack or c >= proto.max_stack) return error.InvalidRegister;
-            },
-            opcode_err_nnil => {
-                if (a >= proto.max_stack) return error.InvalidRegister;
-                if (word >> 15 > proto.constants.len) return error.InvalidConstant;
-            },
-            opcode_call, opcode_tail_call => {
-                if (a >= proto.max_stack or (b != 0 and a + b > proto.max_stack)) return error.InvalidRegister;
-                if (op == opcode_call) {
-                    if (c != 0 and a + c - 1 > proto.max_stack) return error.InvalidRegister;
-                } else {
-                    const expected_c: usize = if (has_hidden_varargs) proto.parameter_count + 1 else 0;
-                    if (c != expected_c) return error.InvalidReturnFlags;
-                }
-            },
-            opcode_new_table => {
-                if (a >= proto.max_stack) return error.InvalidRegister;
-                if (pc + 1 >= proto.code.len or field(proto.code[pc + 1], 0, 7) != opcode_extra_arg)
-                    return error.InvalidExtraArg;
-                if (!k and proto.code[pc + 1] >> 7 != 0) return error.InvalidExtraArg;
-                pc += 1;
-            },
-            opcode_get_table, opcode_get_i, opcode_get_field, opcode_self => {
-                if (a >= proto.max_stack or b >= proto.max_stack or
-                    (op == opcode_self and a + 1 >= proto.max_stack))
-                    return error.InvalidRegister;
-                if (op == opcode_get_table and c >= proto.max_stack) return error.InvalidRegister;
-                if (op == opcode_get_field or op == opcode_self) {
-                    if (c >= proto.constants.len or proto.constants[c] != .string) return error.InvalidConstant;
-                }
-            },
-            opcode_set_table, opcode_set_i, opcode_set_field => {
-                if (a >= proto.max_stack or (op == opcode_set_table and b >= proto.max_stack))
-                    return error.InvalidRegister;
-                if (op == opcode_set_field and
-                    (b >= proto.constants.len or proto.constants[b] != .string))
-                    return error.InvalidConstant;
-                if (k) {
-                    if (c >= proto.constants.len) return error.InvalidConstant;
-                } else if (c >= proto.max_stack) return error.InvalidRegister;
-            },
-            opcode_set_list => {
-                const count = field(word, 16, 6);
-                if (a + count >= proto.max_stack) return error.InvalidRegister;
-                if (k) {
-                    if (pc + 1 >= proto.code.len or field(proto.code[pc + 1], 0, 7) != opcode_extra_arg)
-                        return error.InvalidExtraArg;
-                    pc += 1;
-                }
-            },
-            opcode_get_tab_up => {
-                if (a >= proto.max_stack) return error.InvalidRegister;
-                if (b >= proto.upvalue_count) return error.InvalidUpvalue;
-                if (c >= proto.constants.len or proto.constants[c] != .string) return error.InvalidGlobalName;
-            },
-            opcode_set_tab_up => {
-                if (a >= proto.upvalue_count) return error.InvalidUpvalue;
-                if (b >= proto.constants.len or proto.constants[b] != .string) return error.InvalidGlobalName;
-                if (k) {
-                    if (c >= proto.constants.len) return error.InvalidConstant;
-                } else if (c >= proto.max_stack) return error.InvalidRegister;
-            },
-            opcode_jmp => {},
-            opcode_eq...opcode_ge_i, opcode_test => {
-                if (a >= proto.max_stack) return error.InvalidRegister;
-                if (op <= opcode_le and b >= proto.max_stack) return error.InvalidRegister;
-                if (op == opcode_eq_k and b >= proto.constants.len) return error.InvalidConstant;
-            },
-            opcode_for_prep, opcode_for_loop => {
-                if (a + 2 >= proto.max_stack) return error.InvalidRegister;
-            },
-            opcode_tfor_prep, opcode_tfor_loop => {
-                if (a + 3 >= proto.max_stack) return error.InvalidRegister;
-            },
-            opcode_tfor_call => {
-                if (c == 0 or a + 3 + c > proto.max_stack) return error.InvalidRegister;
-            },
-            opcode_vararg_prep => {
-                if (pc != 0 or proto.flags & 0x03 == 0 or a != 0 or
-                    b != 0 or c != 0 or k)
-                    return error.InvalidVarargPrep;
-            },
-            opcode_return0 => {
-                if (b != 1 or c != 0 or k or has_hidden_varargs)
-                    return error.UnsupportedReturnClose;
-            },
-            opcode_return1 => {
-                if (b != 2 or c != 0 or k or has_hidden_varargs)
-                    return error.UnsupportedReturnClose;
-                if (a >= proto.max_stack) return error.InvalidRegister;
-            },
-            opcode_add_i, opcode_shl_i, opcode_shr_i => {
-                if (a >= proto.max_stack or b >= proto.max_stack) return error.InvalidRegister;
-                try validateCompanion(proto, pc, opcode_mm_bin_i);
-                pc += 1;
-            },
-            opcode_add_k...opcode_bxor_k, opcode_add...opcode_shr => {
-                if (a >= proto.max_stack or b >= proto.max_stack)
-                    return error.InvalidRegister;
-                const constant_rhs = op >= opcode_add_k and op <= opcode_bxor_k;
-                if (constant_rhs) {
-                    if (c >= proto.constants.len) return error.InvalidConstant;
-                    if (proto.constants[c] != .integer and proto.constants[c] != .number)
-                        return error.UnsupportedConstant;
-                } else {
-                    if (c >= proto.max_stack) return error.InvalidRegister;
-                }
-                try validateCompanion(
-                    proto,
-                    pc,
-                    if (constant_rhs) opcode_mm_bin_k else opcode_mm_bin,
-                );
-                pc += 1;
-            },
-            opcode_return => {
-                const count = field(word, 16, 8);
-                const expected_c: usize = if (proto.flags & 0x01 != 0)
-                    proto.parameter_count + 1
-                else
-                    0;
-                if (c != expected_c)
-                    return error.InvalidReturnFlags;
-                if (count > 1) {
-                    if (a + count - 1 > proto.max_stack) return error.InvalidRegister;
-                } else if (count == 0) {
-                    if (a >= proto.max_stack) return error.InvalidRegister;
-                } else if (a > proto.max_stack) {
-                    return error.InvalidRegister;
-                }
-            },
-            else => {
-                if (@import("builtin").is_test)
-                    std.debug.print("Unsupported bytecode opcode {d} at PC {d} (parameters={d})\n", .{ op, pc, proto.parameter_count });
-                return error.UnsupportedOpcode;
-            },
-        }
-    }
-    // No branch may land in an EXTRAARG or arithmetic companion word. Check all
-    // instructions, including unreachable ones, before executing any side effect.
-    for (proto.code, 0..) |word, index| {
-        if (!starts[index]) continue;
-        const op = field(word, 0, 7);
-        const destination: ?usize = switch (op) {
-            opcode_jmp => try jumpTarget(index, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len),
-            opcode_false_skip => try jumpTarget(index, 1, proto.code.len),
-            opcode_for_loop => try jumpTarget(index, -@as(i64, @intCast(word >> 15)), proto.code.len),
-            opcode_for_prep => try jumpTarget(index, @as(i64, @intCast(word >> 15)) + 1, proto.code.len),
-            opcode_tfor_loop => try jumpTarget(index, -@as(i64, @intCast(word >> 15)), proto.code.len),
-            opcode_tfor_prep => try jumpTarget(index, @as(i64, @intCast(word >> 15)), proto.code.len),
-            else => null,
-        };
-        if (destination) |target| {
-            if (!starts[target] or (has_vararg_metadata and target == 0)) return error.InvalidJumpTarget;
-        }
-        if (op >= opcode_eq and op <= opcode_test_set) {
-            if (index + 2 >= proto.code.len or !starts[index + 1] or !starts[index + 2] or
-                field(proto.code[index + 1], 0, 7) != opcode_jmp)
-                return error.InvalidConditionalJump;
-        }
-        if (op == opcode_for_prep) {
-            const loop_pc = (destination orelse unreachable) - 1;
-            if (!starts[loop_pc] or field(proto.code[loop_pc], 0, 7) != opcode_for_loop or
-                field(proto.code[loop_pc], 7, 8) != field(word, 7, 8) or
-                try jumpTarget(loop_pc, -@as(i64, @intCast(proto.code[loop_pc] >> 15)), proto.code.len) != index + 1)
-                return error.InvalidForState;
-        }
-        if (op == opcode_tfor_call) {
-            if (index + 1 >= proto.code.len or !starts[index + 1] or
-                field(proto.code[index + 1], 0, 7) != opcode_tfor_loop or
-                field(proto.code[index + 1], 7, 8) != field(word, 7, 8))
-                return error.InvalidForState;
-        }
-        if (op == opcode_tfor_prep) {
-            const call_pc = destination.?;
-            if (field(proto.code[call_pc], 0, 7) != opcode_tfor_call or
-                field(proto.code[call_pc], 7, 8) != field(word, 7, 8))
-                return error.InvalidForState;
-        }
-    }
-}
-
-pub fn resolveCallName(proto: Prototype, pc: usize, register: usize) CallName {
-    if (field(proto.code[pc], 0, 7) == opcode_tfor_call)
-        return .{ .name = "for iterator", .what = "for iterator" };
-    return registerName(proto, pc, register, 0);
-}
-
-fn registerName(proto: Prototype, pc: usize, register: usize, depth: usize) CallName {
-    if (depth > 64) return .{};
-    var slot: usize = 0;
-    for (proto.local_variables) |local| {
-        if (local.start_pc <= pc and pc < local.end_pc) {
-            if ((local.register orelse slot) == register) return .{ .name = local.name, .what = "local" };
-            slot += 1;
-        }
-    }
-    // Like Lua's symbolic name lookup, ignore writes that a forward branch can
-    // skip. This is diagnostic analysis, not a second execution engine.
-    var last: ?usize = null;
-    var branch_end: usize = 0;
-    for (proto.code[0..pc], 0..) |word, index| {
-        const op = field(word, 0, 7);
-        const a = field(word, 7, 8);
-        const b = field(word, 16, 8);
-        const c = field(word, 24, 8);
-        if (op == opcode_jmp) {
-            const target = jumpTarget(index, @as(i64, @intCast(word >> 7)) - 0xffffff, proto.code.len) catch continue;
-            if (target <= pc) branch_end = @max(branch_end, target);
-        }
-        const writes = switch (op) {
-            opcode_load_nil => register >= a and register <= a + b,
-            opcode_call, opcode_tail_call => register >= a,
-            opcode_tfor_call => register >= a + 2,
-            opcode_vararg => register >= a and (c == 0 or register < a + c - 1),
-            opcode_self => register == a or register == a + 1,
-            opcode_for_prep, opcode_for_loop => register >= a and register <= a + 2,
-            opcode_move...opcode_load_true,
-            opcode_get_upvalue,
-            opcode_get_tab_up...opcode_get_field,
-            opcode_new_table,
-            opcode_add_i...opcode_shr,
-            opcode_unm...opcode_concat,
-            opcode_test_set,
-            opcode_closure,
-            opcode_get_vararg,
-            => register == a,
-            else => false,
-        };
-        if (writes) last = if (index < branch_end) null else index;
-    }
-    const index = last orelse return .{};
-    const word = proto.code[index];
-    const op = field(word, 0, 7);
-    const b = field(word, 16, 8);
-    const c = field(word, 24, 8);
-    switch (op) {
-        // The PC strictly decreases, so higher-to-lower moves from the native
-        // allocator are safe to follow as well as Lua's usual direction.
-        opcode_move => return registerName(proto, index, b, depth + 1),
-        opcode_get_upvalue => return .{
-            .name = if (b < proto.upvalue_names.len) proto.upvalue_names[b] orelse "?" else "?",
-            .what = "upvalue",
-        },
-        opcode_load_k, opcode_load_kx => {
-            const k = if (op == opcode_load_k) word >> 15 else proto.code[index + 1] >> 7;
-            return if (proto.constants[k] == .string) .{ .name = proto.constants[k].string, .what = "constant" } else .{};
-        },
-        opcode_get_i => return .{ .name = "integer index", .what = "field" },
-        opcode_self => return .{ .name = proto.constants[c].string, .what = "method" },
-        opcode_get_tab_up, opcode_get_field, opcode_get_table, opcode_get_vararg => {
-            const receiver: CallName = if (op == opcode_get_tab_up) .{
-                .name = if (b < proto.upvalue_names.len) proto.upvalue_names[b] else null,
-                .what = "upvalue",
-            } else registerName(proto, index, b, depth + 1);
-            const global = receiver.name != null and std.mem.eql(u8, receiver.name.?, "_ENV") and
-                (std.mem.eql(u8, receiver.what, "local") or std.mem.eql(u8, receiver.what, "upvalue"));
-            const key = if (op == opcode_get_table or op == opcode_get_vararg) blk: {
-                const resolved = registerName(proto, index, c, depth + 1);
-                break :blk if (std.mem.eql(u8, resolved.what, "constant")) resolved.name orelse "?" else "?";
-            } else proto.constants[c].string;
-            return .{ .name = key, .what = if (global) "global" else "field" };
-        },
-        else => return .{},
-    }
-}
-
 fn readRegister(registers: []const ?Constant, index: usize) !Constant {
     return registers[index] orelse error.UninitializedRegister;
 }
 
 fn requireTable(value: Constant) !*Table {
     return if (value == .table) value.table else error.TableTypeError;
-}
-
-fn bitwiseInteger(value: Constant) !i64 {
-    return switch (value) {
-        .integer => |n| n,
-        .number => |n| try @import("../shared/base_operations.zig").integerFromFloat(n),
-        else => error.BitwiseTypeError,
-    };
-}
-
-fn bitwise(op: u32, left: i64, right: i64) i64 {
-    return switch (op) {
-        opcode_band, opcode_band_k => left & right,
-        opcode_bor, opcode_bor_k => left | right,
-        opcode_bxor, opcode_bxor_k => left ^ right,
-        opcode_shl, opcode_shr => blk: {
-            // Reverse negative counts; never negate MININT. Right shifts are logical.
-            if (right <= -64 or right >= 64) break :blk 0;
-            const amount: u6 = @intCast(@abs(right));
-            const bits: u64 = @bitCast(left);
-            break :blk @bitCast(if ((op == opcode_shl) != (right < 0)) bits << amount else bits >> amount);
-        },
-        else => unreachable,
-    };
-}
-
-/// Default spelling shared by printing and numeric concatenation. Metamethod
-/// dispatch belongs to the VM, not this representation-only conversion.
-pub fn valueText(buffer: []u8, value: Constant) ![]const u8 {
-    return switch (value) {
-        .nil => "nil",
-        .boolean => |v| if (v) "true" else "false",
-        .string => |s| s,
-        .integer => |n| std.fmt.bufPrint(buffer, "{d}", .{n}),
-        .number => |n| @import("../shared/base_operations.zig").floatText(buffer, n),
-        .table => |p| std.fmt.bufPrint(buffer, "table: 0x{x}", .{@intFromPtr(p)}),
-        .function => |p| std.fmt.bufPrint(buffer, "function: 0x{x}", .{@intFromPtr(p)}),
-        .native => |p| std.fmt.bufPrint(buffer, "function: 0x{x}", .{@intFromPtr(p)}),
-        .thread => |p| std.fmt.bufPrint(buffer, "thread: 0x{x}", .{@intFromPtr(p)}),
-        .userdata => |p| std.fmt.bufPrint(buffer, "file: 0x{x}", .{@intFromPtr(p)}),
-        .light_userdata => |p| std.fmt.bufPrint(buffer, "userdata: 0x{x}", .{p}),
-    };
-}
-
-fn concatenate(allocator: std.mem.Allocator, registers: []const ?Constant, budget: *usize) !Constant {
-    if (registers.len == 1) return registers[0] orelse error.UninitializedRegister;
-    var buffers: [255][64]u8 = undefined;
-    var strings: [255][]const u8 = undefined;
-    var total: usize = 0;
-    for (registers, 0..) |slot, index| {
-        const value = slot orelse return error.UninitializedRegister;
-        const bytes = switch (value) {
-            .string, .integer, .number => try valueText(&buffers[index], value),
-            else => return error.ConcatTypeError,
-        };
-        if (bytes.len > budget.* - total) return error.ExecutionMemoryLimit;
-        total += bytes.len;
-        strings[index] = bytes;
-    }
-    const joined = try allocator.alloc(u8, total);
-    budget.* -= total;
-    var offset: usize = 0;
-    for (strings[0..registers.len]) |bytes| {
-        @memcpy(joined[offset..][0..bytes.len], bytes);
-        offset += bytes.len;
-    }
-    return .{ .string = joined };
-}
-
-pub fn truthy(value: Constant) bool {
-    return switch (value) {
-        .nil => false,
-        .boolean => |b| b,
-        else => true,
-    };
-}
-
-fn jumpTarget(pc: usize, displacement: i64, length: usize) !usize {
-    const target = @as(i64, @intCast(pc)) + 1 + displacement;
-    if (target < 0 or target >= length) return error.InvalidJumpTarget;
-    return @intCast(target);
-}
-
-fn integerFloatOrder(integer: i64, number: f64) ?std.math.Order {
-    if (std.math.isNan(number)) return null;
-    if (number >= 0x1p63) return .lt;
-    if (number < -0x1p63) return .gt;
-    const truncated: i64 = @intFromFloat(number);
-    const order = std.math.order(integer, truncated);
-    if (order != .eq) return order;
-    return if (number > @trunc(number)) .lt else if (number < @trunc(number)) .gt else .eq;
-}
-
-pub fn numericOrder(left: Constant, right: Constant) !?std.math.Order {
-    if ((left != .integer and left != .number) or (right != .integer and right != .number))
-        return error.ComparisonTypeError;
-    if (left == .integer and right == .integer) return std.math.order(left.integer, right.integer);
-    if (left == .integer and right == .number) return integerFloatOrder(left.integer, right.number);
-    if (left == .number and right == .integer) {
-        const order = integerFloatOrder(right.integer, left.number) orelse return null;
-        return switch (order) {
-            .lt => .gt,
-            .eq => .eq,
-            .gt => .lt,
-        };
-    }
-    const l = try numericFloat(left);
-    const r = try numericFloat(right);
-    if (std.math.isNan(l) or std.math.isNan(r)) return null;
-    return std.math.order(l, r);
-}
-
-fn comparison(op: u32, left: Constant, right: Constant) !bool {
-    const is_equal = op == opcode_eq or op == opcode_eq_i or op == opcode_eq_k;
-    if (is_equal) {
-        if ((left == .integer or left == .number) and (right == .integer or right == .number))
-            return (try numericOrder(left, right)) == .eq;
-        if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
-        return switch (left) {
-            .nil => true,
-            .boolean => |b| b == right.boolean,
-            .string => |s| std.mem.eql(u8, s, right.string),
-            .table => |t| t == right.table,
-            .function => |f| f == right.function,
-            .userdata => |p| p == right.userdata,
-            .native => |f| f == right.native,
-            .thread => |thread| thread == right.thread,
-            .light_userdata => |p| p == right.light_userdata,
-            else => false,
-        };
-    }
-    // Byte ordering matches the default C locale; locale-aware string collation
-    // and metamethod comparison are not part of this scalar VM slice.
-    const order = if (left == .string and right == .string)
-        std.mem.order(u8, left.string, right.string)
-    else
-        (try numericOrder(left, right)) orelse return false;
-    return switch (op) {
-        opcode_lt, opcode_lt_i => order == .lt,
-        opcode_le, opcode_le_i => order != .gt,
-        opcode_gt_i => order == .gt,
-        opcode_ge_i => order != .lt,
-        else => unreachable,
-    };
 }
 
 // Lua 5.5 forprep/forloop use three slots: count-or-limit, step, and index.
@@ -3603,7 +2709,7 @@ fn forPrep(execution: *Execution, registers: []?Constant, a: usize) !bool {
         const increment = step.integer;
         if (increment == 0) return error.ForStepZero;
         const end: i64 = if (limit == .integer) limit.integer else blk: {
-            const n = numericFloat(limit) catch return execution.typeFailure("bad 'for' limit (number expected, got {s})", .{diagnosticType(execution.env, limit)});
+            const n = scalar.numericFloat(limit) catch return execution.typeFailure("bad 'for' limit (number expected, got {s})", .{diagnosticType(execution.env, limit)});
             const rounded = if (increment > 0) @floor(n) else @ceil(n);
             if (rounded >= -0x1p63 and rounded < 0x1p63) break :blk @intFromFloat(rounded);
             if (n > 0) {
@@ -3623,9 +2729,9 @@ fn forPrep(execution: *Execution, registers: []?Constant, a: usize) !bool {
         registers[a + 1] = step;
         registers[a + 2] = initial;
     } else {
-        const start = numericFloat(initial) catch return execution.typeFailure("bad 'for' initial value (number expected, got {s})", .{diagnosticType(execution.env, initial)});
-        const end = numericFloat(limit) catch return execution.typeFailure("bad 'for' limit (number expected, got {s})", .{diagnosticType(execution.env, limit)});
-        const increment = numericFloat(step) catch return execution.typeFailure("bad 'for' step (number expected, got {s})", .{diagnosticType(execution.env, step)});
+        const start = scalar.numericFloat(initial) catch return execution.typeFailure("bad 'for' initial value (number expected, got {s})", .{diagnosticType(execution.env, initial)});
+        const end = scalar.numericFloat(limit) catch return execution.typeFailure("bad 'for' limit (number expected, got {s})", .{diagnosticType(execution.env, limit)});
+        const increment = scalar.numericFloat(step) catch return execution.typeFailure("bad 'for' step (number expected, got {s})", .{diagnosticType(execution.env, step)});
         if (increment == 0) return error.ForStepZero;
         if (if (increment > 0) end < start else start < end) return true;
         registers[a] = .{ .number = end };
@@ -3656,2034 +2762,13 @@ fn forLoop(registers: []?Constant, a: usize) !bool {
     return false;
 }
 
-fn validateCompanion(proto: Prototype, pc: usize, expected_opcode: u32) !void {
-    if (pc + 1 >= proto.code.len) return error.MissingArithmeticCompanion;
-    const previous = proto.code[pc];
-    const word = proto.code[pc + 1];
-    const op = field(word, 0, 7);
-    if (op != expected_opcode) return error.InvalidArithmeticCompanion;
-    const a = field(word, 7, 8);
-    const b = field(word, 16, 8);
-    if (a >= proto.max_stack) return error.InvalidRegister;
-    if (op == opcode_mm_bin) {
-        if (b >= proto.max_stack) return error.InvalidRegister;
-        if (a != field(previous, 16, 8) or b != field(previous, 24, 8))
-            return error.InvalidArithmeticCompanion;
-        if (field(word, 15, 1) != 0)
-            return error.InvalidArithmeticCompanion;
-        if (field(word, 24, 8) != metamethodEvent(field(previous, 0, 7)))
-            return error.InvalidArithmeticCompanion;
-    } else if (op == opcode_mm_bin_i) {
-        if (a != field(previous, 16, 8))
-            return error.InvalidArithmeticCompanion;
-        const event = field(word, 24, 8);
-        const signed_immediate = @as(i32, @intCast(field(previous, 24, 8))) - 127;
-        const companion_immediate = @as(i32, @intCast(b)) - 127;
-        const flipped = field(word, 15, 1) != 0;
-        switch (field(previous, 0, 7)) {
-            opcode_add_i => {
-                if (event != 6 and event != 7) return error.InvalidArithmeticCompanion;
-                const expected_immediate = if (event == 6) signed_immediate else -signed_immediate;
-                if (companion_immediate != expected_immediate or (event == 7 and flipped))
-                    return error.InvalidArithmeticCompanion;
-            },
-            opcode_shl_i => {
-                if (event != 16 or !flipped or companion_immediate != signed_immediate)
-                    return error.InvalidArithmeticCompanion;
-            },
-            opcode_shr_i => {
-                if (flipped or (event != 16 and event != 17))
-                    return error.InvalidArithmeticCompanion;
-                const expected_immediate = if (event == 17) signed_immediate else -signed_immediate;
-                if (companion_immediate != expected_immediate) return error.InvalidArithmeticCompanion;
-            },
-            else => return error.InvalidArithmeticCompanion,
-        }
-    } else if (op == opcode_mm_bin_k and b >= proto.constants.len) {
-        return error.InvalidConstant;
-    } else if (op == opcode_mm_bin_k) {
-        const flipped = field(word, 15, 1) != 0;
-        const event = field(word, 24, 8);
-        if (a != field(previous, 16, 8) or b != field(previous, 24, 8))
-            return error.InvalidArithmeticCompanion;
-        if (event != metamethodEvent(field(previous, 0, 7)) or
-            (flipped and event != 6 and event != 8 and event != 13 and event != 14 and event != 15))
-            return error.InvalidArithmeticCompanion;
-    }
-}
-
-fn metamethodEvent(op: u32) u32 {
-    return switch (op) {
-        opcode_add, opcode_add_k, opcode_add_i => 6,
-        opcode_sub, opcode_sub_k => 7,
-        opcode_mul, opcode_mul_k => 8,
-        opcode_mod, opcode_mod_k => 9,
-        opcode_pow, opcode_pow_k => 10,
-        opcode_div, opcode_div_k => 11,
-        opcode_idiv, opcode_idiv_k => 12,
-        opcode_band, opcode_band_k => 13,
-        opcode_bor, opcode_bor_k => 14,
-        opcode_bxor, opcode_bxor_k => 15,
-        opcode_shl => 16,
-        opcode_shr => 17,
-        else => 0xffffffff,
-    };
-}
-
-/// Only numeric loads/arithmetic pass validation in this execution slice.
-fn arithmeticNumber(value: Constant) !Constant {
-    return switch (value) {
-        .integer, .number => value,
-        .string => |text| switch (@import("../shared/base_operations.zig").parseNumber(text) catch return error.ArithmeticTypeError) {
-            .integer => |n| .{ .integer = n },
-            .number => |n| .{ .number = n },
-        },
-        else => error.ArithmeticTypeError,
-    };
-}
-
-fn numericFloat(value: Constant) !f64 {
-    return switch (value) {
-        .integer => |integer| @floatFromInt(integer),
-        .number => |number| number,
-        .string => |s| switch (try @import("../shared/base_operations.zig").parseNumber(s)) {
-            .integer => |n| @floatFromInt(n),
-            .number => |n| n,
-        },
-        else => error.ArithmeticTypeError,
-    };
-}
-
-fn floatArithmetic(op: u32, left: f64, right: f64) f64 {
-    return switch (op) {
-        opcode_add, opcode_add_k => left + right,
-        opcode_sub, opcode_sub_k => left - right,
-        opcode_mul, opcode_mul_k => left * right,
-        opcode_mod, opcode_mod_k => luaFloatMod(left, right),
-        opcode_pow, opcode_pow_k => pow(left, right),
-        opcode_div, opcode_div_k => left / right,
-        opcode_idiv, opcode_idiv_k => @floor(left / right),
-        else => unreachable,
-    };
-}
-
-fn integerArithmetic(op: u32, left: i64, right: i64) !i64 {
-    switch (op) {
-        opcode_add, opcode_add_k => {
-            return left +% right;
-        },
-        opcode_sub, opcode_sub_k => {
-            return left -% right;
-        },
-        opcode_mul, opcode_mul_k => {
-            return left *% right;
-        },
-        opcode_mod, opcode_mod_k => {
-            if (right == 0) return error.IntegerModuloByZero;
-            if (right == -1) return 0; // Includes minInt % -1 without overflow.
-            return @mod(left, right);
-        },
-        opcode_idiv, opcode_idiv_k => {
-            if (right == 0) return error.IntegerDivisionByZero;
-            if (left == std.math.minInt(i64) and right == -1) return std.math.minInt(i64);
-            return @divFloor(left, right);
-        },
-        else => unreachable,
-    }
-}
-
-fn luaFloatMod(left: f64, right: f64) f64 {
-    const remainder = @rem(left, right);
-    if (remainder == 0 or !std.math.isFinite(remainder))
-        return remainder;
-    return if ((remainder < 0) != (right < 0)) remainder + right else remainder;
-}
-
-fn testPrototype(code: []const u32, constants: []const Constant, stack: usize) Prototype {
-    return .{
-        .code = @constCast(code),
-        .constants = @constCast(constants),
-        .max_stack = stack,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-}
-
-test "skipped register definitions cannot initialize later reads" {
-    const code = [_]u32{
-        opcode_false_skip,
-        opcode_load_i | (@as(u32, 1) << 7) | (@as(u32, 0x10029) << 15),
-        opcode_return1 | (@as(u32, 1) << 7) | (@as(u32, 2) << 16),
-    };
-    try std.testing.expectError(error.UninitializedRegister, execute(std.testing.allocator, testPrototype(&code, &.{}, 2)));
-    const branch = [_]u32{
-        opcode_jmp | (@as(u32, 0x1000000) << 7), // skip R0 definition
-        opcode_load_i | (@as(u32, 0x10029) << 15),
-        opcode_return1 | (@as(u32, 2) << 16),
-    };
-    try std.testing.expectError(error.UninitializedRegister, execute(std.testing.allocator, testPrototype(&branch, &.{}, 1)));
-}
-
-test "LOADKX pairs EXTRAARG and rejects jumps into data words" {
-    const code = [_]u32{ opcode_load_kx, opcode_extra_arg, opcode_return1 | (@as(u32, 2) << 16) };
-    const constants = [_]Constant{.{ .string = "bytes\x00\xff" }};
-    const result = try execute(std.testing.allocator, testPrototype(&code, &constants, 1));
-    defer std.testing.allocator.free(result.?.string);
-    try std.testing.expectEqualDeep(@as(?Constant, constants[0]), result);
-    const jump = [_]u32{
-        opcode_jmp | (@as(u32, 0x1000000) << 7), // target extra word at PC 2
-        opcode_load_kx,
-        opcode_extra_arg,
-        opcode_return1 | (@as(u32, 2) << 16),
-    };
-    try std.testing.expectError(error.InvalidJumpTarget, execute(std.testing.allocator, testPrototype(&jump, &constants, 1)));
-    try std.testing.expectError(error.InvalidExtraArg, execute(std.testing.allocator, testPrototype(code[0..1], &constants, 1)));
-    try std.testing.expectError(error.UnsupportedOpcode, execute(std.testing.allocator, testPrototype(code[1..], &constants, 1)));
-}
-
-test "computed string results outlive private execution scratch" {
-    const code = [_]u32{
-        opcode_load_k,
-        opcode_load_k | (1 << 7) | (1 << 15),
-        opcode_concat | (2 << 16),
-        opcode_return1 | (2 << 16),
-    };
-    const constants = [_]Constant{ .{ .string = "a\x00" }, .{ .string = "\xffb" } };
-    const result = (try execute(std.testing.allocator, testPrototype(&code, &constants, 2))).?;
-    defer std.testing.allocator.free(result.string);
-    try std.testing.expectEqualStrings("a\x00\xffb", result.string);
-}
-
-test "malformed for loop cannot use unprepared registers as a counter" {
-    const code = [_]u32{
-        opcode_for_loop | (@as(u32, 1) << 15),
-        opcode_return0 | (@as(u32, 1) << 16),
-    };
-    try std.testing.expectError(error.InvalidForState, execute(std.testing.allocator, testPrototype(&code, &.{}, 3)));
-}
-
-test "backward jumps remain bounded by the instruction budget" {
-    const code = [_]u32{opcode_jmp | (@as(u32, 0xfffffe) << 7)};
-    try std.testing.expectError(error.InstructionLimitExceeded, execute(std.testing.allocator, testPrototype(&code, &.{}, 1)));
-}
-
-test "mixed comparisons preserve integer precision and NaN semantics" {
-    const max: Constant = .{ .integer = std.math.maxInt(i64) };
-    try std.testing.expect(try comparison(opcode_lt, max, .{ .number = 0x1p63 }));
-    try std.testing.expect(!try comparison(opcode_eq, max, .{ .number = 0x1p63 }));
-    try std.testing.expect(try comparison(opcode_eq, .{ .integer = std.math.minInt(i64) }, .{ .number = -0x1p63 }));
-    try std.testing.expect(!try comparison(opcode_le, max, .{ .number = std.math.nan(f64) }));
-    try std.testing.expect(try comparison(opcode_lt, .{ .integer = -2 }, .{ .number = -1.5 }));
-    try std.testing.expect(try comparison(opcode_lt, .{ .number = -1.5 }, .{ .integer = -1 }));
-}
-
-test "global strings own storage and reads survive replacing a global" {
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var budget: usize = 100;
-    try env.set("key", .{ .string = "old" });
-    const old = try env.get(arena.allocator(), "key", &budget);
-    try env.set("key", .{ .string = "new" });
-    try std.testing.expectEqualStrings("old", old.string);
-    try std.testing.expectEqualStrings("new", (try env.get(arena.allocator(), "key", &budget)).string);
-    try env.set("key", .nil);
-    try std.testing.expectEqualDeep(@as(Constant, .nil), try env.get(arena.allocator(), "key", &budget));
-}
-
-test "raw tables normalize numeric keys without stringifying their identity" {
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    const table = try env.newTable();
-    try table.set(.{ .integer = 1 }, .{ .integer = 10 });
-    try table.set(.{ .string = "1" }, .{ .integer = 20 });
-    try table.set(.{ .boolean = true }, .{ .integer = 30 });
-    try std.testing.expectEqual(@as(i64, 10), table.get(.{ .number = 1.0 }).integer);
-    try std.testing.expectEqual(@as(i64, 20), table.get(.{ .string = "1" }).integer);
-    try std.testing.expectEqual(@as(i64, 30), table.get(.{ .boolean = true }).integer);
-    try table.set(.{ .number = -0.0 }, .{ .integer = 42 });
-    try std.testing.expectEqual(@as(i64, 42), table.get(.{ .integer = 0 }).integer);
-    try table.set(.{ .integer = 9007199254740993 }, .{ .integer = 11 });
-    try table.set(.{ .number = 9007199254740992.0 }, .{ .integer = 22 });
-    try std.testing.expectEqual(@as(i64, 11), table.get(.{ .integer = 9007199254740993 }).integer);
-    try std.testing.expectEqual(@as(i64, 22), table.get(.{ .integer = 9007199254740992 }).integer);
-    try table.set(.{ .table = table }, .{ .table = table }); // Cycle freed at close.
-    try std.testing.expect(table.get(.{ .table = table }).table == table);
-    try std.testing.expectError(error.NaNTableKey, table.set(.{ .number = std.math.nan(f64) }, .nil));
-    try std.testing.expectError(error.NilTableKey, table.set(.nil, .{ .integer = 1 }));
-}
-
-test "environment heap count grows for real table allocations" {
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    _ = env.heap();
-    const before = env.tracked.bytes;
-    const table = try env.newTable();
-    try table.set(.{ .string = "key" }, .{ .string = "value" });
-    try std.testing.expect(env.tracked.bytes > before);
-    env.deinit();
-    try std.testing.expectEqual(@as(usize, 0), env.tracked.bytes);
-}
-
-test "table memory limits account for deletion and failed writes" {
-    var budget: usize = 256;
-    var table: Table = .{ .allocator = std.testing.allocator, .budget = &budget };
-    {
-        defer table.deinit();
-        try table.set(.{ .string = "key" }, .{ .string = "value" });
-        const before = budget;
-        try std.testing.expectError(error.TableMemoryLimit, table.set(.{ .string = "key" }, .{ .string = "x" ** 512 }));
-        try std.testing.expectEqual(before, budget);
-        try std.testing.expectEqualStrings("value", table.get(.{ .string = "key" }).string);
-        try table.set(.{ .string = "key" }, .nil);
-        const cursor_cost = @sizeOf(Constant) + @sizeOf(usize) + "key".len;
-        try std.testing.expectEqual(@as(usize, 256) - cursor_cost, budget);
-        try std.testing.expect((try table.next(.{ .string = "key" })) == null);
-        try table.set(.{ .string = "key" }, .{ .string = "value" });
-        try std.testing.expectEqual(before, budget);
-    }
-    try std.testing.expectEqual(@as(usize, 256), budget);
-}
-
-test "NEWTABLE requires its data word even with zero hints" {
-    const missing = [_]u32{ opcode_new_table, opcode_return0 | (@as(u32, 1) << 16) };
-    try std.testing.expectError(error.InvalidExtraArg, execute(std.testing.allocator, testPrototype(&missing, &.{}, 1)));
-}
-
-test "SELF preserves its receiver when the destination aliases it" {
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    const code = [_]u32{
-        opcode_new_table,                                               opcode_extra_arg,
-        opcode_load_i | (@as(u32, 1) << 7) | (@as(u32, 0x10029) << 15),
-        opcode_set_field | (@as(u32, 1) << 24), // R0.m = R1
-        opcode_self, // R1 = R0; R0 = R0.m
-        opcode_return1 | (@as(u32, 1) << 7) | (@as(u32, 2) << 16),
-    };
-    const constants = [_]Constant{.{ .string = "m" }};
-    const result = (try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &constants, 2), &env)).?;
-    try std.testing.expect(result.table == env.tables.items[0]);
-    try std.testing.expectEqual(@as(i64, 42), result.table.get(constants[0]).integer);
-}
-
-test "SETLIST decodes Lua 5.5 vABC and extended offsets" {
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    const code = [_]u32{
-        opcode_new_table,                                               opcode_extra_arg,
-        opcode_load_i | (@as(u32, 1) << 7) | (@as(u32, 0x10029) << 15), opcode_set_list | (@as(u32, 1) << 15) | (@as(u32, 1) << 16) | (@as(u32, 3) << 22),
-        opcode_extra_arg | (@as(u32, 1) << 7),                          opcode_load_i | (@as(u32, 1) << 7) | (@as(u32, 0xffff + 1028) << 15),
-        opcode_get_table | (@as(u32, 2) << 7) | (@as(u32, 1) << 24),    opcode_return1 | (@as(u32, 2) << 7) | (@as(u32, 2) << 16),
-    };
-    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 42 }), try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &.{}, 3), &env));
-}
-
-test "calls share open captures and close them before recycling frames" {
-    const child_code = [_]u32{
-        opcode_get_upvalue,
-        opcode_add_i | (@as(u32, 128) << 24),
-        opcode_mm_bin_i | (@as(u32, 128) << 16) | (@as(u32, 6) << 24),
-        opcode_set_upvalue,
-        opcode_return1 | (@as(u32, 2) << 16),
-    };
-    const descriptors = [_]UpvalueDescriptor{.{ .in_stack = true, .index = 0, .kind = 0 }};
-    var child = testPrototype(&child_code, &.{}, 1);
-    child.upvalues = @constCast(&descriptors);
-    child.upvalue_count = 1;
-    var children = [_]Prototype{child};
-    const code = [_]u32{
-        opcode_load_i | (@as(u32, 0x10028) << 15), // 41
-        opcode_closure | (@as(u32, 1) << 7),
-        opcode_call | (@as(u32, 1) << 7) | (@as(u32, 1) << 16) | (@as(u32, 2) << 24),
-        opcode_return1 | (@as(u32, 2) << 16), // captured R0 was updated
-    };
-    var proto = testPrototype(&code, &.{}, 2);
-    proto.children = &children;
-    proto.child_count = 1;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 42 }), try executeWithEnvironment(std.testing.allocator, proto, &env));
-    try std.testing.expect(env.cells.items[0].frame == null);
-    try std.testing.expectEqual(@as(i64, 42), env.cells.items[0].closed.integer);
-}
-
-test "capture close failure detaches the frame during error unwinding" {
-    const code = [_]u32{opcode_return0 | (@as(u32, 1) << 16)};
-    const proto = testPrototype(&code, &.{}, 1);
-    const function = Closure{ .prototype = &proto, .upvalues = &.{} };
-    var frame: Frame = .{ .function = &function };
-    defer frame.deinit(std.testing.allocator);
-    try frame.reset(std.testing.allocator, &function, &.{}, 0, null);
-    frame.registers.items[0] = .{ .string = "capture" };
-    var cell: Upvalue = .{ .frame = &frame, .index = 0 };
-    var env: Environment = .{ .allocator = std.testing.allocator, .string_budget = 0 };
-    defer env.deinit();
-    try std.testing.expectError(error.StringMemoryLimit, cell.close(&env));
-    try std.testing.expect(cell.frame == null);
-    try std.testing.expectEqualDeep(@as(Constant, .nil), try cell.get());
-}
-
-test "child capture descriptors cannot reference outside the enclosing frame" {
-    const code = [_]u32{opcode_return0 | (@as(u32, 1) << 16)};
-    const descriptors = [_]UpvalueDescriptor{.{ .in_stack = true, .index = 1, .kind = 0 }};
-    var child = testPrototype(&code, &.{}, 1);
-    child.upvalue_count = 1;
-    child.upvalues = @constCast(&descriptors);
-    var children = [_]Prototype{child};
-    var proto = testPrototype(&code, &.{}, 1);
-    proto.children = &children;
-    proto.child_count = 1;
-    try std.testing.expectError(error.InvalidUpvalue, execute(std.testing.allocator, proto));
-}
-
-test "open returns require a preceding open-result producer" {
-    const code = [_]u32{opcode_return};
-    try std.testing.expectError(error.MissingOpenResults, execute(std.testing.allocator, testPrototype(&code, &.{}, 1)));
-}
-
-test "protected unwinding releases frames and preserves copied error bytes" {
-    const fail = struct {
-        fn invoke(ctx: *NativeContext, _: []const Constant) anyerror![]const Constant {
-            try ctx.environment.setError(.{ .string = "failure\x00\xff" });
-            return error.LuaError;
-        }
-    }.invoke;
-    const child_code = [_]u32{
-        opcode_load_k,
-        opcode_call | (@as(u32, 1) << 16) | (@as(u32, 1) << 24),
-        opcode_return0 | (@as(u32, 1) << 16),
-    };
-    const child_constants = [_]Constant{.{ .native = fail }};
-    var children = [_]Prototype{testPrototype(&child_code, &child_constants, 1)};
-    const code = [_]u32{
-        opcode_load_k,
-        opcode_closure | (@as(u32, 1) << 7),
-        opcode_call | (@as(u32, 2) << 16) | (@as(u32, 3) << 24),
-        opcode_return1 | (@as(u32, 1) << 7) | (@as(u32, 2) << 16),
-    };
-    const constants = [_]Constant{.{ .native = protectedCall }};
-    var proto = testPrototype(&code, &constants, 2);
-    proto.children = &children;
-    proto.child_count = 1;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const result = (try executeWithEnvironment(arena.allocator(), proto, &env)).?;
-    try std.testing.expectEqualStrings("failure\x00\xff", result.string);
-    try std.testing.expect(env.last_error == null);
-}
-
-const TestOutput = struct {
-    bytes: std.ArrayList(u8) = .empty,
-
-    fn write(context: *anyopaque, bytes: []const u8) !void {
-        const self: *TestOutput = @ptrCast(@alignCast(context));
-        try self.bytes.appendSlice(std.testing.allocator, bytes);
-    }
-
-    fn deinit(self: *TestOutput) void {
-        self.bytes.deinit(std.testing.allocator);
-    }
-};
-
-test "bytecode extension libraries operate on Lua values" {
-    const source =
-        \\local c = require("convert")
-        \\assert(c.jsonDecode(c.jsonEncode({items={1,2,3}})).items[2] == 2)
-        \\assert(c.base64UrlEncode(c.base64Decode("-_8=")) == "-_8=")
-        \\local d = dart.string
-        \\assert(d.indexOf("🌠z", "z") == 2 and d.substring("🌠z", 0, 2) == "🌠")
-        \\assert(d.toUpperCase("straße") == "STRASSE" and d.bytes.toBytes("\255")[1] == 255)
-        \\assert(crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-        \\local key, iv = crypto.randomBytes(24), crypto.randomBytes(16)
-        \\assert(d.bytes.fromBytes(crypto.aesDecrypt(key, iv, crypto.aesEncrypt(key, iv, "abc"))) == "abc")
-        \\logging.enable("warning", "vm")
-        \\logging.info("below threshold", {category="vm"})
-        \\logging.warning("wrong category", {category="other"})
-        \\logging.warning("visible", {category="vm"})
-        \\return logging.is_enabled()
-    ;
-    var output: TestOutput = .{};
-    defer output.deinit();
-    var env: Environment = .{ .allocator = std.testing.allocator, .output = .{ .context = &output, .write = TestOutput.write } };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    try ownLiterals(&env, proto.*);
-    const value = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expect(value.boolean);
-    try std.testing.expectEqualStrings("[WARNING] [vm] visible\n", output.bytes.items);
-}
-
-test "package searchers report the actual paths for dotted modules" {
-    const source =
-        \\package.cpath = ";?/native.so"
-        \\local direct = package.searchers[3]("missing.sub")
-        \\local root = package.searchers[4]("missing.sub")
-        \\assert(direct == "no file ''\n\tno file 'missing/sub/native.so'")
-        \\assert(root == "no file ''\n\tno file 'missing/native.so'")
-        \\return select("#", package.searchers[4]("missing")) == 0
-    ;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-}
-
-test "indexing non-tables reports the receiver type on reads and writes" {
-    const source =
-        \\local read = function(x) return x.key end
-        \\local write = function(x) x.key = 1 end
-        \\local ok, message = pcall(read, false)
-        \\assert(not ok and string.find(message, "index a boolean value", 1, true))
-        \\local wrote, problem = pcall(write, 11)
-        \\return not wrote and string.find(problem, "index a number value", 1, true) ~= nil
-    ;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-}
-
-test "Lua loaders reject fixed-buffer mode before reading files" {
-    const source =
-        \\local a, b = pcall(load, "", "", "tB")
-        \\local c, d = pcall(loadfile, "/missing/lualike-file", "B")
-        \\return not a and not c and string.find(b, "invalid mode") ~= nil and string.find(d, "invalid mode") ~= nil
-    ;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-}
-
-test "file handles close at scope exit and tolerate earlier explicit close" {
-    const source =
-        \\local saved
-        \\do
-        \\  local f <close> = io.tmpfile()
-        \\  saved = f
-        \\  assert(string.find(tostring(f), "file (0x", 1, true))
-        \\end
-        \\do
-        \\  local f <close> = io.tmpfile()
-        \\  assert(f.close(f))
-        \\end
-        \\return io.type(saved) == "closed file" and tostring(saved) == "file (closed)"
-    ;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-}
-
-test "load accepts reader fragments and returns reader failures to Lua" {
-    const source =
-        \\parts = {"ret", "urn ", 42, ""}
-        \\local reader = function() collectgarbage(); return table.remove(parts, 1) end
-        \\assert(assert(load(reader))() == 42)
-        \\local chunk, message = load(function() error("reader stopped") end)
-        \\assert(chunk == nil and string.find(message, "reader stopped"))
-        \\local invalid, reason = load(function() return false end)
-        \\return invalid == nil and string.find(reason, "reader function must return a string") ~= nil
-    ;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-}
-
-test "OS date conversions validate modifiers and time fields" {
-    const source =
-        \\assert(os.date("!%Y\0%m%d", 0) == "1970\x000101")
-        \\assert(not pcall(os.date, "%Ea") and not pcall(os.date, "%"))
-        \\local ok, msg = pcall(os.time, {year=2020, month=1})
-        \\assert(not ok and string.find(msg, "field 'day' missing", 1, true))
-        \\local valid, err = pcall(os.time, {year=-2147483648, month=1, day=1})
-        \\assert(not valid and string.find(err, "field 'year' is out-of-bound", 1, true))
-        \\return os.time({year="2000", month=1, day=2}) == os.time({year=2000, month=1, day=2})
-    ;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-}
-
-test "protected errors apply handlers to native failures and preserve nil until delivery" {
-    const source =
-        \\local ok, msg = pcall(error)
-        \\assert(not ok and msg == "<no error object>")
-        \\attempts = 0
-        \\local handler = function(reason)
-        \\  attempts = attempts + 1
-        \\  if attempts == 1 then assert(reason == nil); error("second", 0) end
-        \\  return reason
-        \\end
-        \\local outer, inner, result = pcall(xpcall, error, handler)
-        \\assert(outer and not inner and result == "second" and attempts == 2)
-        \\local failed, detail = xpcall(function() error("original") end, error)
-        \\return not failed and detail == "error in error handling"
-    ;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-}
-
-fn expectCompiledTrue(source: []const u8) !void {
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-}
-
-test "tail frames expose extra arguments and enforce the Lua call chain limit" {
-    try expectCompiledTrue(
-        \\probe = function(...) return debug.getinfo(1, "t") end
-        \\local caller = function() return probe(1,nil,3) end
-        \\local info = caller()
-        \\assert(info.istailcall and info.extraargs == 3)
-        \\local a = probe
-        \\for i=1,15 do a = setmetatable({}, {__call=a}) end
-        \\assert(a().extraargs == 15)
-        \\local ok, msg = pcall(setmetatable({}, {__call=a}))
-        \\return not ok and string.find(msg, "'__call' chain too long", 1, true) ~= nil
-    );
-}
-
-test "debug source information survives nested loads and reflects stripped line tables" {
-    try expectCompiledTrue(
-        \\local maker = assert(load("return function(x)\n return x\nend", "@some/path.lua"))
-        \\local f = maker()
-        \\local b = debug.getinfo(f, "SfuL")
-        \\assert(b.func == f and b.what == "Lua" and b.nparams == 1)
-        \\assert(b.source == "@some/path.lua" and b.short_src == "some/path.lua")
-        \\assert(b.linedefined == 1 and b.lastlinedefined == 3 and b.activelines[2])
-        \\local stripped = assert(load(string.dump(f, true)))
-        \\local c = debug.getinfo(stripped, "SL")
-        \\assert(c.short_src == "?" and next(c.activelines) == nil)
-        \\return debug.getinfo(print).short_src == "[C]" and debug.getinfo(maker).what == "main"
-    );
-}
-
-test "compiled calls expose their source lines in nested functions" {
-    const source =
-        \\local f = function()
-        \\  local first = debug.getinfo(1).currentline
-        \\  return first, debug
-        \\    .getinfo
-        \\    (1).currentline
-        \\end
-        \\local first, second = f()
-        \\return first == 2 and second == 5
-    ;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-}
-
-test "file iterators retain formats and return the owned handle for closing" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input", .data = "abc" });
-    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "input", std.testing.allocator);
-    defer std.testing.allocator.free(path);
-    const source =
-        \\local iter, state, control, file = io.lines(inputPath, 1, 1)
-        \\assert(state == nil and control == nil and io.type(file) == "file")
-        \\local a, b = iter()
-        \\assert(a == "a" and b == "b")
-        \\local c, d = iter()
-        \\assert(c == "c" and d == nil and iter() == nil)
-        \\assert(io.type(file) == "closed file" and not pcall(iter))
-        \\local f <close> = io.open(inputPath, "r")
-        \\local result, message, code = f.write(f, "x")
-        \\return result == nil and type(message) == "string" and code > 0
-    ;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    try env.set("inputPath", .{ .string = path });
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-}
-
-test "dofile resumes a yielded chunk with all results and protected errors" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "yield.lua", .data = "local v = coroutine.yield(10); return v, nil, 3" });
-    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "yield.lua", std.testing.allocator);
-    defer std.testing.allocator.free(path);
-    const source =
-        \\local f = coroutine.wrap(dofile)
-        \\assert(f(chunkPath) == 10)
-        \\local r = table.pack(f(42))
-        \\assert(r.n == 3 and r[1] == 42 and r[2] == nil and r[3] == 3)
-        \\return not pcall(dofile, chunkPath .. ".missing")
-    ;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    try env.set("chunkPath", .{ .string = path });
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-}
-
-test "bytecode callback results survive collection and binary reload" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "module.lua", .data = "return 1, nil, 3, nil" });
-    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "module.lua", std.testing.allocator);
-    defer std.testing.allocator.free(path);
-    const source =
-        \\local values = table.pack(dofile(chunkPath))
-        \\assert(values.n == 4 and values[1] == 1 and values[3] == 3)
-        \\package.searchers = {function(n)
-        \\  return function(_, data) collectgarbage(); return data end, {name=n}
-        \\end}
-        \\local module, data = require("custom")
-        \\assert(module == data and data.name == "custom" and require("custom") == data)
-        \\local f = function() return function(x) return x, nil, x+1, nil end end
-        \\local check = function(f, strip)
-        \\  local copy = assert(load(string.dump(f, strip), nil, "b"))
-        \\  local r = table.pack(copy()(41))
-        \\  assert(r.n == 4 and r[1] == 41 and r[3] == 42)
-        \\end
-        \\check(f,false); check(f,true)
-        \\local obj = {}
-        \\assert(debug.traceback(obj) == obj)
-        \\local trace = debug.traceback("message")
-        \\return string.find(trace,"message\nstack traceback:",1,true) == 1
-    ;
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    try env.set("chunkPath", .{ .string = path });
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    try ownLiterals(&env, proto.*);
-    const value = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expect(value.boolean);
-}
-
-test "io.write follows output redirection and captures explicit stdout writes" {
-    const source =
-        \\local f <close> = io.tmpfile()
-        \\io.write("A", 12)
-        \\io.output(f)
-        \\io.write("in file")
-        \\io.stdout.write(io.stdout, "B\0")
-        \\f.seek(f, "set")
-        \\return f.read(f, "a") == "in file"
-    ;
-    var output: TestOutput = .{};
-    defer output.deinit();
-    var env: Environment = .{ .allocator = std.testing.allocator, .output = .{ .context = &output, .write = TestOutput.write } };
-    defer env.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try openLibraries(&env);
-    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
-    try std.testing.expectEqualStrings("A12B\x00", output.bytes.items);
-}
-
-test "native print preserves byte strings exact integers and zero results" {
-    var output: TestOutput = .{};
-    defer output.deinit();
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    env.output = .{ .context = &output, .write = TestOutput.write };
-    try openLibraries(&env);
-    const print = (try env.globalTable()).get(.{ .string = "print" }).native;
-    var results: std.ArrayList(Constant) = .empty;
-    defer results.deinit(std.testing.allocator);
-    var context: NativeContext = .{
-        .environment = &env,
-        .allocator = std.testing.allocator,
-        .output = &results,
-    };
-    const args = [_]Constant{
-        .{ .string = "a\x00\xff" }, .{ .integer = std.math.maxInt(i64) },
-        .{ .number = 1.5 },         .{ .boolean = true },
-        .nil,
-    };
-    try std.testing.expectEqual(@as(usize, 0), (try print(&context, &args)).len);
-    try std.testing.expectEqual(@as(usize, 0), (try print(&context, &.{})).len);
-    try std.testing.expectEqualStrings("a\x00\xff\t9223372036854775807\t1.5\ttrue\tnil\n\n", output.bytes.items);
-    const fail = struct {
-        fn write(_: *anyopaque, _: []const u8) !void {
-            return error.TestOutputFailure;
-        }
-    }.write;
-    env.output.?.write = fail;
-    try std.testing.expectError(error.TestOutputFailure, print(&context, &args));
-}
-
-test "suite api.lua bytecode" {
-    // Deliberately pin one checked-in suite file, not the suite runner. The
-    // fixture was compiled once with the existing Dart compiler. Normal reruns
-    // below use only Zig. api.lua's T==nil branch skips the private C API tests;
-    // reaching that branch is not evidence of C API conformance.
-    try runPinnedSuite(
-        "../lualike/luascripts/test/api.lua",
-        "test/fixtures/checked_in_api.luac",
-        "1601abc0d700cba2240c123afd513c2bb638e378b7cf11470edbbac8291efce0",
-        .{ .exact = "\n >>> testC not active: skipping API tests <<<\n\n" },
-        &.{},
-    );
-}
-
-test "suite math.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/math.lua",
-        "test/fixtures/checked_in_math.luac",
-        "24b1e2a94ab2e5f70d1fca0820e0c2746deca27d7e1a6152499b033de1b463b1",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite attrib.lua bytecode" {
-    try runPinnedSuiteResult(
-        "../lualike/luascripts/test/attrib.lua",
-        "test/fixtures/checked_in_attrib.luac",
-        "dd2eb13be29628ac0268cddfafdc6a816edcba6552ae15e8637afc6a79742e52",
-        .{ .suffix = "OK\n" },
-        &.{},
-        .{ .integer = 27 },
-        .exact,
-    );
-}
-
-test "suite goto.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/goto.lua",
-        "test/fixtures/checked_in_goto.luac",
-        "2e5168bba512878d4874398ba43d411741db0a68400a49818ec7b52ba62dc7cf",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite bwcoercion.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/bwcoercion.lua",
-        "test/fixtures/checked_in_bwcoercion.luac",
-        "e74cea2bb42125daca7f5536df31bb2684b74ffcbeb3b1198e31cc257aa659f6",
-        .{ .exact = "" },
-        &.{},
-    );
-}
-
-test "suite big.lua bytecode" {
-    try runPinnedSuiteResult(
-        "../lualike/luascripts/test/big.lua",
-        "test/fixtures/checked_in_big.luac",
-        "6396916f2f7c857cf1e1bfa70e5de58bbdbcf44984357c2c4d1578d33eee12e6",
-        .{ .exact = "" },
-        &.{},
-        .{ .string = "a" },
-        .exact,
-    );
-}
-
-test "suite literals.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/literals.lua",
-        "test/fixtures/checked_in_literals.luac",
-        "ab77f2eb07f794cbb1d704000752fee994a10b6d865c5281f0050fdc149b5af3",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite files.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/files.lua",
-        "test/fixtures/checked_in_files.luac",
-        "11a9cbe993bababe8613d4c79e3eec40d5a9441201f5fe5e2c3258e110d21d14",
-        .{ .suffix = "Lua 5.5\n" },
-        &.{},
-    );
-}
-
-test "suite calls.lua bytecode" {
-    try runPinnedSuiteResult(
-        "../lualike/luascripts/test/calls.lua",
-        "test/fixtures/checked_in_calls.luac",
-        "3f31e9beb48b5b8759a7391dd996b7fd96662a9193638f91578fbd2447a84421",
-        .{ .suffix = "OK\n" },
-        &.{},
-        null,
-        .{ .global_function = "deep" },
-    );
-}
-
-test "suite gc.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/gc.lua",
-        "test/fixtures/checked_in_gc.luac",
-        "e1768dd5a40921af0e5d24b1d61c9fd4727c45716e28bf167246a45e38735a99",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite gengc.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/gengc.lua",
-        "test/fixtures/checked_in_gengc.luac",
-        "5a7a6e525752c97221fbabc4ea4374692e59b3167f6f836d10ceffef16574e03",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite tracegc.lua bytecode" {
-    try runPinnedSuiteAnyResult(
-        "../lualike/luascripts/test/tracegc.lua",
-        "test/fixtures/checked_in_tracegc.luac",
-        "b064a642e2d5d22c2101ec4fe0a5d805ba633ca5b69470d20ec48b4ee5ca360b",
-        .{ .exact = "" },
-        &.{},
-    );
-}
-
-test "suite verybig.lua bytecode" {
-    try runPinnedSuiteResult(
-        "../lualike/luascripts/test/verybig.lua",
-        "test/fixtures/checked_in_verybig.luac",
-        "2b6d30c69cbe6974068881108eae297bdedd275b429be8ec614bf5f8ee89707e",
-        .{ .exact = "testing RK\n" },
-        &.{},
-        .{ .integer = 10 },
-        .exact,
-    );
-}
-
-test "suite nextvar.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/nextvar.lua",
-        "test/fixtures/checked_in_nextvar.luac",
-        "a49a917beb9e5c000d60baed697cefcdcb4ca985bba27b71d587cff8776b5029",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite code.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/code.lua",
-        "test/fixtures/checked_in_code.luac",
-        "b63335ff980dd318f1cc4aa81bbd54952afc7ac3688c7d9042ea4c45e9993663",
-        .{ .exact = "\n >>> testC not active: skipping opcode tests <<<\n\n" },
-        &.{},
-    );
-}
-
-test "suite coroutine.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/coroutine.lua",
-        "test/fixtures/checked_in_coroutine.luac",
-        "d38f7fa8570abb09154d9bf0d8cea34fee08953f0880f3e9c5a641a826c6dfc9",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite locals.lua bytecode" {
-    try runPinnedSuiteResult(
-        "../lualike/luascripts/test/locals.lua",
-        "test/fixtures/checked_in_locals.luac",
-        "18ae6afd83f3380f38481735f5dc079f31ef2cd86e76f69e55be9f7f4b19fd33",
-        .{ .suffix = "OK\n" },
-        tracegc_dependencies,
-        .{ .integer = 5 },
-        .exact,
-    );
-}
-
-test "suite db.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/db.lua",
-        "test/fixtures/checked_in_db.luac",
-        "a4e59a005a260d14929778ef422014d11bbf8560744008afc6bc133f93446d88",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite errors.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/errors.lua",
-        "test/fixtures/checked_in_errors.luac",
-        "9f3f3900c26a3dca32b12e3b4b21b90c9defdb5b9568cc63c3f8f8dfc8f98369",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite cstack.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/cstack.lua",
-        "test/fixtures/checked_in_cstack.luac",
-        "52ad964a0cf6161c58161d9dd0fcbec81bec949fb7ebd4ea1201c5c978df899c",
-        .{ .suffix = "OK\n" },
-        tracegc_dependencies,
-    );
-}
-
-test "suite heavy.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/heavy.lua",
-        "test/fixtures/checked_in_heavy.luac",
-        "fe806b885b962d67a1856d65c2d5cc0d0c2aa7c105b8321ced41498bdb1e2f8d",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "compiled condition preserves locals and global side effects" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    try env.set("IX", .{ .boolean = false });
-    const prototype = try @import("compiler.zig").compile(arena.allocator(), "local k10<const> = 10; if k10 then IX = true end; return k10");
-    const value = try executeWithEnvironment(arena.allocator(), prototype.*, &env);
-    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 10 }), value);
-    try std.testing.expectEqualDeep(Constant{ .boolean = true }, (try env.globalTable()).get(.{ .string = "IX" }));
-}
-
-test "Lua length operator handles dense, sparse, and extreme integer keys" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    try openLibraries(&env);
-
-    const source =
-        \\local empty = {}
-        \\assert(#empty == 0)
-        \\local dense = {}
-        \\for i = 1, 128 do
-        \\  dense[i] = true
-        \\  assert(#dense == i)
-        \\end
-        \\dense[64] = nil
-        \\local hole = #dense
-        \\assert(hole == 63 or hole == 128)
-        \\local sparse = {}
-        \\for bit = 0, 62 do sparse[1 << bit] = true end
-        \\local border = #sparse
-        \\assert(border > 0 and border <= 63)
-        \\assert(sparse[border] and not sparse[border + 1])
-        \\sparse[math.maxinteger] = true
-        \\border = #sparse
-        \\assert(border > 0 and border <= 64)
-        \\assert(sparse[border] and not sparse[border + 1])
-        \\return true
-    ;
-    const prototype = try @import("compiler.zig").compile(arena.allocator(), source);
-    const result = try executeWithEnvironment(arena.allocator(), prototype.*, &env);
-    try std.testing.expectEqualDeep(@as(?Constant, .{ .boolean = true }), result);
-}
-
-test "NOT preserves aliased nonboolean operands before writing its result" {
-    for ([_]Constant{ .nil, .{ .boolean = false }, .{ .boolean = true }, .{ .integer = 10 }, .{ .integer = 0 }, .{ .number = 0.0 }, .{ .string = "" } }) |value| {
-        var constants = [_]Constant{value};
-        var code = [_]u32{ opcode_load_k, opcode_not, opcode_not, opcode_return1 | (2 << 16) };
-        const result = try execute(std.testing.allocator, testPrototype(&code, &constants, 1));
-        try std.testing.expectEqualDeep(@as(?Constant, .{ .boolean = truthy(value) }), result);
-    }
-}
-
-test "userdata equality dispatch keeps operands live during collection" {
-    const Callback = struct {
-        fn equal(ctx: *NativeContext, args: []const Constant) anyerror![]const Constant {
-            try ctx.collect();
-            try std.testing.expect(args[0] == .userdata and args[1] == .userdata);
-            try std.testing.expect(args[0].userdata != args[1].userdata);
-            try std.testing.expectEqual(std.Io.File.stdin().handle, args[0].userdata.file.handle);
-            try ctx.output.append(ctx.environment.heap(), .{ .boolean = true });
-            return ctx.output.items;
-        }
-    };
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    const first = try env.newFileUserdata(std.Io.File.stdin());
-    const second = try env.newFileUserdata(std.Io.File.stdin());
-    const meta = try env.newTable();
-    try meta.set(.{ .string = "__eq" }, .{ .native = Callback.equal });
-    first.metatable = meta;
-    var constants = [_]Constant{ .{ .userdata = first }, .{ .userdata = second } };
-    var code = [_]u32{
-        opcode_load_k,
-        testAbc(opcode_load_k, 1, 0, 0) | (1 << 15),
-        testAbc(opcode_eq, 0, 1, 0) | (1 << 15),
-        opcode_jmp | (0x1000000 << 7),
-        opcode_false_skip,
-        opcode_load_true,
-        testAbc(opcode_return1, 0, 2, 0),
-    };
-    try std.testing.expectEqualDeep(@as(?Constant, .{ .boolean = true }), try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &constants, 2), &env));
-    try std.testing.expect(!rawEqual(constants[0], constants[1]));
-    try std.testing.expectEqual(@as(usize, 2), env.userdatas.items.len);
-    try env.collect(&.{}, &.{});
-    try std.testing.expectEqual(@as(usize, 0), env.userdatas.items.len);
-    try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), env.closure_budget);
-}
-
-test "native root scopes preserve values held only by native operations" {
-    const Callback = struct {
-        fn run(ctx: *NativeContext, _: []const Constant) anyerror![]const Constant {
-            const table = try ctx.environment.newTable();
-            try table.set(.{ .string = "answer" }, .{ .integer = 42 });
-            {
-                const roots = try ctx.root(&.{.{ .table = table }});
-                defer roots.deinit();
-                try ctx.collect();
-                try std.testing.expectEqual(@as(i64, 42), table.get(.{ .string = "answer" }).integer);
-                try std.testing.expectEqual(@as(usize, 1), ctx.environment.tables.items.len);
-            }
-            try ctx.collect();
-            try std.testing.expectEqual(@as(usize, 0), ctx.environment.tables.items.len);
-            return &.{};
-        }
-    };
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    var constants = [_]Constant{.{ .native = Callback.run }};
-    var code = [_]u32{ opcode_load_k, testAbc(opcode_call, 0, 1, 1), testAbc(opcode_return0, 0, 1, 0) };
-    try std.testing.expect((try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &constants, 1), &env)) == null);
-}
-
-test "caught native string admission failures release temporary buffers" {
-    const Helpers = struct {
-        fn produce(ctx: *NativeContext, _: []const Constant) anyerror![]const Constant {
-            const bytes = try ctx.allocator.alloc(u8, 262144);
-            @memset(bytes, 'x');
-            try ctx.output.append(ctx.environment.heap(), .{ .string = bytes });
-            return ctx.output.items;
-        }
-        fn probe(ctx: *NativeContext, _: []const Constant) anyerror![]const Constant {
-            const backing: *@import("heap.zig").Heap = @ptrCast(@alignCast(ctx.environment.allocator.ptr));
-            try ctx.output.append(ctx.environment.heap(), .{ .integer = @intCast(backing.bytes) });
-            return ctx.output.items;
-        }
-    };
-    var backing: @import("heap.zig").Heap = .{ .backing = std.testing.allocator };
-    var env: Environment = .{ .allocator = backing.allocator() };
-    defer env.deinit();
-    try openLibraries(&env);
-    try env.set("produce", .{ .native = Helpers.produce });
-    try env.set("probe", .{ .native = Helpers.probe });
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const proto = try @import("compiler.zig").compile(arena.allocator(), "pcall(produce); local before=probe(); for i=1,8 do pcall(produce) end; return probe()-before");
-    try ownLiterals(&env, proto.*);
-    const store = try env.strings();
-    store.byte_limit = store.bytes_used;
-    const result = (try executeWithEnvironment(std.testing.allocator, proto.*, &env)).?;
-    try std.testing.expect(result.integer <= 65536);
-}
-
-test "failed code admission rolls back unpublished literal strings" {
-    const Probe = struct {
-        fn count(ctx: *NativeContext, _: []const Constant) anyerror![]const Constant {
-            try ctx.output.append(ctx.environment.heap(), .{ .integer = @intCast((try ctx.environment.strings()).bytes_used) });
-            return ctx.output.items;
-        }
-    };
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    try openLibraries(&env);
-    try env.set("probe", .{ .native = Probe.count });
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const source = try std.fmt.allocPrint(arena.allocator(), "local source=[=[return \"{s}\"]=]; load(source); local before=probe(); for i=1,8 do load(source) end; return probe()-before", .{"x" ** 300});
-    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
-    try ownLiterals(&env, proto.*);
-    env.code_budget = 0;
-    const result = (try executeWithEnvironment(std.testing.allocator, proto.*, &env)).?;
-    try std.testing.expectEqual(@as(i64, 0), result.integer);
-}
-
-test "suite strings.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/strings.lua",
-        "test/fixtures/checked_in_strings.luac",
-        "29ae5d36a220f6afcb865e094806fa70c9a05effc35bb83ace0e0bf647097fa6",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite sort.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/sort.lua",
-        "test/fixtures/checked_in_sort.luac",
-        "5cdda9fd24d3741084489e6be4525d05a26cf37377c85918a7436e18a4d1949c",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite events.lua bytecode" {
-    try runPinnedSuiteResult(
-        "../lualike/luascripts/test/events.lua",
-        "test/fixtures/checked_in_events.luac",
-        "4b7f4996ded5196e27d181a3b9e43e04de1fe9d7ddafde82beb4c325c5237d49",
-        .{ .suffix = "OK\n" },
-        &.{},
-        .{ .integer = 12 },
-        .exact,
-    );
-}
-
-test "suite closure.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/closure.lua",
-        "test/fixtures/checked_in_closure.luac",
-        "d03b641a7a7c4cb395762321200532f786e1554395e8499838e702b56d21880a",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite constructs.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/constructs.lua",
-        "test/fixtures/checked_in_constructs.luac",
-        "fd4eeece596bf53ee3a8ed015960dd34f34abcc9991a332e3c4b83a374cb5514",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite vararg.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/vararg.lua",
-        "test/fixtures/checked_in_vararg.luac",
-        "46405b18946c40a9c092cc63216df9a3944562ce222acfd5e63ae78f19f356be",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite pm.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/pm.lua",
-        "test/fixtures/checked_in_pm.luac",
-        "7e75e7f0a8a92136d96ca8584a30f4332fdd861c0edebdced6475bb727803fc3",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite utf8.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/utf8.lua",
-        "test/fixtures/checked_in_utf8.luac",
-        "dc9ae3bc343e8fed200e8396119951386f0c0364223dee83d6e39736368f319c",
-        .{ .suffix = "ok\n" },
-        &.{},
-    );
-}
-
-test "suite tpack.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/tpack.lua",
-        "test/fixtures/checked_in_tpack.luac",
-        "43984831af8269b9f9c1be90d39880863b395e835bf094e5dc5be2025674a246",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite bitwise.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/bitwise.lua",
-        "test/fixtures/checked_in_bitwise.luac",
-        "ea36f2c261483e85a65dffe41b0674fb92869a6372ac744ed7fea8304e6a8a19",
-        .{ .suffix = "OK\n" },
-        &.{.{
-            .name = "bwcoercion",
-            .source_path = "../lualike/luascripts/test/bwcoercion.lua",
-            .chunk_path = "test/fixtures/checked_in_bwcoercion.luac",
-            .source_hash = "e74cea2bb42125daca7f5536df31bb2684b74ffcbeb3b1198e31cc257aa659f6",
-        }},
-    );
-}
-
-const PinnedModule = struct {
-    name: []const u8,
-    source_path: []const u8,
-    chunk_path: []const u8,
-    source_hash: []const u8,
-};
-
-const tracegc_dependencies: []const PinnedModule = &.{.{
-    .name = "tracegc",
-    .source_path = "../lualike/luascripts/test/tracegc.lua",
-    .chunk_path = "test/fixtures/checked_in_tracegc.luac",
-    .source_hash = "b064a642e2d5d22c2101ec4fe0a5d805ba633ca5b69470d20ec48b4ee5ca360b",
-}};
-
-const PinnedOutput = union(enum) { exact: []const u8, suffix: []const u8 };
-
-fn runPinnedSuite(
-    source_path: []const u8,
-    chunk_path: []const u8,
-    source_hash: []const u8,
-    expected: PinnedOutput,
-    dependencies: []const PinnedModule,
-) !void {
-    try runPinnedSuiteResult(source_path, chunk_path, source_hash, expected, dependencies, null, .exact);
-}
-
-fn runPinnedSuiteAnyResult(
-    source_path: []const u8,
-    chunk_path: []const u8,
-    source_hash: []const u8,
-    expected: PinnedOutput,
-    dependencies: []const PinnedModule,
-) !void {
-    try runPinnedSuiteResult(source_path, chunk_path, source_hash, expected, dependencies, null, .any);
-}
-
-fn runPinnedSuiteResult(
-    source_path: []const u8,
-    chunk_path: []const u8,
-    source_hash: []const u8,
-    expected: PinnedOutput,
-    dependencies: []const PinnedModule,
-    expected_result: ?Constant,
-    result_check: union(enum) { exact, any, global_function: []const u8 },
-) !void {
-    const bytes = try readPinnedChunk(source_path, chunk_path, source_hash);
-    defer std.testing.allocator.free(bytes);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var environment: Environment = .{ .allocator = std.testing.allocator };
-    defer environment.deinit();
-    var output: TestOutput = .{};
-    defer output.deinit();
-    environment.output = .{ .context = &output, .write = TestOutput.write };
-    try openLibraries(&environment);
-    try environment.set("_soft", .{ .boolean = true });
-    try environment.set("_port", .{ .boolean = true });
-    for (dependencies) |dependency| {
-        const module_bytes = try readPinnedChunk(dependency.source_path, dependency.chunk_path, dependency.source_hash);
-        defer std.testing.allocator.free(module_bytes);
-        var results: std.ArrayList(Constant) = .empty;
-        defer results.deinit(std.testing.allocator);
-        var ctx: NativeContext = .{
-            .environment = &environment,
-            .allocator = arena.allocator(),
-            .output = &results,
-        };
-        const load = (try environment.globalTable()).get(.{ .string = "load" }).native;
-        const loaded = try load(&ctx, &.{
-            .{ .string = module_bytes }, .{ .string = dependency.source_path }, .{ .string = "b" },
-        });
-        try std.testing.expect(loaded.len == 1 and loaded[0] == .function);
-        try (try environment.preloadModules()).set(.{ .string = dependency.name }, loaded[0]);
-    }
-    const prototype = try parse(arena.allocator(), bytes);
-    try ownLiterals(&environment, prototype);
-    const result = executeWithEnvironment(arena.allocator(), prototype, &environment) catch |err| {
-        std.debug.print("Suite output before failure:\n{s}\n", .{output.bytes.items});
-        if (environment.last_error) |value| {
-            var buffer: [64]u8 = undefined;
-            std.debug.print("Lua error: {s}\n", .{try valueText(&buffer, value)});
-        }
-        return err;
-    };
-    switch (result_check) {
-        .exact => try std.testing.expectEqualDeep(expected_result, result),
-        .any => {},
-        .global_function => |name| {
-            const global = (try environment.globalTable()).get(.{ .string = name });
-            try std.testing.expect(global == .function and result != null and result.? == .function);
-            try std.testing.expect(global.function == result.?.function);
-        },
-    }
-    switch (expected) {
-        .exact => |text| try std.testing.expectEqualStrings(text, output.bytes.items),
-        .suffix => |text| try std.testing.expect(std.mem.endsWith(u8, output.bytes.items, text)),
-    }
-}
-
-fn readPinnedChunk(source_path: []const u8, chunk_path: []const u8, source_hash: []const u8) ![]u8 {
-    const source = try std.Io.Dir.cwd().readFileAlloc(
-        std.testing.io,
-        source_path,
-        std.testing.allocator,
-        .limited(max_chunk_bytes),
-    );
-    defer std.testing.allocator.free(source);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
-    const actual = std.fmt.bytesToHex(digest, .lower);
-    try std.testing.expectEqualStrings(source_hash, &actual);
-    return std.Io.Dir.cwd().readFileAlloc(
-        std.testing.io,
-        chunk_path,
-        std.testing.allocator,
-        .limited(max_chunk_bytes),
-    );
-}
-
-test "immediate shifts preserve operand order and companion semantics" {
-    const Case = struct { op: u32, operand: i64, immediate: i32, companion: i32, event: u32, flip: bool = false, result: i64 };
-    for ([_]Case{
-        .{ .op = opcode_shl_i, .operand = 3, .immediate = 2, .companion = 2, .event = 16, .flip = true, .result = 16 },
-        .{ .op = opcode_shl_i, .operand = -1, .immediate = 8, .companion = 8, .event = 16, .flip = true, .result = 4 },
-        .{ .op = opcode_shr_i, .operand = -1, .immediate = 1, .companion = 1, .event = 17, .result = std.math.maxInt(i64) },
-        .{ .op = opcode_shr_i, .operand = 3, .immediate = -2, .companion = 2, .event = 16, .result = 12 },
-        .{ .op = opcode_shr_i, .operand = 3, .immediate = -2, .companion = -2, .event = 17, .result = 12 },
-        .{ .op = opcode_shr_i, .operand = -1, .immediate = 64, .companion = 64, .event = 17, .result = 0 },
-    }) |case| {
-        var constants = [_]Constant{.{ .integer = case.operand }};
-        var code = [_]u32{
-            opcode_load_k,
-            case.op | (@as(u32, @intCast(case.immediate + 127)) << 24),
-            opcode_mm_bin_i | (@as(u32, @intCast(case.companion + 127)) << 16) |
-                (case.event << 24) | (@as(u32, @intFromBool(case.flip)) << 15),
-            opcode_return1 | (2 << 16),
-        };
-        try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = case.result }), try execute(std.testing.allocator, testPrototype(&code, &constants, 1)));
-        code[2] ^= 1 << 24; // Wrong metamethod event must not be silently skipped.
-        try std.testing.expectError(error.InvalidArithmeticCompanion, execute(std.testing.allocator, testPrototype(&code, &constants, 1)));
-    }
-}
-
-test "immediate metamethod calls use original operands and direction" {
-    const Check = struct {
-        fn invoke(ctx: *NativeContext, args: []const Constant) anyerror![]const Constant {
-            const globals = try ctx.environment.globalTable();
-            try std.testing.expectEqual(@as(usize, 2), args.len);
-            try std.testing.expectEqualDeep(globals.get(.{ .string = "left" }), args[0]);
-            try std.testing.expectEqualDeep(globals.get(.{ .string = "right" }), args[1]);
-            try ctx.output.append(ctx.environment.heap(), .{ .boolean = true });
-            return ctx.output.items;
-        }
-    };
-    const Case = struct { op: u32, immediate: i32, companion: i32, event: u32, flipped: bool };
-    for ([_]Case{
-        .{ .op = opcode_shl_i, .immediate = 2, .companion = 2, .event = 16, .flipped = true },
-        .{ .op = opcode_shr_i, .immediate = -2, .companion = 2, .event = 16, .flipped = false },
-        .{ .op = opcode_shr_i, .immediate = -2, .companion = -2, .event = 17, .flipped = false },
-    }) |case| {
-        var env: Environment = .{ .allocator = std.testing.allocator };
-        defer env.deinit();
-        const table = try env.newTable();
-        const meta = try env.newTable();
-        table.metatable = meta;
-        try meta.set(.{ .string = if (case.event == 16) "__shl" else "__shr" }, .{ .native = Check.invoke });
-        const object: Constant = .{ .table = table };
-        const immediate: Constant = .{ .integer = case.companion };
-        try env.set("left", if (case.flipped) immediate else object);
-        try env.set("right", if (case.flipped) object else immediate);
-        var constants = [_]Constant{object};
-        const code = [_]u32{
-            opcode_load_k,
-            case.op | (@as(u32, @intCast(case.immediate + 127)) << 24),
-            opcode_mm_bin_i | (@as(u32, @intCast(case.companion + 127)) << 16) |
-                (case.event << 24) | (@as(u32, @intFromBool(case.flipped)) << 15),
-            opcode_return1 | (2 << 16),
-        };
-        try std.testing.expectEqualDeep(@as(?Constant, .{ .boolean = true }), try executeWithEnvironment(std.testing.allocator, testPrototype(&code, &constants, 1), &env));
-    }
-}
-
-test "loaded math module preserves exact numeric kinds" {
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    try openLibraries(&env);
-    var results: std.ArrayList(Constant) = .empty;
-    defer results.deinit(std.testing.allocator);
-    var ctx: NativeContext = .{ .environment = &env, .allocator = std.testing.allocator, .output = &results };
-    const module = (try env.loadedModules()).get(.{ .string = "math" });
-    const require = (try env.globalTable()).get(.{ .string = "require" }).native;
-    try std.testing.expectEqualDeep(module, (try require(&ctx, &.{.{ .string = "math" }}))[0]);
-    const Call = struct {
-        fn invoke(context: *NativeContext, table: *Table, name: []const u8, args: []const Constant) !Constant {
-            context.output.clearRetainingCapacity();
-            return (try table.get(.{ .string = name }).native(context, args))[0];
-        }
-    };
-    const max: Constant = .{ .integer = std.math.maxInt(i64) };
-    const min: Constant = .{ .integer = std.math.minInt(i64) };
-    try std.testing.expectEqualDeep(max, try Call.invoke(&ctx, module.table, "floor", &.{max}));
-    try std.testing.expectEqualDeep(min, try Call.invoke(&ctx, module.table, "abs", &.{min}));
-    try std.testing.expectEqualDeep(@as(Constant, .{ .integer = -4 }), try Call.invoke(&ctx, module.table, "floor", &.{.{ .number = -3.4 }}));
-    try std.testing.expectEqualDeep(@as(Constant, .{ .integer = -3 }), try Call.invoke(&ctx, module.table, "ceil", &.{.{ .number = -3.4 }}));
-    try std.testing.expectEqualDeep(@as(Constant, .{ .number = 3 }), try Call.invoke(&ctx, module.table, "log", &.{ .{ .integer = 8 }, .{ .integer = 2 } }));
-    try std.testing.expectEqualDeep(max, try Call.invoke(&ctx, module.table, "tointeger", &.{.{ .string = "9223372036854775807" }}));
-    try std.testing.expectEqualDeep(@as(Constant, .nil), try Call.invoke(&ctx, module.table, "tointeger", &.{.{ .number = std.math.inf(f64) }}));
-    try std.testing.expectEqualStrings("integer", (try Call.invoke(&ctx, module.table, "type", &.{max})).string);
-    try std.testing.expectEqualStrings("float", (try Call.invoke(&ctx, module.table, "type", &.{.{ .number = 1.0 }})).string);
-    try std.testing.expectError(error.LuaError, require(&ctx, &.{.{ .string = "missing" }}));
-}
-
-test "bitwise register and constant opcodes preserve aliases and exact integers" {
-    for ([_]u32{ opcode_band, opcode_bor, opcode_bxor, opcode_shl, opcode_shr, opcode_band_k, opcode_bor_k, opcode_bxor_k }) |op| {
-        var constants = [_]Constant{ .{ .integer = -1 }, .{ .number = 1.0 } };
-        const code = [_]u32{
-            opcode_load_k,
-            opcode_load_k | (1 << 7) | (1 << 15),
-            op | (1 << 24), // A aliases B; C is register/constant 1.
-            (if (op <= opcode_bxor_k) @as(u32, opcode_mm_bin_k) else opcode_mm_bin) |
-                (1 << 16) | (metamethodEvent(op) << 24),
-            opcode_return1 | (2 << 16),
-        };
-        const expected: i64 = switch (op) {
-            opcode_band, opcode_band_k => 1,
-            opcode_bor, opcode_bor_k => -1,
-            opcode_bxor, opcode_bxor_k, opcode_shl => -2,
-            opcode_shr => std.math.maxInt(i64),
-            else => unreachable,
-        };
-        try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = expected }), try execute(std.testing.allocator, testPrototype(&code, &constants, 2)));
-    }
-    var constants = [_]Constant{.{ .integer = std.math.minInt(i64) }};
-    const code = [_]u32{ opcode_load_k, opcode_bnot, opcode_return1 | (2 << 16) };
-    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = std.math.maxInt(i64) }), try execute(std.testing.allocator, testPrototype(&code, &constants, 1)));
-}
-
-test "bitwise conversion and shift boundaries follow Lua" {
-    try std.testing.expectEqual(@as(i64, 0), try bitwiseInteger(.{ .number = -0.0 }));
-    try std.testing.expectEqual(std.math.minInt(i64), try bitwiseInteger(.{ .number = -0x1p63 }));
-    for ([_]f64{ 1.5, 0x1p63, std.math.inf(f64), std.math.nan(f64) }) |n|
-        try std.testing.expectError(error.NotInteger, bitwiseInteger(.{ .number = n }));
-    try std.testing.expectError(error.BitwiseTypeError, bitwiseInteger(.nil));
-    try std.testing.expectEqual(@as(i64, 2), bitwise(opcode_shr, 1, -1));
-    try std.testing.expectEqual(std.math.maxInt(i64), bitwise(opcode_shl, -1, -1));
-    for ([_]i64{ -64, 64, std.math.minInt(i64), std.math.maxInt(i64) }) |count| {
-        try std.testing.expectEqual(@as(i64, 0), bitwise(opcode_shl, -1, count));
-        try std.testing.expectEqual(@as(i64, 0), bitwise(opcode_shr, -1, count));
-    }
-}
-
-test "register VM executes LOADI and RETURN1" {
-    const code = [_]u32{
-        opcode_load_i | (@as(u32, 0x10029) << 15), // LOADI 0 42
-        opcode_return1 | (@as(u32, 2) << 16), // RETURN1 0
-    };
-    const proto = Prototype{
-        .code = @constCast(&code),
-        .constants = &.{},
-        .max_stack = 1,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 42 }), try execute(std.testing.allocator, proto));
-}
-
-test "register VM accepts Lua 5.5 RETURN0 field widths" {
-    const code = [_]u32{opcode_return0 | (@as(u32, 1) << 16)};
-    const proto = Prototype{
-        .code = @constCast(&code),
-        .constants = &.{},
-        .max_stack = 1,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectEqual(@as(?Constant, null), try execute(std.testing.allocator, proto));
-}
-
-test "empty RETURN does not read its one-past-end base register" {
-    const code = [_]u32{
-        opcode_load_i | (@as(u32, 0x10028) << 15), // LOADI 0 41
-        opcode_load_i | (@as(u32, 0x10029) << 15) | (@as(u32, 1) << 7), // LOADI 1 42
-        opcode_return | (@as(u32, 2) << 7) | (@as(u32, 1) << 16), // RETURN 2 1 0
-    };
-    const proto = Prototype{
-        .code = @constCast(&code),
-        .constants = &.{},
-        .max_stack = 2,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectEqual(@as(?Constant, null), try execute(std.testing.allocator, proto));
-}
-
-test "Lua modulo follows the divisor sign for numeric types" {
-    try std.testing.expectEqual(@as(i64, -1), try integerArithmetic(opcode_mod, 5, -3));
-    try std.testing.expectEqual(@as(f64, -1), luaFloatMod(5, -3));
-    try std.testing.expectEqual(std.math.inf(f64), luaFloatMod(-5.5, std.math.inf(f64)));
-    try std.testing.expectEqual(-std.math.inf(f64), luaFloatMod(5.5, -std.math.inf(f64)));
-}
-
-test "integer arithmetic wraps at signed 64-bit boundaries" {
-    const min = std.math.minInt(i64);
-    const max = std.math.maxInt(i64);
-    try std.testing.expectEqual(min, try integerArithmetic(opcode_add, max, 1));
-    try std.testing.expectEqual(max, try integerArithmetic(opcode_sub, min, 1));
-    try std.testing.expectEqual(@as(i64, -2), try integerArithmetic(opcode_mul, max, 2));
-    try std.testing.expectEqual(min, try integerArithmetic(opcode_idiv, min, -1));
-    try std.testing.expectEqual(@as(i64, 0), try integerArithmetic(opcode_mod, min, -1));
-    try std.testing.expectEqual(@as(i64, -2), try integerArithmetic(opcode_idiv, -5, 3));
-    try std.testing.expectEqual(@as(i64, -2), try integerArithmetic(opcode_idiv, 5, -3));
-    try std.testing.expectError(error.IntegerDivisionByZero, integerArithmetic(opcode_idiv, min, 0));
-    try std.testing.expectError(error.IntegerModuloByZero, integerArithmetic(opcode_mod, max, 0));
-}
-
-test "mixed power matches upstream libm overflow" {
-    try std.testing.expectEqual(
-        std.math.inf(f64),
-        floatArithmetic(opcode_pow, 1.0000000000000002, @floatFromInt(@as(i64, 3196577161301000000))),
-    );
-}
-
-test "register arithmetic retains integer precision and aliases its source" {
-    const code = [_]u32{
-        opcode_load_k,
-        opcode_add_i | (@as(u32, 128) << 24), // ADDI R0 R0 +1
-        opcode_mm_bin_i | (@as(u32, 128) << 16) | (@as(u32, 6) << 24),
-        opcode_return1 | (@as(u32, 2) << 16),
-    };
-    var constants = [_]Constant{.{ .integer = std.math.maxInt(i64) }};
-    const proto = Prototype{
-        .code = @constCast(&code),
-        .constants = &constants,
-        .max_stack = 1,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectEqualDeep(
-        @as(?Constant, .{ .integer = std.math.minInt(i64) }),
-        try execute(std.testing.allocator, proto),
-    );
-}
-
-test "Lua integer varints preserve the entire signed 64-bit range" {
-    const max_encoded = [_]u8{ 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7e };
-    var max_reader = Reader{
-        .bytes = &max_encoded,
-        .allocation_remaining = max_chunk_bytes,
-        .saved_strings = &.{},
-    };
-    try std.testing.expectEqual(std.math.maxInt(i64), try max_reader.luaInteger());
-
-    const min_encoded = [_]u8{ 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f };
-    var min_reader = Reader{
-        .bytes = &min_encoded,
-        .allocation_remaining = max_chunk_bytes,
-        .saved_strings = &.{},
-    };
-    try std.testing.expectEqual(std.math.minInt(i64), try min_reader.luaInteger());
-}
-
-test "whole-prototype validation rejects code after an early return" {
-    const code = [_]u32{
-        opcode_return0 | (@as(u32, 1) << 16),
-        127, // Unknown opcode, even after the returning instruction.
-    };
-    const proto = Prototype{
-        .code = @constCast(&code),
-        .constants = &.{},
-        .max_stack = 1,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectError(error.UnsupportedOpcode, execute(std.testing.allocator, proto));
-}
-
-test "register VM rejects inconsistent nested prototype metadata" {
-    const code = [_]u32{opcode_return0 | (@as(u32, 1) << 16)};
-    const proto = Prototype{
-        .code = @constCast(&code),
-        .constants = &.{},
-        .max_stack = 1,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 1,
-    };
-    try std.testing.expectError(
-        error.InvalidPrototype,
-        execute(std.testing.allocator, proto),
-    );
-}
-
-test "arithmetic companions validate immediate and noncommutative flip fields" {
-    const bad_immediate = [_]u32{
-        opcode_load_i | (@as(u32, 0x10009) << 15), // LOADI 0 10
-        opcode_add_i | (@as(u32, 1) << 7) | (@as(u32, 129) << 24), // ADDI 1 0 2
-        opcode_mm_bin_i | (@as(u32, 132) << 16) | (@as(u32, 6) << 24), // +5
-        opcode_return1 | (@as(u32, 1) << 7) | (@as(u32, 2) << 16),
-    };
-    const immediate_proto = Prototype{
-        .code = @constCast(&bad_immediate),
-        .constants = &.{},
-        .max_stack = 2,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectError(
-        error.InvalidArithmeticCompanion,
-        execute(std.testing.allocator, immediate_proto),
-    );
-
-    const flipped_subtraction = [_]u32{
-        opcode_load_i | (@as(u32, 0x10009) << 15), // LOADI 0 10
-        opcode_sub_k | (@as(u32, 1) << 7) | (@as(u32, 1) << 15), // SUBK 1 0 K[0]
-        opcode_mm_bin_k | (@as(u32, 1) << 15) | (@as(u32, 7) << 24), // flipped __sub
-        opcode_return1 | (@as(u32, 1) << 7) | (@as(u32, 2) << 16),
-    };
-    var subtraction_constants = [_]Constant{.{ .integer = 3 }};
-    const subtraction_proto = Prototype{
-        .code = @constCast(&flipped_subtraction),
-        .constants = &subtraction_constants,
-        .max_stack = 2,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectError(
-        error.InvalidArithmeticCompanion,
-        execute(std.testing.allocator, subtraction_proto),
-    );
-}
-
-test "RETURN frame base and vararg flags are validated" {
-    const return_far = [_]u32{
-        opcode_return | (@as(u32, 255) << 7) | (@as(u32, 1) << 16),
-    };
-    const far_proto = Prototype{
-        .code = @constCast(&return_far),
-        .constants = &.{},
-        .max_stack = 2,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectError(error.InvalidRegister, execute(std.testing.allocator, far_proto));
-
-    const return_vararg = [_]u32{
-        opcode_return | (@as(u32, 1) << 16) | (@as(u32, 1) << 24),
-    };
-    const non_vararg_proto = Prototype{
-        .code = @constCast(&return_vararg),
-        .constants = &.{},
-        .max_stack = 1,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectError(
-        error.InvalidReturnFlags,
-        execute(std.testing.allocator, non_vararg_proto),
-    );
-}
-
-test "hidden-vararg RETURN C and VARARGPREP A follow Lua 5.5" {
-    const code = [_]u32{
-        opcode_vararg_prep,
-        opcode_load_i | (@as(u32, 0x10029) << 15),
-        opcode_return | (@as(u32, 2) << 16) | (@as(u32, 2) << 24),
-    };
-    const proto = Prototype{
-        .code = @constCast(&code),
-        .constants = &.{},
-        .max_stack = 1,
-        .parameter_count = 1,
-        .flags = 0x01,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 42 }), try execute(std.testing.allocator, proto));
-}
-
-test "vararg-table-only prototypes also allow VARARGPREP" {
-    const code = [_]u32{
-        opcode_vararg_prep,
-        opcode_load_i | (@as(u32, 0x10029) << 15),
-        opcode_return1 | (@as(u32, 2) << 16),
-    };
-    const proto = Prototype{
-        .code = @constCast(&code),
-        .constants = &.{},
-        .max_stack = 1,
-        .parameter_count = 0,
-        .flags = 0x02,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 42 }), try execute(std.testing.allocator, proto));
-}
-
-test "hidden-vararg prototypes require a prologue and full RETURN" {
-    const missing_prep_code = [_]u32{
-        opcode_load_i | (@as(u32, 0x10029) << 15),
-        opcode_return1 | (@as(u32, 2) << 16),
-    };
-    const missing_prep = Prototype{
-        .code = @constCast(&missing_prep_code),
-        .constants = &.{},
-        .max_stack = 1,
-        .parameter_count = 0,
-        .flags = 0x01,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectError(error.MissingVarargPrep, execute(std.testing.allocator, missing_prep));
-
-    const short_return_code = [_]u32{
-        opcode_vararg_prep,
-        opcode_load_i | (@as(u32, 0x10029) << 15),
-        opcode_return1 | (@as(u32, 2) << 16),
-    };
-    const short_return = Prototype{
-        .code = @constCast(&short_return_code),
-        .constants = &.{},
-        .max_stack = 1,
-        .parameter_count = 0,
-        .flags = 0x01,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectError(
-        error.UnsupportedReturnClose,
-        execute(std.testing.allocator, short_return),
-    );
-}
-
-fn testAbc(op: u32, a: u8, b: u8, c: u8) u32 {
-    return op | (@as(u32, a) << 7) | (@as(u32, b) << 16) | (@as(u32, c) << 24);
-}
-
 test {
     _ = @import("heap.zig");
     _ = @import("stdlib/io.zig");
     _ = @import("stdlib/os.zig");
     _ = @import("collector_tests.zig");
+    _ = @import("vm_tests.zig");
+    _ = @import("stdlib_tests.zig");
+    _ = @import("suite_tests.zig");
     _ = @import("../frontend/readonly.zig");
-}
-
-test "retained code uses the tracked heap without double accounting" {
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    var arena = std.heap.ArenaAllocator.init(env.heap());
-    defer arena.deinit();
-    _ = try arena.allocator().alloc(u8, 1000);
-    const before = env.tracked.bytes;
-    try env.retainCode(&arena);
-    try std.testing.expect(env.tracked.bytes >= before);
-    try std.testing.expectEqual(@as(usize, 0), arena.queryCapacity());
-    try std.testing.expectEqual(@as(usize, 1), env.code_arenas.items.len);
-    env.deinit();
-    try std.testing.expectEqual(@as(usize, 0), env.tracked.bytes);
-
-    var untracked = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer untracked.deinit();
-    var other: Environment = .{ .allocator = std.testing.allocator };
-    defer other.deinit();
-    try std.testing.expectError(error.CodeAllocatorMismatch, other.retainCode(&untracked));
-    try std.testing.expectEqual(@as(usize, 0), other.code_arenas.items.len);
-}
-
-test "GETVARG reads typed keys and trailing nils without a table" {
-    const child_code = [_]u32{
-        opcode_vararg_prep,              opcode_load_k, opcode_get_vararg,
-        testAbc(opcode_return, 0, 2, 1),
-    };
-    const root_code = [_]u32{
-        opcode_closure,
-        testAbc(opcode_load_k, 1, 0, 0),
-        testAbc(opcode_load_k, 2, 0, 0) | (1 << 15),
-        testAbc(opcode_load_k, 3, 0, 0) | (2 << 15),
-        testAbc(opcode_call, 0, 4, 2),
-        testAbc(opcode_return1, 0, 2, 0),
-    };
-    var arguments = [_]Constant{ .{ .integer = 7 }, .{ .integer = 9 }, .nil };
-    const cases = [_]struct { key: Constant, want: Constant }{
-        .{ .key = .{ .integer = 1 }, .want = .{ .integer = 7 } },
-        .{ .key = .{ .number = 2.0 }, .want = .{ .integer = 9 } },
-        .{ .key = .{ .integer = 3 }, .want = .nil },
-        .{ .key = .{ .integer = 0 }, .want = .nil },
-        .{ .key = .{ .integer = std.math.minInt(i64) }, .want = .nil },
-        .{ .key = .{ .number = 1.1 }, .want = .nil },
-        .{ .key = .{ .number = std.math.nan(f64) }, .want = .nil },
-        .{ .key = .{ .number = std.math.inf(f64) }, .want = .nil },
-        .{ .key = .{ .string = "n" }, .want = .{ .integer = 3 } },
-        .{ .key = .{ .string = "n\x00" }, .want = .nil },
-        .{ .key = .{ .string = "1" }, .want = .nil },
-        .{ .key = .{ .boolean = true }, .want = .nil },
-    };
-    for (cases) |case| {
-        var env: Environment = .{ .allocator = std.testing.allocator };
-        defer env.deinit();
-        var keys = [_]Constant{case.key};
-        var children = [_]Prototype{.{
-            .code = @constCast(&child_code),
-            .constants = &keys,
-            .max_stack = 1,
-            .parameter_count = 0,
-            .flags = 1,
-            .upvalue_count = 0,
-            .child_count = 0,
-        }};
-        const root: Prototype = .{
-            .code = @constCast(&root_code),
-            .constants = &arguments,
-            .max_stack = 4,
-            .parameter_count = 0,
-            .flags = 0,
-            .upvalue_count = 0,
-            .child_count = 1,
-            .children = &children,
-        };
-        try std.testing.expectEqualDeep(@as(?Constant, case.want), try executeWithEnvironment(std.testing.allocator, root, &env));
-        try std.testing.expectEqual(@as(usize, 0), env.tables.items.len);
-    }
-}
-
-test "named vararg invalid counts raise a Lua error without protection" {
-    const code = [_]u32{
-        opcode_vararg_prep,
-        testAbc(opcode_load_k, 1, 0, 0) | (1 << 15),
-        testAbc(opcode_set_field, 0, 0, 1),
-        testAbc(opcode_vararg, 1, 0, 0) | (1 << 15),
-        testAbc(opcode_return, 1, 0, 0),
-    };
-    for ([_]Constant{ .{ .integer = -1 }, .{ .integer = std.math.maxInt(i64) }, .{ .number = 1.0 }, .nil }) |invalid| {
-        var env: Environment = .{ .allocator = std.testing.allocator };
-        defer env.deinit();
-        var constants = [_]Constant{ .{ .string = "n" }, invalid };
-        const proto: Prototype = .{
-            .code = @constCast(&code),
-            .constants = &constants,
-            .max_stack = 2,
-            .parameter_count = 0,
-            .flags = 2,
-            .upvalue_count = 0,
-            .child_count = 0,
-        };
-        try std.testing.expectError(error.LuaError, executeWithEnvironment(std.testing.allocator, proto, &env));
-        try std.testing.expectEqualStrings("vararg table has no proper 'n'", env.last_error.?.string);
-    }
-}
-
-test "ERRNNIL distinguishes nil from false and validates its diagnostic index" {
-    var code = [_]u32{
-        opcode_load_k | (1 << 15),
-        opcode_err_nnil | (1 << 15),
-        testAbc(opcode_return1, 0, 2, 0),
-    };
-    var constants = [_]Constant{ .{ .string = "answer" }, .nil };
-    const proto: Prototype = .{
-        .code = &code,
-        .constants = &constants,
-        .max_stack = 1,
-        .parameter_count = 0,
-        .flags = 0,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    var env: Environment = .{ .allocator = std.testing.allocator };
-    defer env.deinit();
-    try std.testing.expectEqualDeep(@as(?Constant, .nil), try executeWithEnvironment(std.testing.allocator, proto, &env));
-    constants[1] = .{ .boolean = false };
-    try std.testing.expectError(error.LuaError, executeWithEnvironment(std.testing.allocator, proto, &env));
-    try std.testing.expectEqualStrings("global 'answer' already defined", env.last_error.?.string);
-    code[1] = opcode_err_nnil | (3 << 15);
-    try std.testing.expectError(error.InvalidConstant, prepare(std.testing.allocator, proto));
-}
-
-test "vararg validation rejects conflicting flags and prologue reentry" {
-    var code = [_]u32{
-        opcode_vararg_prep,
-        opcode_jmp | ((0xffffff - 2) << 7),
-        testAbc(opcode_return0, 0, 1, 0),
-    };
-    var proto: Prototype = .{
-        .code = &code,
-        .constants = &.{},
-        .max_stack = 1,
-        .parameter_count = 0,
-        .flags = 2,
-        .upvalue_count = 0,
-        .child_count = 0,
-    };
-    try std.testing.expectError(error.InvalidJumpTarget, prepare(std.testing.allocator, proto));
-    proto.flags = 3;
-    try std.testing.expectError(error.InvalidPrototype, prepare(std.testing.allocator, proto));
-    proto.flags = 2;
-    proto.parameter_count = 1;
-    try std.testing.expectError(error.InvalidPrototype, prepare(std.testing.allocator, proto));
-    proto.parameter_count = 0;
-    code[1] = opcode_get_vararg;
-    try std.testing.expectError(error.InvalidVarargPrep, prepare(std.testing.allocator, proto));
-    proto.flags = 1;
-    code[1] = testAbc(opcode_get_vararg, 0, 0, 1);
-    try std.testing.expectError(error.InvalidRegister, prepare(std.testing.allocator, proto));
 }
