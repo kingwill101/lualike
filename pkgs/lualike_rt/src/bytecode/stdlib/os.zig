@@ -149,9 +149,8 @@ pub fn Library(comptime Core: type) type {
 
         fn getenv(ctx: *Context, args: []const Value) anyerror![]const Value {
             const name = try text(ctx, args, 0, "getenv");
-            const name_z = try ctx.allocator.dupeZ(u8, name);
-            const value = std.c.getenv(name_z) orelse return one(ctx, .nil);
-            return one(ctx, .{ .string = try ctx.allocator.dupe(u8, std.mem.span(value)) });
+            const value = try @import("../../shared/process_environment.zig").get(ctx.allocator, name) orelse return one(ctx, .nil);
+            return one(ctx, .{ .string = value });
         }
 
         fn tmpname(ctx: *Context, _: []const Value) anyerror![]const Value {

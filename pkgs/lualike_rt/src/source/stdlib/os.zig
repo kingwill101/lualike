@@ -5,8 +5,6 @@ pub fn Library(comptime Core: type) type {
         const State = Core.State;
         const Value = Core.Value;
 
-        const std_c_getenv = @extern(*const fn ([*:0]u8) callconv(.c) ?[*:0]u8, .{ .name = "getenv" });
-
         pub fn stdOsClock(_: *State, _: [*]Value, _: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             const elapsed = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
             Core.lualike_pushnumber(&r[0], @as(f64, @floatFromInt(elapsed.nanoseconds)) / std.time.ns_per_s);
@@ -62,20 +60,11 @@ pub fn Library(comptime Core: type) type {
                 nr.* = 1;
                 return;
             };
-            const name = s.data[0..s.len];
-            var buf: [4096]u8 = undefined;
-            if (name.len >= buf.len) {
-                Core.lualike_pushnil(&r[0]);
-                nr.* = 1;
-                return;
-            }
-            @memcpy(buf[0..name.len], name);
-            buf[name.len] = 0;
-            if (std_c_getenv(@ptrCast(&buf))) |val| {
-                Core.lualike_pushcstring(&r[0], null, val);
-            } else {
-                Core.lualike_pushnil(&r[0]);
-            }
+            const value = @import("../../shared/process_environment.zig").get(Core.Alloc, s.data[0..s.len]) catch null;
+            if (value) |bytes| {
+                defer Core.Alloc.free(bytes);
+                Core.pushStr(&r[0], bytes);
+            } else Core.lualike_pushnil(&r[0]);
             nr.* = 1;
         }
 

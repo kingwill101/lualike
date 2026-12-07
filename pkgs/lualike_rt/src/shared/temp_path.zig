@@ -6,12 +6,15 @@ extern "rpcrt4" fn UuidCreate(*win.GUID) callconv(.winapi) i32;
 
 pub fn generate(allocator: std.mem.Allocator) ![]u8 {
     const windows = @import("builtin").os.tag == .windows;
-    const names: [3][*:0]const u8 = if (windows) .{ "TMP", "TEMP", "USERPROFILE" } else .{ "TMPDIR", "TEMP", "TMP" };
-    const directory = for (names) |name| {
-        if (std.c.getenv(name)) |path| {
-            if (path[0] != 0) break std.mem.span(path);
+    const names: [3][]const u8 = if (windows) .{ "TMP", "TEMP", "USERPROFILE" } else .{ "TMPDIR", "TEMP", "TMP" };
+    const configured = for (names) |name| {
+        if (try @import("process_environment.zig").get(allocator, name)) |path| {
+            if (path.len > 0) break path;
+            allocator.free(path);
         }
-    } else if (windows) "." else "/tmp";
+    } else null;
+    defer if (configured) |path| allocator.free(path);
+    const directory = configured orelse if (windows) "." else "/tmp";
     var random: [16]u8 = undefined;
     if (windows) {
         var guid: win.GUID = undefined;
