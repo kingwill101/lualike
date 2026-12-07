@@ -40,7 +40,6 @@ pub fn Library(comptime Core: type) type {
         }
 
         const c_fclose = @extern(*const fn (*anyopaque) callconv(.c) i32, .{ .name = "fclose" });
-        const c_fgets = @extern(*const fn ([*]u8, i32, *anyopaque) callconv(.c) ?[*]u8, .{ .name = "fgets" });
         const c_fwrite = @extern(*const fn ([*]const u8, usize, usize, *anyopaque) callconv(.c) usize, .{ .name = "fwrite" });
         const c_fflush = @extern(*const fn (*anyopaque) callconv(.c) i32, .{ .name = "fflush" });
 
@@ -103,11 +102,11 @@ pub fn Library(comptime Core: type) type {
         }
         pub fn stdIoRead(state: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             const h = streamForHandle(state.io_context, if (n >= 1 and args[0].type == .number) handle(args[0].payload.n) orelse return nilResult(r, nr) else state.default_input) orelse return nilResult(r, nr);
-            var buf: [4096]u8 = undefined;
-            if (c_fgets(@ptrCast(&buf), @as(i32, @intCast(buf.len)), h)) |_| {
-                const len = std.mem.indexOfScalar(u8, buf[0..], 0) orelse buf.len;
-                const trim = if (len > 0 and buf[len - 1] == 10) len - 1 else len;
-                Core.pushStr(&r[0], buf[0..trim]);
+            const line = platform.readLine(Core.Alloc, h, false) catch return nilResult(r, nr);
+            if (line) |bytes| {
+                defer Core.Alloc.free(bytes);
+                if (bytes.len > std.math.maxInt(i32)) return nilResult(r, nr);
+                Core.pushStr(&r[0], bytes);
             } else Core.lualike_pushnil(&r[0]);
             nr.* = 1;
         }

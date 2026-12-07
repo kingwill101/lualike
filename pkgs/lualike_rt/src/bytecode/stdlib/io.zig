@@ -163,24 +163,6 @@ pub fn Library(comptime Core: type) type {
             return userdata;
         }
 
-        fn readLine(ctx: *Context, stream: *anyopaque, keep_newline: bool) !?[]const u8 {
-            var buffer: std.ArrayList(u8) = .empty;
-            errdefer buffer.deinit(ctx.allocator);
-            while (true) {
-                const byte = c.fgetc(stream);
-                if (byte < 0) {
-                    if (buffer.items.len == 0) return null;
-                    break;
-                }
-                if (byte == '\n') {
-                    if (keep_newline) try buffer.append(ctx.allocator, '\n');
-                    break;
-                }
-                try buffer.append(ctx.allocator, @intCast(byte));
-            }
-            return try buffer.toOwnedSlice(ctx.allocator);
-        }
-
         pub fn debugConsole(ctx: *Context, _: []const Value) anyerror![]const Value {
             var scratch: std.ArrayList(Value) = .empty;
             defer scratch.deinit(ctx.environment.heap());
@@ -328,7 +310,7 @@ pub fn Library(comptime Core: type) type {
             const stream = try streamOf(ctx, userdata);
             c.clearerr(stream);
             if (formats.len == 0) {
-                const line = try readLine(ctx, stream, false);
+                const line = try platform.readLine(ctx.allocator, stream, false);
                 if (c.ferror(stream) != 0) return ioError(ctx, platform.lastError());
                 return one(ctx, if (line) |value| .{ .string = value } else .nil);
             }
@@ -337,8 +319,8 @@ pub fn Library(comptime Core: type) type {
                 const value: Value = switch (format) {
                     .string => |spec| blk: {
                         const kind = if (spec.len > 0 and spec[0] == '*') spec[1..] else spec;
-                        if (std.mem.startsWith(u8, kind, "l")) break :blk if (try readLine(ctx, stream, false)) |line| .{ .string = line } else .nil;
-                        if (std.mem.startsWith(u8, kind, "L")) break :blk if (try readLine(ctx, stream, true)) |line| .{ .string = line } else .nil;
+                        if (std.mem.startsWith(u8, kind, "l")) break :blk if (try platform.readLine(ctx.allocator, stream, false)) |line| .{ .string = line } else .nil;
+                        if (std.mem.startsWith(u8, kind, "L")) break :blk if (try platform.readLine(ctx.allocator, stream, true)) |line| .{ .string = line } else .nil;
                         if (std.mem.startsWith(u8, kind, "a")) break :blk .{ .string = try readAll(ctx, stream) };
                         if (std.mem.startsWith(u8, kind, "n")) break :blk (try readNumber(stream)) orelse .nil;
                         return fail(ctx, "invalid format");

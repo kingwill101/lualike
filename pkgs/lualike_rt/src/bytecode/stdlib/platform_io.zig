@@ -55,6 +55,24 @@ pub fn openPath(allocator: std.mem.Allocator, path: []const u8, mode: []const u8
     return OpenResult.fromFile(c.fopen(name_z.ptr, flags_z.ptr));
 }
 
+pub fn readLine(allocator: std.mem.Allocator, stream: *anyopaque, keep_newline: bool) !?[]u8 {
+    var buffer: std.ArrayList(u8) = .empty;
+    errdefer buffer.deinit(allocator);
+    while (true) {
+        const byte = c.fgetc(@ptrCast(@alignCast(stream)));
+        if (byte < 0) {
+            if (buffer.items.len == 0) return null;
+            break;
+        }
+        if (byte == '\n') {
+            if (keep_newline) try buffer.append(allocator, '\n');
+            break;
+        }
+        try buffer.append(allocator, @intCast(byte));
+    }
+    return try buffer.toOwnedSlice(allocator);
+}
+
 pub fn lastError() c_int {
     return std.c._errno().*;
 }

@@ -1125,6 +1125,33 @@ test "source standard streams remain borrowed across close and flush" {
     }
 }
 
+test "source line reads preserve binary bytes and consume exactly one line" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const long_line = "a" ** 4095 ++ "\x00tail";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lines", .data = long_line ++ "\n\nlast" });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "lines", testing.allocator);
+    defer testing.allocator.free(path);
+    const state = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(state);
+    var args = [_]Value{nilV()};
+    defer release(args[0]);
+    pushStr(&args[0], path);
+    var result = [_]Value{nilV()};
+    defer release(result[0]);
+    var count: i32 = 0;
+    io_lib.stdIoInput(state, &args, 1, &result, 1, &count);
+    try testing.expect(result[0].type == .number);
+    for ([_][]const u8{ long_line, "", "last" }) |expected| {
+        io_lib.stdIoRead(state, &args, 0, &result, 1, &count);
+        try testing.expect(result[0].type == .string);
+        const line = result[0].payload.s.?;
+        try testing.expectEqualSlices(u8, expected, line.data[0..line.len]);
+    }
+    io_lib.stdIoRead(state, &args, 0, &result, 1, &count);
+    try testing.expect(result[0].type == .nil);
+}
+
 test "source io.open and io.read preserve a complete Unicode path" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
