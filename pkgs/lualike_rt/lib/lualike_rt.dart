@@ -13,6 +13,7 @@ import 'package:lualike/lualike.dart' show LuaError;
 import 'package:dart_zig/dart_zig.dart' show NativeRequest, ReplyKind;
 
 import 'src/bindings.g.dart' as native;
+import 'src/callback_arguments.dart';
 
 export 'src/value_conversion.dart';
 export 'src/zig_lua_runtime.dart';
@@ -485,14 +486,14 @@ final class NativeLuaSession {
   int _dispatch(int id, int count) {
     _inCallback = true;
     try {
-      final args = List<Object?>.generate(count, (index) {
+      final fn = id >= 0
+          ? _functions[id]
+          : _services[NativeHostService.values[-id - 1]]!;
+      final args = decodeCallbackArguments(count, (index) {
         final status = native.lualike_session_callback_arg(_handle, index);
         if (status != 0) throw NativeLuaException(status, _errorMessage());
         return _bytecodeResult();
       });
-      final fn = id >= 0
-          ? _functions[id]
-          : _services[NativeHostService.values[-id - 1]]!;
       final result = fn(args);
       if (result is Future) {
         if (!_running)

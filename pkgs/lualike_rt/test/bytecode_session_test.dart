@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:lualike/lualike.dart';
 import 'package:lualike_rt/lualike_rt.dart';
+import 'package:lualike_rt/src/callback_arguments.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -12,6 +13,33 @@ void main() {
         .compileSource(source)
         .serializedBytes,
   );
+
+  test('partial callback decoding releases only undelivered handles', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    session.executeBytecode(compile('held = {}'));
+    final delivered = decodeCallbackArguments(
+      1,
+      (_) => session.getGlobal('held'),
+    );
+    final first = delivered.single as NativeLuaHandle;
+    addTearDown(first.release);
+    late NativeLuaHandle abandoned;
+    final failure = StateError('argument unavailable');
+    expect(
+      () => decodeCallbackArguments(3, (index) {
+        if (index == 0) return null;
+        if (index == 1)
+          return abandoned = session.getGlobal('held') as NativeLuaHandle;
+        throw failure;
+      }),
+      throwsA(same(failure)),
+    );
+    expect(abandoned.isReleased, isTrue);
+    expect(first.isReleased, isFalse);
+    session.setGlobal('alias', first);
+    expect(session.executeBytecode(compile('return held == alias')), isTrue);
+  });
 
   test('failed host service replacement preserves installed callbacks', () {
     final session = NativeLuaSession();
