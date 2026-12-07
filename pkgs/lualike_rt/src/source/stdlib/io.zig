@@ -39,7 +39,7 @@ pub fn Library(comptime Core: type) type {
 
         fn closeStream(stream: Stream) bool {
             switch (stream) {
-                .input => |input| input.close(Core.Alloc),
+                .input => |input| input.close(),
                 .stdio => |file| return c_fclose(file) == 0,
             }
             return true;
@@ -120,7 +120,7 @@ pub fn Library(comptime Core: type) type {
         pub fn stdIoRead(state: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             const h = streamForHandle(state.io_context, if (n >= 1 and args[0].type == .number) handle(args[0].payload.n) orelse return nilResult(r, nr) else state.default_input) orelse return nilResult(r, nr);
             const line = switch (h) {
-                .input => |input| input.readLine(Core.Alloc),
+                .input => |input| input.readLine(),
                 .stdio => |stream| platform.readLine(Core.Alloc, stream, false),
             } catch return nilResult(r, nr);
             if (line) |bytes| {
