@@ -272,6 +272,33 @@ test "sparse exponential keys have a cardinality-bounded sequence border" {
     try std.testing.expect(table.get(.{ .integer = border + 1 }) == .nil);
 }
 
+test "sequence length handles dense prefixes, holes, and extreme integer keys" {
+    var env: vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    const table = try env.newTable();
+    try std.testing.expectEqual(@as(i64, 0), table.length());
+
+    for (1..129) |index| try table.set(.{ .integer = @intCast(index) }, .{ .boolean = true });
+    try std.testing.expectEqual(@as(i64, 128), table.length());
+
+    try table.set(.{ .integer = 64 }, .nil);
+    const hole_border = table.length();
+    try std.testing.expect(hole_border == 63 or hole_border == 128);
+    if (hole_border == 63) {
+        try std.testing.expect(table.get(.{ .integer = 63 }) != .nil);
+        try std.testing.expect(table.get(.{ .integer = 64 }) == .nil);
+    } else {
+        try std.testing.expect(table.get(.{ .integer = 128 }) != .nil);
+        try std.testing.expect(table.get(.{ .integer = 129 }) == .nil);
+    }
+
+    try table.set(.{ .integer = std.math.maxInt(i64) }, .{ .boolean = true });
+    const extreme_border = table.length();
+    try std.testing.expect(extreme_border == 63 or extreme_border == 128);
+    try std.testing.expect(table.get(.{ .integer = extreme_border }) != .nil);
+    try std.testing.expect(table.get(.{ .integer = extreme_border + 1 }) == .nil);
+}
+
 test "preallocated backing is real storage with refundable entry credits" {
     var env: vm.Environment = .{ .allocator = std.testing.allocator };
     defer env.deinit();

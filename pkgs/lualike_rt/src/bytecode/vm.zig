@@ -3743,6 +3743,205 @@ test "suite math.lua bytecode" {
     );
 }
 
+test "suite attrib.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/attrib.lua",
+        "test/fixtures/checked_in_attrib.luac",
+        "dd2eb13be29628ac0268cddfafdc6a816edcba6552ae15e8637afc6a79742e52",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite goto.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/goto.lua",
+        "test/fixtures/checked_in_goto.luac",
+        "2e5168bba512878d4874398ba43d411741db0a68400a49818ec7b52ba62dc7cf",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite bwcoercion.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/bwcoercion.lua",
+        "test/fixtures/checked_in_bwcoercion.luac",
+        "e74cea2bb42125daca7f5536df31bb2684b74ffcbeb3b1198e31cc257aa659f6",
+        .{ .exact = "" },
+        &.{},
+    );
+}
+
+test "suite big.lua bytecode" {
+    try runPinnedSuiteResult(
+        "../lualike/luascripts/test/big.lua",
+        "test/fixtures/checked_in_big.luac",
+        "6396916f2f7c857cf1e1bfa70e5de58bbdbcf44984357c2c4d1578d33eee12e6",
+        .{ .suffix = "OK\n" },
+        &.{},
+        .{ .string = "a" },
+        true,
+    );
+}
+
+test "suite literals.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/literals.lua",
+        "test/fixtures/checked_in_literals.luac",
+        "ab77f2eb07f794cbb1d704000752fee994a10b6d865c5281f0050fdc149b5af3",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite files.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/files.lua",
+        "test/fixtures/checked_in_files.luac",
+        "11a9cbe993bababe8613d4c79e3eec40d5a9441201f5fe5e2c3258e110d21d14",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite calls.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/calls.lua",
+        "test/fixtures/checked_in_calls.luac",
+        "3f31e9beb48b5b8759a7391dd996b7fd96662a9193638f91578fbd2447a84421",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite gc.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/gc.lua",
+        "test/fixtures/checked_in_gc.luac",
+        "e1768dd5a40921af0e5d24b1d61c9fd4727c45716e28bf167246a45e38735a99",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite gengc.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/gengc.lua",
+        "test/fixtures/checked_in_gengc.luac",
+        "5a7a6e525752c97221fbabc4ea4374692e59b3167f6f836d10ceffef16574e03",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite tracegc.lua bytecode" {
+    try runPinnedSuiteAnyResult(
+        "../lualike/luascripts/test/tracegc.lua",
+        "test/fixtures/checked_in_tracegc.luac",
+        "b064a642e2d5d22c2101ec4fe0a5d805ba633ca5b69470d20ec48b4ee5ca360b",
+        .{ .exact = "" },
+        &.{},
+    );
+}
+
+test "suite verybig.lua bytecode" {
+    try runPinnedSuiteResult(
+        "../lualike/luascripts/test/verybig.lua",
+        "test/fixtures/checked_in_verybig.luac",
+        "2b6d30c69cbe6974068881108eae297bdedd275b429be8ec614bf5f8ee89707e",
+        .{ .suffix = "OK\n" },
+        &.{},
+        .{ .integer = 10 },
+        true,
+    );
+}
+
+test "suite nextvar.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/nextvar.lua",
+        "test/fixtures/checked_in_nextvar.luac",
+        "a49a917beb9e5c000d60baed697cefcdcb4ca985bba27b71d587cff8776b5029",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite code.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/code.lua",
+        "test/fixtures/checked_in_code.luac",
+        "b63335ff980dd318f1cc4aa81bbd54952afc7ac3688c7d9042ea4c45e9993663",
+        .{ .exact = "\n >>> testC not active: skipping opcode tests <<<\n" },
+        &.{},
+    );
+}
+
+test "suite coroutine.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/coroutine.lua",
+        "test/fixtures/checked_in_coroutine.luac",
+        "d38f7fa8570abb09154d9bf0d8cea34fee08953f0880f3e9c5a641a826c6dfc9",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite locals.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/locals.lua",
+        "test/fixtures/checked_in_locals.luac",
+        "18ae6afd83f3380f38481735f5dc079f31ef2cd86e76f69e55be9f7f4b19fd33",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite db.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/db.lua",
+        "test/fixtures/checked_in_db.luac",
+        "a4e59a005a260d14929778ef422014d11bbf8560744008afc6bc133f93446d88",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite errors.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/errors.lua",
+        "test/fixtures/checked_in_errors.luac",
+        "9f3f3900c26a3dca32b12e3b4b21b90c9defdb5b9568cc63c3f8f8dfc8f98369",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
+test "suite cstack.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/cstack.lua",
+        "test/fixtures/checked_in_cstack.luac",
+        "52ad964a0cf6161c58161d9dd0fcbec81bec949fb7ebd4ea1201c5c978df899c",
+        .{ .suffix = "OK\n" },
+        &.{.{
+            .name = "tracegc",
+            .source_path = "../lualike/luascripts/test/tracegc.lua",
+            .chunk_path = "test/fixtures/checked_in_tracegc.luac",
+            .source_hash = "b064a642e2d5d22c2101ec4fe0a5d805ba633ca5b69470d20ec48b4ee5ca360b",
+        }},
+    );
+}
+
+test "suite heavy.lua bytecode" {
+    try runPinnedSuite(
+        "../lualike/luascripts/test/heavy.lua",
+        "test/fixtures/checked_in_heavy.luac",
+        "fe806b885b962d67a1856d65c2d5cc0d0c2aa7c105b8321ced41498bdb1e2f8d",
+        .{ .suffix = "OK\n" },
+        &.{},
+    );
+}
+
 test "compiled condition preserves locals and global side effects" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -3753,6 +3952,40 @@ test "compiled condition preserves locals and global side effects" {
     const value = try executeWithEnvironment(arena.allocator(), prototype.*, &env);
     try std.testing.expectEqualDeep(@as(?Constant, .{ .integer = 10 }), value);
     try std.testing.expectEqualDeep(Constant{ .boolean = true }, (try env.globalTable()).get(.{ .string = "IX" }));
+}
+
+test "Lua length operator handles dense, sparse, and extreme integer keys" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try openLibraries(&env);
+
+    const source =
+        \\local empty = {}
+        \\assert(#empty == 0)
+        \\local dense = {}
+        \\for i = 1, 128 do
+        \\  dense[i] = true
+        \\  assert(#dense == i)
+        \\end
+        \\dense[64] = nil
+        \\local hole = #dense
+        \\assert(hole == 63 or hole == 128)
+        \\local sparse = {}
+        \\for bit = 0, 62 do sparse[1 << bit] = true end
+        \\local border = #sparse
+        \\assert(border > 0 and border <= 63)
+        \\assert(sparse[border] and not sparse[border + 1])
+        \\sparse[math.maxinteger] = true
+        \\border = #sparse
+        \\assert(border > 0 and border <= 64)
+        \\assert(sparse[border] and not sparse[border + 1])
+        \\return true
+    ;
+    const prototype = try @import("compiler.zig").compile(arena.allocator(), source);
+    const result = try executeWithEnvironment(arena.allocator(), prototype.*, &env);
+    try std.testing.expectEqualDeep(@as(?Constant, .{ .boolean = true }), result);
 }
 
 test "NOT preserves aliased nonboolean operands before writing its result" {
@@ -3875,36 +4108,6 @@ test "failed code admission rolls back unpublished literal strings" {
     try std.testing.expectEqual(@as(i64, 0), result.integer);
 }
 
-test "suite goto.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/goto.lua",
-        "test/fixtures/checked_in_goto.luac",
-        "2e5168bba512878d4874398ba43d411741db0a68400a49818ec7b52ba62dc7cf",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite nextvar.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/nextvar.lua",
-        "test/fixtures/checked_in_nextvar.luac",
-        "a49a917beb9e5c000d60baed697cefcdcb4ca985bba27b71d587cff8776b5029",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
-test "suite coroutine.lua bytecode" {
-    try runPinnedSuite(
-        "../lualike/luascripts/test/coroutine.lua",
-        "test/fixtures/checked_in_coroutine.luac",
-        "d38f7fa8570abb09154d9bf0d8cea34fee08953f0880f3e9c5a641a826c6dfc9",
-        .{ .suffix = "OK\n" },
-        &.{},
-    );
-}
-
 test "suite strings.lua bytecode" {
     try runPinnedSuite(
         "../lualike/luascripts/test/strings.lua",
@@ -3933,6 +4136,7 @@ test "suite events.lua bytecode" {
         .{ .suffix = "OK\n" },
         &.{},
         .{ .integer = 12 },
+        true,
     );
 }
 
@@ -4027,7 +4231,17 @@ fn runPinnedSuite(
     expected: PinnedOutput,
     dependencies: []const PinnedModule,
 ) !void {
-    try runPinnedSuiteResult(source_path, chunk_path, source_hash, expected, dependencies, null);
+    try runPinnedSuiteResult(source_path, chunk_path, source_hash, expected, dependencies, null, true);
+}
+
+fn runPinnedSuiteAnyResult(
+    source_path: []const u8,
+    chunk_path: []const u8,
+    source_hash: []const u8,
+    expected: PinnedOutput,
+    dependencies: []const PinnedModule,
+) !void {
+    try runPinnedSuiteResult(source_path, chunk_path, source_hash, expected, dependencies, null, false);
 }
 
 fn runPinnedSuiteResult(
@@ -4037,6 +4251,7 @@ fn runPinnedSuiteResult(
     expected: PinnedOutput,
     dependencies: []const PinnedModule,
     expected_result: ?Constant,
+    check_result: bool,
 ) !void {
     const bytes = try readPinnedChunk(source_path, chunk_path, source_hash);
     defer std.testing.allocator.free(bytes);
@@ -4076,7 +4291,7 @@ fn runPinnedSuiteResult(
         }
         return err;
     };
-    try std.testing.expectEqualDeep(expected_result, result);
+    if (check_result) try std.testing.expectEqualDeep(expected_result, result);
     switch (expected) {
         .exact => |text| try std.testing.expectEqualStrings(text, output.bytes.items),
         .suffix => |text| try std.testing.expect(std.mem.endsWith(u8, output.bytes.items, text)),

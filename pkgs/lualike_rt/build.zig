@@ -50,7 +50,7 @@ pub fn build(b: *std.Build) void {
 
     // Runtime unit tests, executed by `zig build test`.
     const test_mod = b.createModule(.{
-        .root_source_file = b.path("src/lualike_rt.zig"),
+        .root_source_file = b.path("src/test_root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
