@@ -2404,28 +2404,7 @@ const Execution = struct {
 
 const Completion = union(enum) { root: ?Constant, resumed };
 
-fn runtimeErrorMessage(err: anyerror) []const u8 {
-    return switch (err) {
-        error.CallChainLimit => "'__call' chain too long",
-        error.CallTypeError => "attempt to call a non-function value",
-        error.ArithmeticTypeError => "attempt to perform arithmetic on a non-number value",
-        error.IntegerDivisionByZero => "attempt to divide by zero",
-        error.IntegerModuloByZero => "attempt to perform 'n%0'",
-        error.NotInteger => "number has no integer representation",
-        error.TableTypeError => "attempt to index a non-table value",
-        error.IndexChainLimit => "'__index' chain too long; possible loop",
-        error.NewIndexChainLimit => "'__newindex' chain too long; possible loop",
-        error.LengthTypeError => "attempt to get length of an unsupported value",
-        error.NilTableKey => "table index is nil",
-        error.NaNTableKey => "table index is NaN",
-        error.ForStepZero => "'for' step is zero",
-        error.CallDepthExceeded => "stack overflow",
-        error.NativeCallDepthExceeded => "C stack overflow",
-        error.InvalidToStringResult => "'__tostring' must return a string",
-        error.InvalidNextKey => "invalid key to 'next'",
-        else => @errorName(err),
-    };
-}
+const runtimeErrorMessage = @import("runtime_errors.zig").message;
 
 fn rootResult(value: ?Constant, environment: ?*Environment) !?Constant {
     if (value) |result| {
