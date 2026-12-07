@@ -18,6 +18,11 @@ FILE *lualike_standard_stream(int fd) {
 
 int lualike_errno(void) { return errno; }
 
+int lualike_setvbuf(FILE *stream, int mode, size_t size, int default_size) {
+    const int modes[] = { _IONBF, _IOFBF, _IOLBF };
+    return setvbuf(stream, NULL, modes[mode], default_size ? BUFSIZ : size);
+}
+
 int lualike_file_seek(FILE *stream, int origin, int64_t offset, int64_t *position) {
     const int whence[] = { SEEK_SET, SEEK_CUR, SEEK_END };
 #ifdef _WIN32

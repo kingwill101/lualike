@@ -19,6 +19,7 @@ const c = struct {
     extern fn ungetc(byte: c_int, stream: *anyopaque) c_int;
     extern fn fflush(stream: ?*anyopaque) c_int;
     extern fn lualike_file_seek(stream: *anyopaque, origin: c_int, offset: i64, position: *i64) c_int;
+    extern fn lualike_setvbuf(stream: *anyopaque, mode: c_int, size: usize, default_size: c_int) c_int;
     extern fn lualike_errno() c_int;
     extern fn clearerr(stream: *anyopaque) void;
     extern fn ferror(stream: *anyopaque) c_int;
@@ -260,10 +261,10 @@ pub fn Library(comptime Core: type) type {
                 const value: Value = switch (format) {
                     .string => |spec| blk: {
                         const kind = if (spec.len > 0 and spec[0] == '*') spec[1..] else spec;
-                        if (std.mem.eql(u8, kind, "l")) break :blk if (try readLine(ctx, stream, false)) |line| .{ .string = line } else .nil;
-                        if (std.mem.eql(u8, kind, "L")) break :blk if (try readLine(ctx, stream, true)) |line| .{ .string = line } else .nil;
-                        if (std.mem.eql(u8, kind, "a")) break :blk .{ .string = try readAll(ctx, stream) };
-                        if (std.mem.eql(u8, kind, "n")) break :blk (try readNumber(stream)) orelse .nil;
+                        if (std.mem.startsWith(u8, kind, "l")) break :blk if (try readLine(ctx, stream, false)) |line| .{ .string = line } else .nil;
+                        if (std.mem.startsWith(u8, kind, "L")) break :blk if (try readLine(ctx, stream, true)) |line| .{ .string = line } else .nil;
+                        if (std.mem.startsWith(u8, kind, "a")) break :blk .{ .string = try readAll(ctx, stream) };
+                        if (std.mem.startsWith(u8, kind, "n")) break :blk (try readNumber(stream)) orelse .nil;
                         return fail(ctx, "invalid format");
                     },
                     .integer, .number => blk: {
@@ -310,6 +311,23 @@ pub fn Library(comptime Core: type) type {
 
         fn methodWrite(ctx: *Context, args: []const Value) anyerror![]const Value {
             return writeFile(ctx, try fileArg(ctx, args, 0, "write"), args[1..]);
+        }
+
+        fn setvbuf(ctx: *Context, args: []const Value) anyerror![]const Value {
+            const file = try fileArg(ctx, args, 0, "setvbuf");
+            const stream = try streamOf(ctx, file);
+            const name = try text(ctx, args, 1, "setvbuf");
+            const mode: c_int = if (std.mem.eql(u8, name, "no")) 0 else if (std.mem.eql(u8, name, "full")) 1 else if (std.mem.eql(u8, name, "line")) 2 else return fail(ctx, "invalid buffer mode");
+            const default_size = args.len < 3 or args[2] == .nil;
+            const size: i64 = if (default_size) 0 else switch (args[2]) {
+                .integer => |n| n,
+                .number => |n| shared.integerFromFloat(n) catch return fail(ctx, "buffer size must be an integer"),
+                .string => |s| shared.integerFromString(s) catch return fail(ctx, "buffer size must be an integer"),
+                else => return fail(ctx, "buffer size must be an integer"),
+            };
+            if (c.lualike_setvbuf(stream, mode, @truncate(@as(u64, @bitCast(size))), @intFromBool(default_size)) != 0)
+                return ioError(ctx, c.lualike_errno());
+            return one(ctx, .{ .boolean = true });
         }
 
         fn seek(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -512,7 +530,7 @@ pub fn Library(comptime Core: type) type {
             try methods.set(.{ .string = "write" }, .{ .native = methodWrite });
             try methods.set(.{ .string = "lines" }, .{ .native = methodLines });
             try methods.set(.{ .string = "read" }, .{ .native = methodRead });
-            inline for (.{ "flush", "seek" }) |name|
+            inline for (.{ "flush", "seek", "setvbuf" }) |name|
                 try methods.set(.{ .string = name }, .{ .native = @field(@This(), name) });
             const meta = try env.newTable();
             try meta.set(.{ .string = "__index" }, .{ .table = methods });
@@ -588,6 +606,8 @@ test "writes return the actual stream and seek uses its buffered position" {
     var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = arena.allocator(), .output = &results };
     const file = (try Io.tmpfile(&ctx, &.{}))[0];
     results.clearRetainingCapacity();
+    try std.testing.expect((try Io.setvbuf(&ctx, &.{ file, .{ .string = "line" } }))[0].boolean);
+    results.clearRetainingCapacity();
     _ = try Io.output(&ctx, &.{file});
     results.clearRetainingCapacity();
     try std.testing.expectEqual(file.userdata, (try Io.write(&ctx, &.{.{ .string = "abc" }}))[0].userdata);
@@ -600,7 +620,7 @@ test "writes return the actual stream and seek uses its buffered position" {
     results.clearRetainingCapacity();
     try std.testing.expectEqual(@as(i64, 0), (try Io.seek(&ctx, &.{ file, .{ .string = "set" } }))[0].integer);
     results.clearRetainingCapacity();
-    try std.testing.expectEqualStrings("aZc", (try Io.methodRead(&ctx, &.{ file, .{ .string = "a" } }))[0].string);
+    try std.testing.expectEqualStrings("aZc", (try Io.methodRead(&ctx, &.{ file, .{ .string = "*all" } }))[0].string);
 }
 
 test "numeric reads preserve delimiters, bound tokens and probe EOF" {
