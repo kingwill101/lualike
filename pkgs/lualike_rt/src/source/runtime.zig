@@ -1059,6 +1059,40 @@ pub fn pushStr(r: *Value, s: []const u8) void {
     lualike_pushstring(r, null, @ptrCast(@constCast(s.ptr)), @as(i32, @intCast(s.len)));
 }
 
+test "tripwire failed source output registration preserves the file and default" {
+    const wire = @import("stdlib/io.zig").tripwire;
+    defer wire.reset();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "existing", .data = "keep" });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "existing", testing.allocator);
+    defer testing.allocator.free(path);
+    const state = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(state);
+    var args = [_]Value{nilV()};
+    defer release(args[0]);
+    pushStr(&args[0], path);
+    var result = [_]Value{nilV()};
+    defer release(result[0]);
+    var count: i32 = 0;
+    for ([_]wire.FailPoint{ .create_registry, .reserve_handle }) |point| {
+        wire.errorAlways(point, error.OutOfMemory);
+        io_lib.stdIoOutput(state, &args, 1, &result, 1, &count);
+        try testing.expect(result[0].type == .nil);
+        try wire.end(.reset);
+        try testing.expectEqual(@as(u32, 1), state.default_output);
+        if (state.io_context) |files| {
+            try testing.expectEqual(@as(u32, 3), files.next);
+            try testing.expectEqual(@as(u32, 0), files.streams.count());
+        }
+        const bytes = try tmp.dir.readFileAlloc(testing.io, "existing", testing.allocator, .limited(16));
+        defer testing.allocator.free(bytes);
+        try testing.expectEqualStrings("keep", bytes);
+    }
+    io_lib.stdIoOutput(state, &args, 1, &result, 1, &count);
+    try testing.expect(result[0].type == .number and result[0].payload.n == 3);
+}
+
 test "source file defaults are local to each state and closed handles retire" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

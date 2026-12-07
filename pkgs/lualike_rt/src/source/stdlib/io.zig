@@ -1,6 +1,7 @@
 const std = @import("std");
 const platform = @import("../../bytecode/stdlib/platform_io.zig");
 
+pub const tripwire = @import("../../testing/tripwire.zig").module(enum { create_registry, reserve_handle }, error{OutOfMemory});
 const Input = @import("file_input.zig");
 const Stream = union(enum) {
     input: *Input,
@@ -64,12 +65,14 @@ pub fn Library(comptime Core: type) type {
 
         fn openPath(state: *State, path: []const u8, mode: []const u8) ?u32 {
             const files = state.io_context orelse blk: {
+                tripwire.check(.create_registry) catch return null;
                 const files = Core.Alloc.create(Files) catch return null;
                 files.* = .{};
                 state.io_context = files;
                 break :blk files;
             };
             if (files.next == std.math.maxInt(u32)) return null;
+            tripwire.check(.reserve_handle) catch return null;
             files.streams.ensureUnusedCapacity(Core.Alloc, 1) catch return null;
             const stream: Stream = if (std.mem.eql(u8, mode, "r")) .{ .input = Input.open(Core.Alloc, path) catch return null } else switch (platform.openPath(Core.Alloc, path, mode) catch return null) {
                 .stream => |stream| .{ .stdio = stream },
