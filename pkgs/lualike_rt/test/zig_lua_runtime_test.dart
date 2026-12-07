@@ -23,6 +23,7 @@ class DelayedFiles extends FileManager {
 
 class RecordingDevice implements IODevice {
   final bytes = <int>[];
+  final reads = <String>[];
   int flushes = 0;
   int closes = 0;
   BufferMode? buffering;
@@ -49,8 +50,10 @@ class RecordingDevice implements IODevice {
   }
 
   @override
-  Future<ReadResult> read([String format = 'l']) async =>
-      ReadResult(LuaString.fromBytes([255, 0]));
+  Future<ReadResult> read([String format = 'l']) async {
+    reads.add(format);
+    return ReadResult(LuaString.fromBytes([255, 0]));
+  }
   @override
   Future<WriteResult> writeBytes(List<int> value) async {
     await Future<void>.delayed(Duration.zero);
@@ -281,7 +284,12 @@ void main() {
       local bad, msg, code = io.open("missing")
       assert(bad == nil and msg:find("fixture missing") and code == 0)
       local f = assert(io.open("first", "w+"))
-      assert(f:setvbuf("line", 128)); assert(f:write(f:read(2)) == f)
+      assert(f:setvbuf("line", 128))
+      assert(not pcall(f.read, f, 2.5))
+      assert(not pcall(f.read, f, -1))
+      assert(not pcall(f.read, f, "*unknown"))
+      assert(f:write(f:read(2.0)) == f)
+      f:read("*all", "*Line")
       assert(f:flush()); assert(f:seek("end", -1) == 20)
       assert(f:close() and io.type(f) == "closed file")
       held = io.output("second")
@@ -291,6 +299,7 @@ void main() {
     '''),
       true,
     );
+    expect(opened['first']!.reads, ['2', 'a', 'L']);
     expect(opened['first']!.bytes, [255, 0]);
     expect(opened['first']!.buffering, BufferMode.line);
     expect(opened['first']!.closes, 1);
@@ -668,13 +677,14 @@ void main() {
       addTearDown(lua.close);
       final result = await lua.execute('''
       local value = require("remote").answer
-      local input = io.read(2)
+      local input = io.read(2.0)
       io.write(input)
       print(value)
       io.flush()
       return value + os.time()
     ''');
       expect(result, 84);
+      expect(device.reads, ['2']);
       expect(device.bytes, [255, 0, 52, 50, 10]);
       expect(device.flushes, 1);
       expect(files.reads, 1);

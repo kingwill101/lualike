@@ -294,54 +294,52 @@ pub fn Library(comptime Core: type) type {
             return readFormats(ctx, try fileArg(ctx, args, 0, "read"), args[1..]);
         }
 
+        fn readFormat(ctx: *Context, value: Value) !Value {
+            const count = switch (value) {
+                .integer => |n| n,
+                .number => |n| shared.integerFromFloat(n) catch return fail(ctx, "number has no integer representation"),
+                .string => |spec| {
+                    const kind = if (std.mem.startsWith(u8, spec, "*")) spec[1..] else spec;
+                    if (kind.len == 0 or std.mem.indexOfScalar(u8, "lLan", kind[0]) == null) return fail(ctx, "invalid format");
+                    return .{ .string = kind[0..1] };
+                },
+                else => return fail(ctx, "invalid format"),
+            };
+            if (count < 0) return fail(ctx, "invalid format");
+            return .{ .integer = count };
+        }
+
         fn readFormats(ctx: *Context, userdata: *Userdata, formats: []const Value) ![]const Value {
             if (userdata.closed) return fail(ctx, "attempt to use a closed file");
+            const requested: []const Value = if (formats.len == 0) &.{.{ .string = "l" }} else formats;
             try stream_tripwire.check(.read_results);
-            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), @max(1, formats.len));
-            if (userdata.host_id != null or (ctx.environment.provides(.stdin_read) and userdata.closer == null and userdata.file.?.handle == std.Io.File.stdin().handle)) {
-                const requested: []const Value = if (formats.len == 0) &.{.{ .string = "l" }} else formats;
-                for (requested) |format| {
-                    const value = if (userdata.host_id) |id| try ctx.environment.service(.file_read, &.{ .{ .integer = id }, format }) else try ctx.environment.service(.stdin_read, &.{format});
-                    ctx.output.appendAssumeCapacity(value);
-                    if (value == .nil) break;
-                }
-                return ctx.output.items;
-            }
-            const stream = try streamOf(ctx, userdata);
-            c.clearerr(stream);
-            if (formats.len == 0) {
-                const line = try platform.readLine(ctx.allocator, stream, false);
-                if (c.ferror(stream) != 0) return ioError(ctx, platform.lastError());
-                return one(ctx, if (line) |value| .{ .string = value } else .nil);
-            }
-            var results: usize = 0;
-            for (formats) |format| {
-                const value: Value = switch (format) {
-                    .string => |spec| blk: {
-                        const kind = if (spec.len > 0 and spec[0] == '*') spec[1..] else spec;
-                        if (std.mem.startsWith(u8, kind, "l")) break :blk if (try platform.readLine(ctx.allocator, stream, false)) |line| .{ .string = line } else .nil;
-                        if (std.mem.startsWith(u8, kind, "L")) break :blk if (try platform.readLine(ctx.allocator, stream, true)) |line| .{ .string = line } else .nil;
-                        if (std.mem.startsWith(u8, kind, "a")) break :blk .{ .string = (try readBytes(ctx, stream, null)).? };
-                        if (std.mem.startsWith(u8, kind, "n")) break :blk (try readNumber(stream)) orelse .nil;
-                        return fail(ctx, "invalid format");
-                    },
-                    .integer, .number => blk: {
-                        const count: i64 = switch (format) {
-                            .integer => |n| n,
-                            .number => |n| shared.integerFromFloat(n) catch return fail(ctx, "number has no integer representation"),
+            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), requested.len);
+            const host_stdin = userdata.host_id == null and ctx.environment.provides(.stdin_read) and
+                userdata.closer == null and userdata.file.?.handle == std.Io.File.stdin().handle;
+            const stream = if (userdata.host_id == null and !host_stdin) try streamOf(ctx, userdata) else null;
+            if (stream) |file| c.clearerr(file);
+            for (requested) |raw| {
+                const format = try readFormat(ctx, raw);
+                const value = if (stream) |file| blk: {
+                    const result: Value = switch (format) {
+                        .integer => |count| if (try readBytes(ctx, file, @intCast(count))) |bytes| .{ .string = bytes } else .nil,
+                        .string => |kind| switch (kind[0]) {
+                            'l', 'L' => if (try platform.readLine(ctx.allocator, file, kind[0] == 'L')) |line| .{ .string = line } else .nil,
+                            'a' => .{ .string = (try readBytes(ctx, file, null)).? },
+                            'n' => (try readNumber(file)) orelse .nil,
                             else => unreachable,
-                        };
-                        if (count < 0) return fail(ctx, "invalid format");
-                        break :blk if (try readBytes(ctx, stream, @intCast(count))) |bytes| .{ .string = bytes } else .nil;
-                    },
-                    else => return fail(ctx, "invalid format"),
-                };
-                if (c.ferror(stream) != 0) return ioError(ctx, platform.lastError());
+                        },
+                        else => unreachable,
+                    };
+                    if (c.ferror(file) != 0) return ioError(ctx, platform.lastError());
+                    break :blk result;
+                } else if (userdata.host_id) |id|
+                    try ctx.environment.service(.file_read, &.{ .{ .integer = id }, format })
+                else
+                    try ctx.environment.service(.stdin_read, &.{format});
                 ctx.output.appendAssumeCapacity(value);
-                results += 1;
                 if (value == .nil) break;
             }
-            if (results == 0) return one(ctx, .nil);
             return ctx.output.items;
         }
 
