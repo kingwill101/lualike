@@ -7,6 +7,7 @@ import 'dart:io';
 import 'package:lualike/src/compile/pipeline.dart';
 import 'package:lualike/src/config.dart';
 import 'package:lualike/src/executor.dart';
+import 'package:lualike/src/ir/serialization.dart';
 import 'package:lualike/src/lua_bytecode/disassembler.dart';
 import 'package:lualike/src/lua_bytecode/instruction.dart';
 import 'package:lualike/src/lua_bytecode/opcode.dart';
@@ -67,17 +68,27 @@ void main() {
           phases.add(phase);
         },
       ).compileSource(source);
-      expect(phases, [
-        'parse',
-        'compile',
-        'serialize IR',
-        'lower',
-        'serialize chunk',
-      ]);
+      expect(phases, ['parse', 'compile', 'lower', 'serialize chunk']);
       expect(
         measured.serializedBytes,
         CompilePipeline(config: config).compileSource(source).serializedBytes,
       );
+    });
+    test('IR target reports serialization and returns the encoded chunk', () {
+      final phases = <String>[];
+      final artifact =
+          CompilePipeline(
+                config: const CompilePipelineConfig(
+                  target: CompileBackend.lualikeIR,
+                  dumpIr: true,
+                ),
+                onPhase: (phase, elapsed) => phases.add(phase),
+              ).compileSource('return 42')
+              as LualikeIrArtifact;
+      expect(phases, ['parse', 'compile', 'serialize IR']);
+      expect(artifact.serializedBytes, serializeLualikeIrChunk(artifact.chunk));
+      expect(artifact.disassembly, isNotEmpty);
+      expect(artifact.ssaDisassembly, isNotEmpty);
     });
     test('empty table constructor still allocates under folding', () async {
       await executeCode(

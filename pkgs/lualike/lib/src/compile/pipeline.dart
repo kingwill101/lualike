@@ -353,12 +353,6 @@ final class CompilePipeline {
       onPhase!('compile', timer.elapsed);
       timer.reset();
     }
-    final irBytes = serializeLualikeIrChunk(irChunk);
-    if (timer != null) {
-      onPhase!('serialize IR', timer.elapsed);
-      timer.reset();
-    }
-
     String? disassembly;
     String? ssaDisassembly;
     if (config.dumpIr) {
@@ -397,6 +391,9 @@ final class CompilePipeline {
       );
     }
 
+    timer?.reset();
+    final irBytes = serializeLualikeIrChunk(irChunk);
+    if (timer != null) onPhase!('serialize IR', timer.elapsed);
     return LualikeIrArtifact(
       chunk: irChunk,
       serializedBytes: irBytes,
