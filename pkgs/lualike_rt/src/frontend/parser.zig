@@ -214,10 +214,10 @@ pub const Lexer = struct {
     fn skipSpace(self: *Lexer) error{UnterminatedString}!void {
         while (self.pos < self.source.len) {
             const c = self.source[self.pos];
-            if (c == ' ' or c == '\t') {
-                self.pos += 1;
-            } else if (c == '\n' or c == '\r') {
+            if (c == '\n' or c == '\r') {
                 self.consumeNewline();
+            } else if (std.ascii.isWhitespace(c)) {
+                self.pos += 1;
             } else if (c == '-' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '-') {
                 self.pos += 2;
                 try self.skipComment();
@@ -2350,6 +2350,16 @@ test "parser bounds nested shorthand table constructors" {
     var p = Parser.init(source.items);
     defer p.deinit();
     try testing.expectError(error.ParseError, p.parseCompleteChunk());
+}
+
+test "lexer accepts vertical tab and form feed without advancing the line" {
+    var lexer = Lexer.init("\x0b\x0c x\x0c\x0b\r\ny");
+    const x = try lexer.next();
+    try testing.expectEqualStrings("x", lexer.slice(x));
+    try testing.expectEqual(@as(u32, 1), x.line);
+    const y = try lexer.next();
+    try testing.expectEqualStrings("y", lexer.slice(y));
+    try testing.expectEqual(@as(u32, 2), y.line);
 }
 
 test "parser diagnostics count mixed newline pairs once" {
