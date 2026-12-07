@@ -1,6 +1,19 @@
 const std = @import("std");
 const platform = @import("../../bytecode/stdlib/platform_io.zig");
 
+fn streamForHandle(handle: usize) ?*anyopaque {
+    if (handle <= 2) return platform.standardStream(@intCast(handle));
+    return @ptrFromInt(handle);
+}
+
+test "source standard handles reuse the process stream" {
+    for (0..3) |fd| {
+        const stream = platform.standardStream(@intCast(fd)) orelse return error.MissingStandardStream;
+        try std.testing.expectEqual(stream, streamForHandle(fd).?);
+        try std.testing.expectEqual(stream, streamForHandle(fd).?);
+    }
+}
+
 pub fn Library(comptime Core: type) type {
     return struct {
         const State = Core.State;
@@ -11,18 +24,12 @@ pub fn Library(comptime Core: type) type {
 
         const c_fclose = @extern(*const fn (*anyopaque) callconv(.c) i32, .{ .name = "fclose" });
         const c_fgets = @extern(*const fn ([*]u8, i32, *anyopaque) callconv(.c) ?[*]u8, .{ .name = "fgets" });
-        const c_fwrite = @extern(*const fn ([*]u8, usize, usize, *anyopaque) callconv(.c) usize, .{ .name = "fwrite" });
-        const c_fprintf = @extern(*const fn (*anyopaque, [*:0]u8, ...) callconv(.c) i32, .{ .name = "fprintf" });
+        const c_fwrite = @extern(*const fn ([*]const u8, usize, usize, *anyopaque) callconv(.c) usize, .{ .name = "fwrite" });
         const c_fflush = @extern(*const fn (*anyopaque) callconv(.c) i32, .{ .name = "fflush" });
-        const c_fdopen = @extern(*const fn (i32, [*:0]u8) callconv(.c) ?*anyopaque, .{ .name = "fdopen" });
 
-        fn fdopen(fd: i32) *anyopaque {
-            const mode: [*:0]u8 = if (fd == 0) @ptrCast(@constCast("r")) else @ptrCast(@constCast("w"));
-            return c_fdopen(fd, mode) orelse @ptrFromInt(@as(usize, @intCast(fd)));
-        }
-        fn get(h: usize) *anyopaque {
-            if (h <= 2) return fdopen(@as(i32, @intCast(h)));
-            return @ptrFromInt(h);
+        fn nilResult(r: [*]Value, nr: *i32) void {
+            Core.lualike_pushnil(&r[0]);
+            nr.* = 1;
         }
 
         fn openPath(path: []const u8, mode: []const u8) ?*anyopaque {
@@ -56,13 +63,14 @@ pub fn Library(comptime Core: type) type {
         pub fn stdIoClose(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             if (n >= 1 and args[0].type == .number) {
                 const h = @as(usize, @intFromFloat(args[0].payload.n));
-                if (h != 0) _ = c_fclose(@ptrFromInt(h));
+                if (h <= 2) return nilResult(r, nr);
+                if (c_fclose(@ptrFromInt(h)) != 0) return nilResult(r, nr);
             }
             Core.lualike_pushboolean(&r[0], true);
             nr.* = 1;
         }
         pub fn stdIoRead(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-            const h = get(if (n >= 1 and args[0].type == .number) @as(usize, @intFromFloat(args[0].payload.n)) else 0);
+            const h = streamForHandle(if (n >= 1 and args[0].type == .number) @as(usize, @intFromFloat(args[0].payload.n)) else 0) orelse return nilResult(r, nr);
             var buf: [4096]u8 = undefined;
             if (c_fgets(@ptrCast(&buf), @as(i32, @intCast(buf.len)), h)) |_| {
                 const len = std.mem.indexOfScalar(u8, buf[0..], 0) orelse buf.len;
@@ -73,10 +81,10 @@ pub fn Library(comptime Core: type) type {
         }
         pub fn stdIoWrite(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
             var arg_start: usize = 0;
-            const h = get(if (n >= 1 and args[0].type == .number) blk: {
+            const h = streamForHandle(if (n >= 1 and args[0].type == .number) blk: {
                 arg_start = 1;
                 break :blk @as(usize, @intFromFloat(args[0].payload.n));
-            } else 1);
+            } else 1) orelse return nilResult(r, nr);
             var written: usize = 0;
             for (arg_start..@as(usize, @intCast(n))) |i| {
                 if (args[i].type == .string) {
@@ -84,17 +92,15 @@ pub fn Library(comptime Core: type) type {
                 } else if (args[i].type == .number) {
                     var fmt_buf: [64]u8 = undefined;
                     const fmt_s = std.fmt.bufPrint(&fmt_buf, "{d}", .{args[i].payload.n}) catch "";
-                    fmt_buf[fmt_s.len] = 0;
-                    _ = c_fprintf(h, @ptrCast(&fmt_buf));
-                    written += fmt_s.len;
+                    written += c_fwrite(fmt_s.ptr, 1, fmt_s.len, h);
                 }
             }
             Core.lualike_pushnumber(&r[0], @as(f64, @floatFromInt(written)));
             nr.* = 1;
         }
         pub fn stdIoFlush(_: *State, args: [*]Value, n: i32, r: [*]Value, _: i32, nr: *i32) callconv(.c) void {
-            const h = get(if (n >= 1 and args[0].type == .number) @as(usize, @intFromFloat(args[0].payload.n)) else 1);
-            _ = c_fflush(h);
+            const h = streamForHandle(if (n >= 1 and args[0].type == .number) @as(usize, @intFromFloat(args[0].payload.n)) else 1) orelse return nilResult(r, nr);
+            if (c_fflush(h) != 0) return nilResult(r, nr);
             Core.lualike_pushboolean(&r[0], true);
             nr.* = 1;
         }

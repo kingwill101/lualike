@@ -1097,6 +1097,24 @@ pub fn pushStr(r: *Value, s: []const u8) void {
     lualike_pushstring(r, null, @ptrCast(@constCast(s.ptr)), @as(i32, @intCast(s.len)));
 }
 
+test "source standard streams remain borrowed across close and flush" {
+    const state = lualike_newstate() orelse return error.NoState;
+    defer lualike_freestate(state);
+    var args = [_]Value{nilV()};
+    var result = [_]Value{nilV()};
+    var count: i32 = 0;
+    for (0..3) |fd| {
+        lualike_pushnumber(&args[0], @floatFromInt(fd));
+        io_lib.stdIoClose(state, &args, 1, &result, 1, &count);
+        try testing.expect(result[0].type == .nil);
+        if (fd == 0) continue;
+        for (0..3) |_| {
+            io_lib.stdIoFlush(state, &args, 1, &result, 1, &count);
+            try testing.expect(result[0].type == .boolean and result[0].payload.b);
+        }
+    }
+}
+
 test "source io.open and io.read preserve a complete Unicode path" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
