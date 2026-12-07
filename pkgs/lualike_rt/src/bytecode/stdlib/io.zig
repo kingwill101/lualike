@@ -516,27 +516,28 @@ pub fn Library(comptime Core: type) type {
             return one(ctx, .{ .string = if (args[0].userdata.closed) "closed file" else "file" });
         }
 
+        fn defaultFile(ctx: *Context, args: []const Value, comptime direction: enum { input, output }) ![]const Value {
+            const reading = direction == .input;
+            try reserveOperationResults(ctx);
+            const selected = if (args.len == 0 or args[0] == .nil)
+                (if (reading) try defaultInput(ctx) else try defaultOutput(ctx))
+            else if (args[0] == .string)
+                try openPath(ctx, args[0].string, if (reading) "r" else "w")
+            else blk: {
+                const file = try fileArg(ctx, args, 0, @tagName(direction));
+                if (file.closed) return fail(ctx, "attempt to use a closed file");
+                break :blk file;
+            };
+            if (reading) ctx.environment.io_input = selected else ctx.environment.io_output = selected;
+            return one(ctx, .{ .userdata = selected });
+        }
+
         fn input(ctx: *Context, args: []const Value) anyerror![]const Value {
-            if (args.len > 0 and args[0] != .nil) {
-                if (args[0] == .userdata) {
-                    ctx.environment.io_input = args[0].userdata;
-                } else if (args[0] == .string) {
-                    ctx.environment.io_input = try openPath(ctx, args[0].string, "r");
-                } else _ = try fileArg(ctx, args, 0, "input");
-            }
-            return one(ctx, .{ .userdata = try defaultInput(ctx) });
+            return defaultFile(ctx, args, .input);
         }
 
         fn output(ctx: *Context, args: []const Value) anyerror![]const Value {
-            try reserveOperationResults(ctx);
-            if (args.len > 0 and args[0] != .nil) {
-                if (args[0] == .userdata) {
-                    ctx.environment.io_output = args[0].userdata;
-                } else if (args[0] == .string) {
-                    ctx.environment.io_output = try openPath(ctx, args[0].string, "w");
-                } else _ = try fileArg(ctx, args, 0, "output");
-            }
-            return one(ctx, .{ .userdata = try defaultOutput(ctx) });
+            return defaultFile(ctx, args, .output);
         }
 
         fn nextLine(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -1062,4 +1063,49 @@ test "host files close exactly once if result or iterator setup fails" {
     try std.testing.expectEqual(2, env.takeRetiredFile());
     try std.testing.expectEqual(0, env.takeRetiredFile());
     try std.testing.expectEqual(1, host.closes);
+}
+
+test "default file selection preserves the previous device when a replacement fails" {
+    const Vm = @import("../vm.zig");
+    const Io = Library(Vm);
+    const Provider = struct {
+        opens: usize = 0,
+        mode: []const u8 = "",
+        fn call(raw: *anyopaque, op: Vm.Environment.Service, args: []const Vm.Constant) anyerror!Vm.Constant {
+            if (op != .file_open) return error.UnexpectedService;
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.opens += 1;
+            self.mode = args[1].string;
+            if (std.mem.eql(u8, args[0].string, "missing")) return .{ .string = "missing" };
+            return .{ .integer = @intCast(self.opens) };
+        }
+    };
+    var host: Provider = .{};
+    var env: Vm.Environment = .{ .allocator = std.testing.allocator, .host = .{ .context = &host }, .service_call = Provider.call, .service_mask = std.math.maxInt(u32) };
+    defer env.deinit();
+    var results: std.ArrayList(Vm.Constant) = .empty;
+    defer results.deinit(env.heap());
+    var ctx: Vm.NativeContext = .{ .environment = &env, .allocator = std.testing.allocator, .output = &results };
+    defer stream_tripwire.reset();
+    inline for (.{ Io.input, Io.output }, .{ "r", "w" }) |select, mode| {
+        const previous = (try select(&ctx, &.{}))[0].userdata;
+        results.clearRetainingCapacity();
+        const opens = host.opens;
+        stream_tripwire.errorAlways(.operation_results, error.OutOfMemory);
+        try std.testing.expectError(error.OutOfMemory, select(&ctx, &.{.{ .string = "valid" }}));
+        try stream_tripwire.end(.reset);
+        try std.testing.expectEqual(opens, host.opens);
+        try std.testing.expectError(error.LuaError, select(&ctx, &.{.{ .string = "missing" }}));
+        const closed = try env.newFileUserdata(null);
+        closed.closed = true;
+        try std.testing.expectError(error.LuaError, select(&ctx, &.{.{ .userdata = closed }}));
+        try std.testing.expectEqual(previous, (try select(&ctx, &.{.nil}))[0].userdata);
+        results.clearRetainingCapacity();
+        const selected = (try select(&ctx, &.{.{ .string = "valid" }}))[0].userdata;
+        try std.testing.expectEqualStrings(mode, host.mode);
+        try std.testing.expect(selected != previous);
+        results.clearRetainingCapacity();
+        try std.testing.expectEqual(selected, (try select(&ctx, &.{}))[0].userdata);
+        results.clearRetainingCapacity();
+    }
 }
