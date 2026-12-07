@@ -186,6 +186,8 @@ void main() {
       final ssa = LualikeIrSsaFunction.fromPrototype(prototype);
 
       expect(ssa.cfg.blocks.length, equals(1));
+      expect(ssa.cfg.immediateDominatorByBlock, isEmpty);
+      expect(ssa.cfg.dominanceFrontierByBlock, isEmpty);
       expect(ssa.blocks.single.entryValues, isEmpty);
       expect(ssa.blocks.single.exitValues, isEmpty);
       expect(ssa.blocks.single.hasPhis, isFalse);

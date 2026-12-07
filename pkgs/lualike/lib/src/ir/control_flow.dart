@@ -43,15 +43,17 @@ final class LualikeIrControlFlowGraph {
     required this.prototype,
     required this.blocks,
     required this.blockIndexByPc,
-    required this.immediateDominatorByBlock,
-    required this.dominanceFrontierByBlock,
   });
 
   final LualikeIrPrototype prototype;
   final List<LualikeIrBasicBlock> blocks;
   final Map<int, int> blockIndexByPc;
-  final Map<int, int?> immediateDominatorByBlock;
-  final Map<int, List<int>> dominanceFrontierByBlock;
+  late final _DominanceAnalysis _dominance = _computeDominanceAnalysis(blocks);
+
+  Map<int, int?> get immediateDominatorByBlock =>
+      _dominance.immediateDominators;
+  Map<int, List<int>> get dominanceFrontierByBlock =>
+      _dominance.dominanceFrontiers;
 
   /// Instruction offsets where a new basic block starts (or the stream ends).
   static Set<int> blockLeaders(List<LualikeIrInstruction> instructions) {
@@ -118,8 +120,6 @@ final class LualikeIrControlFlowGraph {
         prototype: prototype,
         blocks: const <LualikeIrBasicBlock>[emptyBlock],
         blockIndexByPc: const <int, int>{},
-        immediateDominatorByBlock: const <int, int?>{},
-        dominanceFrontierByBlock: const <int, List<int>>{},
       );
     }
 
@@ -149,8 +149,6 @@ final class LualikeIrControlFlowGraph {
         prototype: prototype,
         blocks: const <LualikeIrBasicBlock>[emptyBlock],
         blockIndexByPc: const <int, int>{},
-        immediateDominatorByBlock: const <int, int?>{},
-        dominanceFrontierByBlock: const <int, List<int>>{},
       );
     }
 
@@ -214,14 +212,10 @@ final class LualikeIrControlFlowGraph {
       );
     }
 
-    final dominance = _computeDominanceAnalysis(finalizedBlocks);
-
     return LualikeIrControlFlowGraph._(
       prototype: prototype,
       blocks: List<LualikeIrBasicBlock>.unmodifiable(finalizedBlocks),
       blockIndexByPc: Map<int, int>.unmodifiable(blockIndexByPc),
-      immediateDominatorByBlock: dominance.immediateDominators,
-      dominanceFrontierByBlock: dominance.dominanceFrontiers,
     );
   }
 
@@ -436,7 +430,7 @@ final class _BlockSpec {
 }
 
 _DominanceAnalysis _computeDominanceAnalysis(List<LualikeIrBasicBlock> blocks) {
-  if (blocks.isEmpty) {
+  if (blocks.isEmpty || blocks.first.isEmpty) {
     return const _DominanceAnalysis(
       immediateDominators: <int, int?>{},
       dominanceFrontiers: <int, List<int>>{},
