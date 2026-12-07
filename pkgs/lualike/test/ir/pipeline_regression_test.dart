@@ -56,6 +56,29 @@ LuaBytecodePrototypeDisassembly _findPrototypeAtLine(
 /// Regressions for the default IR+SSA → lua_bytecode pipeline.
 void main() {
   group('luaBytecodeOptimized pipeline', () {
+    test('timing reports compiler phases without changing the chunk', () {
+      final phases = <String>[];
+      final config = CompilePipelineConfig.luaBytecodeOptimized();
+      const source = 'return 6 * 7';
+      final measured = CompilePipeline(
+        config: config,
+        onPhase: (phase, elapsed) {
+          expect(elapsed.isNegative, isFalse);
+          phases.add(phase);
+        },
+      ).compileSource(source);
+      expect(phases, [
+        'parse',
+        'compile',
+        'serialize IR',
+        'lower',
+        'serialize chunk',
+      ]);
+      expect(
+        measured.serializedBytes,
+        CompilePipeline(config: config).compileSource(source).serializedBytes,
+      );
+    });
     test('empty table constructor still allocates under folding', () async {
       await executeCode(
         'local mt = {}; function mt.__gc(o) end; '

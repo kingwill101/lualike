@@ -62,6 +62,7 @@ class TestResult {
   final List<String> output;
   final List<String> errors;
   final bool timedOut;
+  final Map<String, Duration> phases;
 
   TestResult({
     required this.fileName,
@@ -70,6 +71,7 @@ class TestResult {
     required this.output,
     required this.errors,
     this.timedOut = false,
+    this.phases = const {},
   });
 
   bool get passed => exitCode == 0;
@@ -457,6 +459,8 @@ Future<List<TestResult>> runTests({
     // as relative paths under luascripts/test/.
     final workingDir = Directory.current.path;
 
+    final phases = <String, Duration>{};
+    File? phaseReport;
     Directory? chunkDirectory;
     late final TestResult result;
     final streamOutput = verbose;
@@ -476,17 +480,24 @@ Future<List<TestResult>> runTests({
           : initCode;
       File? serializedChunk;
       if (nativeBytecode) {
+        final ioTimer = Stopwatch()..start();
         final testSource =
             inlineCode ?? latin1.decode(await File(targetPath!).readAsBytes());
         final source = '$initCode; $testSource';
+        phases['read source'] = ioTimer.elapsed;
         final chunk = CompilePipeline(
+          onPhase: (name, duration) => phases[name] = duration,
           config: CompilePipelineConfig.luaBytecodeOptimized(),
         ).compileSource(source, chunkName: '=$file');
+        ioTimer.reset();
         chunkDirectory = await Directory.systemTemp.createTemp(
           'lualike-bytecode-',
         );
         serializedChunk = File(path.join(chunkDirectory.path, 'chunk.luac'));
         await serializedChunk.writeAsBytes(chunk.serializedBytes);
+        phases['write chunk'] = ioTimer.elapsed;
+        phaseReport = File(path.join(chunkDirectory.path, 'timings.json'));
+        environment['LUALIKE_BYTECODE_TIMING_FILE'] = phaseReport.path;
         processArgs.add(serializedChunk.path);
       } else {
         processArgs.add('-e');
@@ -500,6 +511,7 @@ Future<List<TestResult>> runTests({
         processArgs.add(targetPath!);
       }
 
+      final childTimer = Stopwatch()..start();
       final process = await Process.start(
         binaryPath,
         processArgs,
@@ -545,6 +557,23 @@ Future<List<TestResult>> runTests({
               },
             );
       stopwatch.stop();
+      if (phaseReport != null) {
+        final child = childTimer.elapsed;
+        if (!timedOut && await phaseReport.exists()) {
+          final measures =
+              jsonDecode(await phaseReport.readAsString())
+                  as Map<String, dynamic>;
+          var overhead = child;
+          for (final entry in measures.entries) {
+            final duration = Duration(microseconds: entry.value as int);
+            phases[entry.key] = duration;
+            overhead -= duration;
+          }
+          phases['process overhead'] = overhead;
+        } else {
+          phases['child process (unsplit)'] = child;
+        }
+      }
 
       // Get collected output
       final stdout = await stdoutFuture;
@@ -558,6 +587,7 @@ Future<List<TestResult>> runTests({
         fileName: file,
         exitCode: exitCode,
         duration: stopwatch.elapsed,
+        phases: phases,
         output: stdout,
         errors: stderr,
         timedOut: timedOut,
@@ -568,6 +598,7 @@ Future<List<TestResult>> runTests({
         fileName: file,
         exitCode: 1,
         duration: stopwatch.elapsed,
+        phases: phases,
         output: const [],
         errors: ['Test preparation/execution failed: $error'],
       );
@@ -578,6 +609,7 @@ Future<List<TestResult>> runTests({
     }
 
     results.add(result);
+    printPhaseTimings('Timing', phases);
 
     // Print result status
     if (result.passed) {
@@ -636,6 +668,15 @@ Future<List<TestResult>> runTests({
   return results;
 }
 
+void printPhaseTimings(String label, Map<String, Duration> phases) {
+  if (phases.isEmpty) return;
+  final values = phases.entries.map((entry) {
+    final ms = entry.value.inMicroseconds / 1000;
+    return '${entry.key}=${ms.toStringAsFixed(2)}';
+  });
+  console.writeln('  $label (ms): ${values.join(', ')}');
+}
+
 /// Print a summary of all test results
 void printTestSummary(List<TestResult> results) {
   final totalTests = results.length;
@@ -658,6 +699,14 @@ void printTestSummary(List<TestResult> results) {
   console.writeln(
     Style().foreground(Colors.green).render("Passed: $passedTests"),
   );
+
+  final phases = <String, Duration>{};
+  for (final result in results) {
+    for (final entry in result.phases.entries) {
+      phases[entry.key] = (phases[entry.key] ?? Duration.zero) + entry.value;
+    }
+  }
+  printPhaseTimings('Recorded phase totals', phases);
 
   if (failedTests > 0) {
     console.writeln(

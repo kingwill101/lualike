@@ -281,7 +281,10 @@ final class CompilePipeline {
   /// Configuration for this pipeline instance.
   final CompilePipelineConfig config;
 
-  CompilePipeline({CompilePipelineConfig? config})
+  /// Receives elapsed wall time for each completed compiler phase.
+  final void Function(String phase, Duration elapsed)? onPhase;
+
+  CompilePipeline({CompilePipelineConfig? config, this.onPhase})
     : config = config ?? const CompilePipelineConfig();
 
   /// Builds the list of compiler passes based on configuration.
@@ -309,6 +312,7 @@ final class CompilePipeline {
   ///
   /// Returns the compilation artifact for the target backend.
   CompileArtifact compile(Program program) {
+    final timer = onPhase == null ? null : (Stopwatch()..start());
     final gotoError = GotoLabelValidator().checkGotoLabelViolations(program);
     if (gotoError != null) {
       throw Exception(gotoError);
@@ -340,7 +344,15 @@ final class CompilePipeline {
       validateIrChunkRegisterBudget(irChunk);
     }
 
+    if (timer != null) {
+      onPhase!('compile', timer.elapsed);
+      timer.reset();
+    }
     final irBytes = serializeLualikeIrChunk(irChunk);
+    if (timer != null) {
+      onPhase!('serialize IR', timer.elapsed);
+      timer.reset();
+    }
 
     String? disassembly;
     String? ssaDisassembly;
@@ -359,11 +371,16 @@ final class CompilePipeline {
         luaChunk = lua_bc.LuaBytecodePeepholePass().optimize(luaChunk);
       }
 
+      if (timer != null) {
+        onPhase!('lower', timer.elapsed);
+        timer.reset();
+      }
       final luaBytes = serializeLuaBytecodeChunk(
         luaChunk,
         stripDebug: config.stripDebug,
       );
 
+      if (timer != null) onPhase!('serialize chunk', timer.elapsed);
       return LuaBytecodeArtifact(
         chunk: luaChunk,
         serializedBytes: luaBytes,
@@ -452,7 +469,9 @@ final class CompilePipeline {
     String source, {
     String chunkName = '=(compile pipeline)',
   }) {
+    final timer = onPhase == null ? null : (Stopwatch()..start());
     final program = parse(source, url: chunkName);
+    if (timer != null) onPhase!('parse', timer.elapsed);
     return compile(program);
   }
 }

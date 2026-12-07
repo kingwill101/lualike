@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'dart:typed_data';
+import 'dart:convert';
 
 import 'package:args/args.dart';
 import 'package:lualike_rt/lualike_rt.dart';
@@ -17,10 +17,21 @@ Future<void> main(List<String> arguments) async {
     }
     final session = NativeLuaSession();
     try {
-      session.executeBytecode(
-        Uint8List.fromList(await File(options.rest.single).readAsBytes()),
-        discardResult: true,
-      );
+      final report = Platform.environment['LUALIKE_BYTECODE_TIMING_FILE'];
+      final timer = report == null ? null : (Stopwatch()..start());
+      final bytes = await File(options.rest.single).readAsBytes();
+      final read = timer?.elapsedMicroseconds;
+      timer?.reset();
+      try {
+        session.executeBytecode(bytes, discardResult: true);
+      } finally {
+        if (report != null) {
+          final execute = timer!.elapsedMicroseconds;
+          await File(report).writeAsString(
+            jsonEncode({'read chunk': read, 'load + execute': execute}),
+          );
+        }
+      }
     } finally {
       session.close();
     }
