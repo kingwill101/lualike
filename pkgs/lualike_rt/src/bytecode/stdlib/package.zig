@@ -2,8 +2,9 @@
 //!
 //! Owns the module registry helpers (`package.loaded`, `package.preload`),
 //! search paths, searchers, and the `require` implementation. Lua-file loading
-//! uses the shared libc-backed file helper so no host `std.Io` is required.
+//! uses the configured module provider or the standalone Zig filesystem.
 const std = @import("std");
+const wire = @import("../../testing/tripwire.zig").module(enum { require_results }, error{OutOfMemory});
 const files = @import("files.zig");
 
 pub fn Library(comptime Core: type) type {
@@ -196,6 +197,9 @@ pub fn Library(comptime Core: type) type {
             const cached = cache.get(.{ .string = name });
             if (Core.truthy(cached)) return one(ctx, try resultValue(ctx, cached));
 
+            // Searchers and loaders can perform I/O and mutate the session.
+            try wire.check(.require_results);
+            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), 2);
             const package = try packageTable(ctx);
             const searchers = package.get(.{ .string = "searchers" });
             if (searchers != .table) return fail(ctx, "'package.searchers' must be a table");
@@ -228,16 +232,15 @@ pub fn Library(comptime Core: type) type {
                     switch (outcome) {
                         .absent => continue,
                         .found => |found| {
-                            const held = try ctx.root(&.{ found.loader, found.data });
+                            const data = try ctx.environment.ownValue(found.data);
+                            const held = try ctx.root(&.{ found.loader, data });
                             defer held.deinit();
-                            const returned = try ctx.callOne(found.loader, &.{ args[0], found.data });
+                            const returned = try ctx.callOne(found.loader, &.{ args[0], data });
                             if (returned != .nil) try cache.set(.{ .string = name }, returned);
                             if (cache.get(.{ .string = name }) == .nil)
                                 try cache.set(.{ .string = name }, .{ .boolean = true });
                             const module = cache.get(.{ .string = name });
-                            try ctx.output.appendSlice(ctx.environment.heap(), &.{
-                                module, try ctx.environment.ownValue(found.data),
-                            });
+                            ctx.output.appendSliceAssumeCapacity(&.{ module, data });
                             return ctx.output.items;
                         },
                         .missing => |message| {
@@ -276,6 +279,42 @@ pub fn Library(comptime Core: type) type {
                 .nil, .{ .string = if (exists) "dynamic libraries not supported" else try std.fmt.allocPrint(ctx.allocator, "cannot load {s}", .{args[0].string}) }, .{ .string = if (exists) "init" else "absent" },
             });
             return ctx.output.items;
+        }
+
+        test "require reserves results before provider lookup and reads a virtual module once" {
+            const Provider = struct {
+                reads: usize = 0,
+                fn call(raw: *anyopaque, op: Core.Environment.Service, args: []const Value) anyerror!Value {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try std.testing.expectEqual(Core.Environment.Service.module_file, op);
+                    try std.testing.expectEqualStrings("example.lua", args[0].string);
+                    self.reads += 1;
+                    return .{ .string = "return 42" };
+                }
+            };
+            var provider: Provider = .{};
+            var env: Core.Environment = .{
+                .allocator = std.testing.allocator,
+                .host = .{ .context = &provider },
+                .service_call = Provider.call,
+                .service_mask = @as(u32, 1) << @intFromEnum(Core.Environment.Service.module_file),
+            };
+            defer env.deinit();
+            try Core.openLibraries(&env);
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var output: std.ArrayList(Value) = .empty;
+            defer output.deinit(env.heap());
+            var ctx: Context = .{ .environment = &env, .allocator = arena.allocator(), .output = &output };
+            defer wire.reset();
+            wire.errorAlways(.require_results, error.OutOfMemory);
+            try std.testing.expectError(error.OutOfMemory, requireModule(&ctx, &.{.{ .string = "example" }}));
+            try wire.end(.reset);
+            try std.testing.expectEqual(0, provider.reads);
+            const chunk = try @import("../compiler.zig").compile(arena.allocator(), "local m, path = require('example'); return m == 42 and path == 'example.lua' and require('example') == m");
+            const result = try Core.executeWithEnvironment(arena.allocator(), chunk.*, &env);
+            try std.testing.expect(result.?.boolean);
+            try std.testing.expectEqual(1, provider.reads);
         }
 
         pub fn install(env: *Core.Environment) !void {
