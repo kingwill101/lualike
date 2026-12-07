@@ -16,6 +16,28 @@ const calendar = @cImport({
 });
 const Tm = calendar.struct_tm;
 
+// Gregorian dates repeat every 400 years. Project into a cycle starting at
+// 1970 so Zig's unsigned epoch helpers can also decode pre-epoch dates.
+fn utcFields(stamp: i64) ?Tm {
+    const days = @divFloor(stamp, std.time.s_per_day);
+    const cycle_days = 146097;
+    const day: std.time.epoch.EpochDay = .{ .day = @intCast(@mod(days, cycle_days)) };
+    const year_day = day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const clock: std.time.epoch.DaySeconds = .{ .secs = @intCast(@mod(stamp, std.time.s_per_day)) };
+    return .{
+        .tm_year = std.math.cast(c_int, @divFloor(days, cycle_days) * 400 + year_day.year - 1900) orelse return null,
+        .tm_mon = @intFromEnum(month_day.month) - 1,
+        .tm_mday = @as(c_int, month_day.day_index) + 1,
+        .tm_hour = clock.getHoursIntoDay(),
+        .tm_min = clock.getMinutesIntoHour(),
+        .tm_sec = clock.getSecondsIntoMinute(),
+        .tm_wday = @intCast(@mod(days + 4, 7)),
+        .tm_yday = year_day.day,
+        .tm_isdst = 0,
+    };
+}
+
 pub fn Library(comptime Core: type) type {
     return struct {
         const Value = Core.Constant;
@@ -60,19 +82,19 @@ pub fn Library(comptime Core: type) type {
             return one(ctx, .{ .number = @as(f64, @floatFromInt(ns)) / std.time.ns_per_s });
         }
 
-        fn wallClock(ctx: *Context) !calendar.time_t {
+        fn wallClock(ctx: *Context) !i64 {
             if (!ctx.environment.provides(.wall_clock)) {
                 const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io());
-                return std.math.cast(calendar.time_t, @divFloor(now.nanoseconds, std.time.ns_per_s)) orelse error.InvalidHostClock;
+                return std.math.cast(i64, @divFloor(now.nanoseconds, std.time.ns_per_s)) orelse error.InvalidHostClock;
             }
             const stamp = try ctx.environment.service(.wall_clock, &.{});
             if (stamp != .integer) return error.InvalidHostClock;
-            return std.math.cast(calendar.time_t, stamp.integer) orelse error.InvalidHostClock;
+            return stamp.integer;
         }
 
         fn time(ctx: *Context, args: []const Value) anyerror![]const Value {
             if (args.len == 0 or args[0] == .nil)
-                return one(ctx, .{ .integer = @intCast(try wallClock(ctx)) });
+                return one(ctx, .{ .integer = try wallClock(ctx) });
             if (args[0] != .table) return fail(ctx, "bad argument #1 to 'time' (table expected)");
             const table = args[0].table;
             const field = struct {
@@ -103,6 +125,11 @@ pub fn Library(comptime Core: type) type {
             const stamp = calendar.mktime(&tm);
             if (stamp == -1) return fail(ctx, "time result cannot be represented");
             // Like Lua, write the normalized fields back into the table.
+            try setDateFields(table, &tm);
+            return one(ctx, .{ .integer = @intCast(stamp) });
+        }
+
+        fn setDateFields(table: *Core.Table, tm: *const Tm) !void {
             try table.set(.{ .string = "year" }, .{ .integer = @as(i64, tm.tm_year) + 1900 });
             try table.set(.{ .string = "month" }, .{ .integer = @as(i64, tm.tm_mon) + 1 });
             try table.set(.{ .string = "day" }, .{ .integer = tm.tm_mday });
@@ -112,7 +139,6 @@ pub fn Library(comptime Core: type) type {
             try table.set(.{ .string = "wday" }, .{ .integer = @as(i64, tm.tm_wday) + 1 });
             try table.set(.{ .string = "yday" }, .{ .integer = @as(i64, tm.tm_yday) + 1 });
             try table.set(.{ .string = "isdst" }, .{ .boolean = tm.tm_isdst > 0 });
-            return one(ctx, .{ .integer = @intCast(stamp) });
         }
 
         fn difftime(ctx: *Context, args: []const Value) anyerror![]const Value {
@@ -155,29 +181,23 @@ pub fn Library(comptime Core: type) type {
             var format_string: []const u8 = "%c";
             if (args.len > 0 and args[0] != .nil)
                 format_string = try text(ctx, args, 0, "date");
-            const stamp: calendar.time_t = if (args.len > 1)
-                @intCast(try integer(ctx, args, 1, "date"))
-            else
-                try wallClock(ctx);
+            const stamp = if (args.len > 1) try integer(ctx, args, 1, "date") else try wallClock(ctx);
             const utc = format_string.len > 0 and format_string[0] == '!';
             const spec = if (utc) format_string[1..] else format_string;
-            var stamp_value = stamp;
-            const tm_pointer = if (utc) calendar.gmtime(&stamp_value) else calendar.localtime(&stamp_value);
-            const tm: *const Tm = tm_pointer orelse return fail(ctx, "date result cannot be represented");
-            if (std.mem.eql(u8, spec, "*t")) {
+            const as_table = std.mem.eql(u8, spec, "*t");
+            const tm: Tm = if (utc and as_table)
+                utcFields(stamp) orelse return fail(ctx, "date result cannot be represented")
+            else blk: {
+                const native_stamp = std.math.cast(calendar.time_t, stamp) orelse return fail(ctx, "date result cannot be represented");
+                const fields = if (utc) calendar.gmtime(&native_stamp) else calendar.localtime(&native_stamp);
+                break :blk (fields orelse return fail(ctx, "date result cannot be represented")).*;
+            };
+            if (as_table) {
                 const table = try ctx.environment.newTable();
-                try table.set(.{ .string = "year" }, .{ .integer = @as(i64, tm.tm_year) + 1900 });
-                try table.set(.{ .string = "month" }, .{ .integer = @as(i64, tm.tm_mon) + 1 });
-                try table.set(.{ .string = "day" }, .{ .integer = tm.tm_mday });
-                try table.set(.{ .string = "hour" }, .{ .integer = tm.tm_hour });
-                try table.set(.{ .string = "min" }, .{ .integer = tm.tm_min });
-                try table.set(.{ .string = "sec" }, .{ .integer = tm.tm_sec });
-                try table.set(.{ .string = "wday" }, .{ .integer = @as(i64, tm.tm_wday) + 1 });
-                try table.set(.{ .string = "yday" }, .{ .integer = @as(i64, tm.tm_yday) + 1 });
-                try table.set(.{ .string = "isdst" }, .{ .boolean = tm.tm_isdst > 0 });
+                try setDateFields(table, &tm);
                 return one(ctx, .{ .table = table });
             }
-            return one(ctx, .{ .string = try format(ctx, spec, tm) });
+            return one(ctx, .{ .string = try format(ctx, spec, &tm) });
         }
 
         fn getenv(ctx: *Context, args: []const Value) anyerror![]const Value {
