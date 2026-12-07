@@ -117,7 +117,19 @@ pub fn Environment(comptime Value: type, comptime Function: type, comptime Cell:
             } else if (self.output) |sink| {
                 try sink.write(sink.context, bytes);
             } else {
-                // Match the existing native source runtime's default sink.
+                try @import("stdlib/platform_io.zig").writeStdout(bytes);
+            }
+        }
+
+        pub fn writeErrorOutput(self: *Self, bytes: []const u8) !void {
+            if (self.provides(.stderr_write)) {
+                _ = try self.service(.stderr_write, &.{.{ .string = bytes }});
+                if (self.provides(.stderr_flush)) _ = try self.service(.stderr_flush, &.{});
+            } else if (self.stderr) |sink| {
+                try sink.write(sink.context, bytes);
+            } else if (self.output != null or self.provides(.stdout_write)) {
+                try self.writeOutput(bytes);
+            } else {
                 std.debug.print("{s}", .{bytes});
             }
         }
@@ -761,4 +773,35 @@ test "executing bytecode arenas survive collection and release after their last 
     try env.collectLuaHeap(&.{}, &.{});
     try std.testing.expectEqual(0, env.code_arenas.items.len);
     try std.testing.expectEqual(budget, env.code_budget);
+}
+
+test "a failed warning write propagates before flushing the injected error stream" {
+    const vm = @import("vm.zig");
+    const Provider = struct {
+        const wire = @import("../testing/tripwire.zig").module(enum { write }, error{WriteFailed});
+        flushes: usize = 0,
+
+        fn call(raw: *anyopaque, op: vm.Environment.Service, args: []const vm.Constant) anyerror!vm.Constant {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (op) {
+                .stderr_write => {
+                    try wire.check(.write);
+                    try std.testing.expectEqualStrings("warning", args[0].string);
+                },
+                .stderr_flush => self.flushes += 1,
+                else => return error.UnexpectedService,
+            }
+            return .nil;
+        }
+    };
+    var host: Provider = .{};
+    var env: vm.Environment = .{ .allocator = std.testing.allocator, .host = .{ .context = &host }, .service_call = Provider.call, .service_mask = std.math.maxInt(u32) };
+    defer env.deinit();
+    defer Provider.wire.reset();
+    Provider.wire.errorAlways(.write, error.WriteFailed);
+    try std.testing.expectError(error.WriteFailed, env.writeErrorOutput("warning"));
+    try Provider.wire.end(.reset);
+    try std.testing.expectEqual(0, host.flushes);
+    try env.writeErrorOutput("warning");
+    try std.testing.expectEqual(1, host.flushes);
 }

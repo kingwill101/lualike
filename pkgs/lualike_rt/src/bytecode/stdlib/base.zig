@@ -399,7 +399,10 @@ pub fn Library(comptime Core: type) type {
                     try message.writer.writeAll(try Core.valueText(&buf, value));
                 }
                 try message.writer.writeByte('\n');
-                try @import("io.zig").Library(Core).writeAndFlush(ctx, message.written());
+                if (ctx.environment.provides(.stderr_write) or ctx.environment.stderr != null)
+                    try ctx.environment.writeErrorOutput(message.written())
+                else
+                    try @import("io.zig").Library(Core).writeAndFlush(ctx, message.written());
             }
             return &.{};
         }

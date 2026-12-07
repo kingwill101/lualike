@@ -457,6 +457,26 @@ void main() {
     expect(input.lines, isEmpty);
   });
 
+  test('explicit error output receives warnings and finalizer errors', () async {
+    final output = RecordingDevice();
+    final errors = RecordingDevice();
+    final lua = LuaLike(
+      runtime: ZigLuaRuntime(output: output, errorOutput: errors),
+    );
+    addTearDown(lua.close);
+    await lua.execute('''
+      print("normal")
+      warn("@on")
+      warn("explicit")
+      do local t = setmetatable({}, {__gc=function() error("finalizer", 0) end}) end
+    ''');
+    await lua.execute('collectgarbage("collect")');
+    expect(utf8.decode(output.bytes), 'normal\n');
+    expect(utf8.decode(errors.bytes), contains('Lua warning: explicit\n'));
+    expect(utf8.decode(errors.bytes), contains('error in __gc (finalizer)'));
+    expect(errors.flushes, 2);
+  });
+
   final restriction = throwsA(
     isA<ArgumentError>().having(
       (e) => e.message,

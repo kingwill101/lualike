@@ -925,7 +925,7 @@ const Execution = struct {
                         const detail = valueText(&buffer, reason) catch "?";
                         const message = try std.fmt.allocPrint(allocator, "Lua warning: error in __gc ({s})\n", .{detail});
                         defer allocator.free(message);
-                        try self.env.writeOutput(message);
+                        try self.env.writeErrorOutput(message);
                     }
                     self.env.clearError();
                 };
