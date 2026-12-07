@@ -55,6 +55,34 @@ pub fn openPath(allocator: std.mem.Allocator, path: []const u8, mode: []const u8
     return OpenResult.fromFile(c.fopen(name_z.ptr, flags_z.ptr));
 }
 
+/// Single-byte lookahead over a borrowed CRT stream. Restore any delimiter
+/// when the caller returns the stream to another read format.
+pub const ByteInput = struct {
+    stream: *anyopaque,
+    pending: ?u8 = null,
+
+    pub fn peekByte(self: *ByteInput) std.Io.Reader.Error!u8 {
+        if (self.pending) |byte| return byte;
+        const stream: *c.FILE = @ptrCast(@alignCast(self.stream));
+        const byte = c.fgetc(stream);
+        if (byte < 0) return if (c.ferror(stream) != 0) error.ReadFailed else error.EndOfStream;
+        self.pending = @intCast(byte);
+        return self.pending.?;
+    }
+
+    pub fn toss(self: *ByteInput, count: usize) void {
+        std.debug.assert(count == 1 and self.pending != null);
+        self.pending = null;
+    }
+
+    pub fn release(self: *ByteInput) void {
+        if (self.pending) |byte| {
+            _ = c.ungetc(byte, @ptrCast(@alignCast(self.stream)));
+            self.pending = null;
+        }
+    }
+};
+
 pub fn readLine(allocator: std.mem.Allocator, stream: *anyopaque, keep_newline: bool) !?[]u8 {
     var buffer: std.ArrayList(u8) = .empty;
     errdefer buffer.deinit(allocator);

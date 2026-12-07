@@ -141,3 +141,33 @@ test "standalone file and Zig filesystem operations agree on Unicode paths" {
     const result = try lua.vm.executeWithEnvironment(allocator, chunk.*, &env);
     try std.testing.expectEqualStrings("onetwo", result.?.string);
 }
+
+test "numeric file reads preserve delimiters across Lua read formats" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: lua.vm.Environment = .{ .allocator = std.testing.allocator };
+    defer env.deinit();
+    try lua.vm.openLibraries(&env);
+    const allocator = arena.allocator();
+    const chunk = try lua.compiler.compile(allocator,
+        \\local f = assert(io.tmpfile())
+        \\assert(f:write("  -0x1.fp2!1e+x"))
+        \\assert(f:seek("set") == 0)
+        \\local value, delimiter = f:read("n", 1)
+        \\assert(value == -7.75 and delimiter == "!")
+        \\assert(f:read("n") == nil and f:read("a") == "x")
+        \\return f:close()
+    );
+    const result = try lua.vm.executeWithEnvironment(allocator, chunk.*, &env);
+    try std.testing.expectEqualDeep(lua.vm.Constant{ .boolean = true }, result.?);
+    if (@import("builtin").os.tag == .linux) {
+        const directory = try lua.compiler.compile(allocator,
+            \\local dir = assert(io.open(".", "r"))
+            \\local value, message, code = dir:read("n")
+            \\assert(dir:close())
+            \\return value == nil and type(message) == "string" and code > 0
+        );
+        const failure = try lua.vm.executeWithEnvironment(allocator, directory.*, &env);
+        try std.testing.expectEqualDeep(lua.vm.Constant{ .boolean = true }, failure.?);
+    }
+}

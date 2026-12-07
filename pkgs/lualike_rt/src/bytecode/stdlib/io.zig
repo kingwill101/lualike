@@ -196,67 +196,10 @@ pub fn Library(comptime Core: type) type {
             if (flushed[0] == .nil) return fail(ctx, flushed[1].string);
         }
 
-        fn isSpace(byte: u8) bool {
-            return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r' or byte == 0x0b or byte == 0x0c;
-        }
-
-        const NumberReader = struct {
-            stream: *anyopaque,
-            byte: c_int,
-            buffer: [200]u8 = undefined,
-            len: usize = 0,
-
-            fn consume(self: *@This()) error{TooLong}!void {
-                if (self.len == self.buffer.len) return error.TooLong;
-                self.buffer[self.len] = @intCast(self.byte);
-                self.len += 1;
-                self.byte = c.fgetc(self.stream);
-            }
-
-            fn matches(self: *@This(), chars: []const u8) bool {
-                return self.byte >= 0 and std.mem.indexOfScalar(u8, chars, @intCast(self.byte)) != null;
-            }
-
-            fn digits(self: *@This(), hex: bool) !void {
-                while (self.byte >= 0 and (if (hex) std.ascii.isHex(@intCast(self.byte)) else std.ascii.isDigit(@intCast(self.byte)))) try self.consume();
-            }
-
-            fn scan(self: *@This()) !void {
-                if (self.matches("+-")) try self.consume();
-                const start = self.len;
-                var hex = false;
-                if (self.matches("0")) {
-                    try self.consume();
-                    if (self.matches("xX")) {
-                        try self.consume();
-                        hex = true;
-                    }
-                }
-                const before_digits = self.len;
-                try self.digits(hex);
-                var has_digits = self.len > before_digits or (!hex and before_digits > start);
-                if (self.matches(".")) {
-                    try self.consume();
-                    const dot = self.len;
-                    try self.digits(hex);
-                    has_digits = has_digits or self.len > dot;
-                }
-                if (has_digits and self.matches(if (hex) "pP" else "eE")) {
-                    try self.consume();
-                    if (self.matches("+-")) try self.consume();
-                    try self.digits(false);
-                }
-            }
-        };
-
         fn readNumber(stream: *anyopaque) !?Value {
-            var reader: NumberReader = .{ .stream = stream, .byte = c.fgetc(stream) };
-            while (reader.byte >= 0 and isSpace(@intCast(reader.byte))) reader.byte = c.fgetc(stream);
-            defer if (reader.byte >= 0) {
-                _ = c.ungetc(reader.byte, stream);
-            };
-            reader.scan() catch return null;
-            const parsed = shared.parseNumber(reader.buffer[0..reader.len]) catch return null;
+            var reader: platform.ByteInput = .{ .stream = stream };
+            defer reader.release();
+            const parsed = try @import("number_input.zig").read(&reader) orelse return null;
             return switch (parsed) {
                 .integer => |n| .{ .integer = n },
                 .number => |n| .{ .number = n },
@@ -315,7 +258,7 @@ pub fn Library(comptime Core: type) type {
             if (userdata.closed) return fail(ctx, "attempt to use a closed file");
             const requested: []const Value = if (formats.len == 0) &.{.{ .string = "l" }} else formats;
             try stream_tripwire.check(.read_results);
-            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), requested.len);
+            try ctx.output.ensureUnusedCapacity(ctx.environment.heap(), @max(requested.len, 3));
             const host_stdin = userdata.host_id == null and ctx.environment.provides(.stdin_read) and
                 userdata.closer == null and userdata.file.?.handle == std.Io.File.stdin().handle;
             const stream = if (userdata.host_id == null and !host_stdin) try streamOf(ctx, userdata) else null;
@@ -328,7 +271,10 @@ pub fn Library(comptime Core: type) type {
                         .string => |kind| switch (kind[0]) {
                             'l', 'L' => if (try platform.readLine(ctx.allocator, file, kind[0] == 'L')) |line| .{ .string = line } else .nil,
                             'a' => .{ .string = (try readBytes(ctx, file, null)).? },
-                            'n' => (try readNumber(file)) orelse .nil,
+                            'n' => (readNumber(file) catch |err| switch (err) {
+                                error.ReadFailed => return ioError(ctx, platform.lastError()),
+                                else => return err,
+                            }) orelse .nil,
                             else => unreachable,
                         },
                         else => unreachable,
