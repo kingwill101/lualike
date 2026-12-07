@@ -760,11 +760,11 @@ fn executePreparedBudget(allocator: std.mem.Allocator, prepared: PreparedPrototy
             if (err == error.CoroutineClosed) return err;
             switch (try execution.recover(err)) {
                 .resumed => continue,
-                .root => |value| break :result try rootResult(value, environment),
+                .root => |value| break :result try execution_result.root(value, environment),
             }
         };
         if (output) |list| try list.appendSlice(heap, state.transfer.items);
-        return if (parent != null) result else escapeResult(allocator, result);
+        return if (parent != null) result else execution_result.escape(allocator, result);
     }
 }
 
@@ -800,11 +800,6 @@ const ExecutionState = struct {
         self.scratch_arena.deinit();
     }
 };
-
-fn escapeResult(allocator: std.mem.Allocator, result: ?Constant) !?Constant {
-    const value = result orelse return null;
-    return if (value == .string) .{ .string = try allocator.dupe(u8, value.string) } else value;
-}
 
 const max_native_depth: usize = 16;
 
@@ -1148,7 +1143,7 @@ const Execution = struct {
                 },
                 opcodes.call, opcodes.tail_call => {
                     switch (try self.call(frame, pc, a, b, c, previous_top, op == opcodes.tail_call)) {
-                        .root => |value| return rootResult(value, environment),
+                        .root => |value| return execution_result.root(value, environment),
                         .resumed => continue,
                     }
                 },
@@ -1328,7 +1323,7 @@ const Execution = struct {
                     frame.registers.items[a + 4] = state;
                     frame.registers.items[a + 5] = control;
                     switch (try self.call(frame, pc, a + 3, 3, c + 1, null, false)) {
-                        .root => |value| return rootResult(value, environment),
+                        .root => |value| return execution_result.root(value, environment),
                         .resumed => continue,
                     }
                 },
@@ -1429,7 +1424,7 @@ const Execution = struct {
                         b - 1;
                     try transferRegisters(heap, transfer, registers, a, count);
                     switch (try finishFrame(heap, env, stack, pool, self.protected_output, transfer, transfer.items, self)) {
-                        .root => |value| return rootResult(value, environment),
+                        .root => |value| return execution_result.root(value, environment),
                         .resumed => continue,
                     }
                 },
@@ -2389,15 +2384,8 @@ const Execution = struct {
 
 const Completion = union(enum) { root: ?Constant, resumed };
 
+const execution_result = @import("execution_result.zig");
 const runtimeErrorMessage = @import("runtime_errors.zig").message;
-
-fn rootResult(value: ?Constant, environment: ?*Environment) !?Constant {
-    if (value) |result| {
-        if (environment == null and (result == .table or result == .function or result == .userdata or result == .thread))
-            return error.MissingEnvironment;
-    }
-    return value;
-}
 
 fn finishFrame(heap: std.mem.Allocator, env: *Environment, stack: *std.ArrayList(*Frame), pool: *std.ArrayList(*Frame), output: *std.ArrayList(Constant), scratch: *std.ArrayList(Constant), returned: []const Constant, execution: *Execution) !Completion {
     const frame = stack.items[stack.items.len - 1];
