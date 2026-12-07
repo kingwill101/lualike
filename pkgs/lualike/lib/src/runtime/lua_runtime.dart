@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:lualike/src/ast.dart';
 import 'package:lualike/src/call_stack.dart';
 import 'package:lualike/src/coroutine.dart';
+import 'package:lualike/src/config.dart';
 import 'package:lualike/src/environment.dart';
 import 'package:lualike/src/file_manager.dart';
 import 'package:lualike/src/gc/generational_gc.dart';
@@ -79,12 +81,78 @@ class LuaFunctionDebugInfo {
   final bool isVararg;
 }
 
+/// A runtime that can be supplied to the LuaLike facade.
+sealed class LuaRuntimeBackend {}
+
+/// Mode selection belongs to runtimes that declare a fixed execution engine.
+abstract interface class LuaModeRuntime {
+  EngineMode get mode;
+  void validateMode(EngineMode requested);
+}
+
+mixin FixedLuaMode implements LuaModeRuntime {
+  @override
+  void validateMode(EngineMode requested) {
+    if (requested != mode) {
+      throw ArgumentError(
+        'runtime type $runtimeType does not match engineMode $requested',
+      );
+    }
+  }
+}
+
+/// Execution without a Dart interpreter environment or garbage collector.
+abstract interface class LuaExecutionRuntime
+    implements LuaRuntimeBackend, LuaModeRuntime {
+  Future<Object?> executeSource(
+    String source, {
+    required EngineMode mode,
+    String? scriptPath,
+  });
+}
+
+abstract interface class LuaBinaryRuntime {
+  FutureOr<Object?> executeBytecode(Uint8List bytes);
+}
+
+abstract interface class LuaCloseableRuntime {
+  FutureOr<void> close();
+}
+
+abstract interface class LuaHostFunctionRuntime {
+  void expose(String name, Function function);
+}
+
+/// Reports an embedding error using the backend's own execution context.
+abstract interface class LuaErrorRuntime {
+  void reportHostError(String message);
+}
+
+/// Optional support for registering Dart libraries with a backend.
+abstract interface class LuaLibraryRuntime {
+  void registerLibrary(Library library, {required bool initialize});
+}
+
+abstract interface class LuaInvocationRuntime {
+  FutureOr<Object?> call(String name, List<Object?> args);
+}
+
+abstract interface class LuaGlobalRuntime {
+  Object? getGlobal(String name);
+  void setGlobal(String name, Object? value);
+}
+
+/// A backend that resolves files using the host file manager.
+abstract interface class LuaFileRuntime {
+  FileManager get fileManager;
+}
+
 /// Shared runtime capabilities required by stdlib, lualike IR VM, and the AST interpreter.
 ///
 /// This interface will be implemented by both execution engines, allowing shared
 /// components (stdlib, values, GC helpers) to interact without depending on a
 /// concrete interpreter implementation.
-abstract interface class LuaRuntime {
+abstract interface class LuaRuntime implements LuaRuntimeBackend {
   // Environment & globals
   Environment get globals;
   Environment getCurrentEnv();

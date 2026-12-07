@@ -38,7 +38,10 @@ import 'package:lualike/src/value.dart';
 
 /// Runtime wrapper that executes code via the lualike IR VM while satisfying
 /// the [LuaRuntime] contract expected by higher-level tooling.
-class LualikeIrRuntime implements LuaRuntime {
+class LualikeIrRuntime with FixedLuaMode implements LuaRuntime {
+  @override
+  EngineMode get mode => EngineMode.ir;
+
   LualikeIrRuntime({
     FileManager? fileManager,
     LuaGcPolicy gcPolicy = LuaGcPolicy.luaCompatible,

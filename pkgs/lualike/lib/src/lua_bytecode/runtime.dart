@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:lualike/src/config.dart';
 import 'package:lualike/src/ast.dart';
 import 'package:lualike/src/builtin_function.dart';
 import 'package:lualike/src/call_stack.dart';
@@ -266,7 +267,10 @@ LuaChunkLoadResult loadLuaBytecodeSourceChunk(
 
 /// Runtime wrapper that executes source by emitting real `lua_bytecode`
 /// chunks and running them through the bytecode VM.
-class LuaBytecodeRuntime implements LuaRuntime {
+class LuaBytecodeRuntime with FixedLuaMode implements LuaRuntime {
+  @override
+  EngineMode get mode => EngineMode.luaBytecode;
+
   LuaBytecodeRuntime({
     FileManager? fileManager,
     LuaGcPolicy gcPolicy = LuaGcPolicy.luaCompatible,

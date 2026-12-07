@@ -54,7 +54,7 @@ Future<Object?> executeCode(
   final selectedMode = mode ?? LuaLikeConfig().defaultEngineMode;
   final selectedGcPolicy =
       gcPolicy ?? vm?.gc.policy ?? LuaGcPolicy.luaCompatible;
-  final runtime =
+  final LuaRuntime runtime =
       vm ??
       switch (selectedMode) {
         EngineMode.ir => LualikeIrRuntime(

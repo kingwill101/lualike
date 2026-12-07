@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:typed_data';
 
+import 'package:lualike/src/config.dart';
 import 'package:lualike/src/ast.dart';
 import 'package:lualike/src/builtin_function.dart';
 import 'package:lualike/src/call_stack.dart';
@@ -136,8 +137,12 @@ class Interpreter extends AstVisitor<Object?>
         InterpreterControlFlowMixin,
         InterpreterExpressionMixin,
         InterpreterLiteralMixin,
-        InterpreterTableMixin
+        InterpreterTableMixin,
+        FixedLuaMode
     implements LuaRuntime {
+  @override
+  EngineMode get mode => EngineMode.ast;
+
   static const bool identifierFrameLookupFastPathEnabled = bool.fromEnvironment(
     'LUALIKE_IDENTIFIER_FRAME_LOOKUP_FAST_PATH',
     defaultValue: true,

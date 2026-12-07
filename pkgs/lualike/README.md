@@ -12,6 +12,15 @@ LuaLike is an embeddable **Lua 5.5-compatible** runtime and tooling package for 
 
 It provides a high-level bridge for running scripts from Dart, AST parsing APIs, parser helpers, and access to the built-in Lua standard libraries.
 
+Embedders can supply an execution backend with `LuaLike(runtime: backend)`.
+Implement `LuaExecutionRuntime` to receive source text, the requested engine
+mode, and the optional script path. The backend validates its supported modes
+and owns the execution result. Backends can also provide file management,
+function and library registration, error reporting, global access, direct
+invocation, binary execution and explicit close through the
+corresponding capability interfaces. The existing `vm` getter provides access
+to a Dart `LuaRuntime` environment.
+
 ## CLI and Compiler
 
 LuaLike ships as a standalone binary that can run scripts or compile them to

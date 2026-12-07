@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:lualike/src/ast.dart';
 import 'package:lualike/src/builtin_function.dart';
@@ -192,7 +193,16 @@ extension VMInterop on LuaRuntime {
 /// including function registration, code execution, and value exchange.
 class LuaLike {
   /// The underlying LuaLike runtime instance.
-  final LuaRuntime vm;
+  final LuaRuntimeBackend runtime;
+
+  /// Access to operations backed by a Dart runtime environment.
+  LuaRuntime get vm {
+    final backend = runtime;
+    if (backend is LuaRuntime) return backend;
+    throw UnsupportedError(
+      'This runtime does not expose a Dart LuaRuntime environment',
+    );
+  }
 
   /// The execution engine mode selected for this facade.
   final EngineMode engineMode;
@@ -202,53 +212,37 @@ class LuaLike {
   /// If [runtime] is omitted, [engineMode] selects the runtime implementation.
   /// When [engineMode] is omitted, [LuaLikeConfig.defaultEngineMode] is used.
   factory LuaLike({
-    LuaRuntime? runtime,
+    LuaRuntimeBackend? runtime,
     EngineMode? engineMode,
     LuaGcPolicy gcPolicy = LuaGcPolicy.luaCompatible,
   }) {
-    final EngineMode selectedMode;
-    if (engineMode != null) {
-      selectedMode = engineMode;
-    } else if (runtime != null) {
-      selectedMode = switch (runtime) {
-        LualikeIrRuntime() => EngineMode.ir,
-        LuaBytecodeRuntime() => EngineMode.luaBytecode,
-        Interpreter() => EngineMode.ast,
-        _ => LuaLikeConfig().defaultEngineMode,
-      };
-    } else {
-      selectedMode = LuaLikeConfig().defaultEngineMode;
+    final modeRuntime = runtime is LuaModeRuntime
+        ? runtime as LuaModeRuntime
+        : null;
+    final selectedMode =
+        engineMode ?? modeRuntime?.mode ?? LuaLikeConfig().defaultEngineMode;
+    modeRuntime?.validateMode(selectedMode);
+    if (runtime is LuaExecutionRuntime) {
+      return LuaLike._internal(runtime, selectedMode);
     }
-
-    if (runtime != null &&
-        !switch ((runtime, selectedMode)) {
-          (LualikeIrRuntime(), EngineMode.ir) => true,
-          (LuaBytecodeRuntime(), EngineMode.luaBytecode) => true,
-          (Interpreter(), EngineMode.ast) => true,
-          _ => false,
-        }) {
+    final dartRuntime = runtime as LuaRuntime?;
+    if (dartRuntime != null && dartRuntime.gc.policy != gcPolicy) {
       throw ArgumentError(
-        'runtime type ${runtime.runtimeType} does not match engineMode '
-        '$selectedMode',
+        'runtime GC policy ${dartRuntime.gc.policy.name} does not match requested policy ${gcPolicy.name}',
       );
     }
-    if (runtime != null && runtime.gc.policy != gcPolicy) {
-      throw ArgumentError(
-        'runtime GC policy ${runtime.gc.policy.name} does not match '
-        'requested policy ${gcPolicy.name}',
-      );
-    }
-
-    runtime ??= switch (selectedMode) {
-      EngineMode.ir => LualikeIrRuntime(gcPolicy: gcPolicy),
-      EngineMode.luaBytecode => LuaBytecodeRuntime(gcPolicy: gcPolicy),
-      EngineMode.ast => Interpreter(gcPolicy: gcPolicy),
-    };
-    return LuaLike._internal(runtime, selectedMode);
+    final LuaRuntime selected =
+        dartRuntime ??
+        switch (selectedMode) {
+          EngineMode.ir => LualikeIrRuntime(gcPolicy: gcPolicy),
+          EngineMode.luaBytecode => LuaBytecodeRuntime(gcPolicy: gcPolicy),
+          EngineMode.ast => Interpreter(gcPolicy: gcPolicy),
+        };
+    return LuaLike._internal(selected, selectedMode);
   }
 
   /// Internal constructor
-  LuaLike._internal(LuaRuntime runtime, this.engineMode) : vm = runtime;
+  LuaLike._internal(this.runtime, this.engineMode);
 
   /// Compiles Lua source code to bytecode and returns a [LuaLike] instance
   /// ready to execute it.
@@ -296,6 +290,11 @@ class LuaLike {
 
   /// Register a Dart function to be callable from LuaLike
   void expose(String name, Function function) {
+    final backend = runtime;
+    if (backend is LuaHostFunctionRuntime) {
+      (backend as LuaHostFunctionRuntime).expose(name, function);
+      return;
+    }
     vm.registerDartFunction(name, function);
   }
 
@@ -310,9 +309,22 @@ class LuaLike {
   /// Set [initialize] to `false` to register without initializing (e.g. when
   /// you want to defer setup).
   void register(Library library, {bool initialize = true}) {
-    vm.libraryRegistry.register(library);
+    final backend = runtime;
+    if (backend is LuaLibraryRuntime) {
+      (backend as LuaLibraryRuntime).registerLibrary(
+        library,
+        initialize: initialize,
+      );
+      return;
+    }
+    if (backend is! LuaRuntime) {
+      throw UnsupportedError(
+        'This runtime does not support Dart library registration',
+      );
+    }
+    backend.libraryRegistry.register(library);
     if (initialize) {
-      vm.libraryRegistry.initializeLibrary(library);
+      backend.libraryRegistry.initializeLibrary(library);
     }
   }
 
@@ -324,7 +336,34 @@ class LuaLike {
   ///   return {debug = true}
   /// ''');
   /// ```
-  FileManager get fileManager => vm.fileManager;
+  FileManager get fileManager {
+    final backend = runtime;
+    if (backend is LuaFileRuntime) {
+      return (backend as LuaFileRuntime).fileManager;
+    }
+    return vm.fileManager;
+  }
+
+  /// Executes a precompiled chunk using the supplied runtime.
+  Future<Object?> executeBytecode(Uint8List bytes) async {
+    final backend = runtime;
+    if (backend is LuaBinaryRuntime) {
+      return (backend as LuaBinaryRuntime).executeBytecode(bytes);
+    }
+    if (engineMode != EngineMode.luaBytecode || backend is! LuaRuntime) {
+      throw UnsupportedError('This runtime does not support binary chunks');
+    }
+    final chunk = await backend.loadBytecode(bytes, moduleName: '=(binary)');
+    return backend.callFunction(chunk, const []);
+  }
+
+  /// Releases resources owned by an explicitly closeable backend.
+  FutureOr<void> close() {
+    final backend = runtime;
+    if (backend is LuaCloseableRuntime) {
+      return (backend as LuaCloseableRuntime).close();
+    }
+  }
 
   /// Run LuaLike code
   ///
@@ -333,6 +372,14 @@ class LuaLike {
   /// This method ensures proper line tracking by setting the script path
   /// and ensuring the debug library has access to the interpreter
   Future<Object?> execute(String code, {String? scriptPath}) async {
+    final backend = runtime;
+    if (backend is LuaExecutionRuntime) {
+      return backend.executeSource(
+        code,
+        mode: engineMode,
+        scriptPath: scriptPath,
+      );
+    }
     try {
       if (scriptPath != null) {
         _updateScriptMetadata(vm, scriptPath);
@@ -376,6 +423,14 @@ class LuaLike {
   /// This method is used internally by execute to parse and evaluate the code
   /// while ensuring line information is correctly set
   Future<Object?> evaluate(String code, {String? scriptPath}) async {
+    final backend = runtime;
+    if (backend is LuaExecutionRuntime) {
+      return backend.executeSource(
+        code,
+        mode: EngineMode.ast,
+        scriptPath: scriptPath,
+      );
+    }
     try {
       if (scriptPath != null) {
         _updateScriptMetadata(vm, scriptPath);
@@ -431,6 +486,10 @@ class LuaLike {
   /// Get a value from LuaLike global environment
   /// Returns the raw Value object (not unwrapped)
   Object? getGlobal(String name) {
+    final backend = runtime;
+    if (backend is LuaGlobalRuntime) {
+      return (backend as LuaGlobalRuntime).getGlobal(name);
+    }
     final value = vm.globals.get(name);
     // Already a Value or null
     return value;
@@ -438,15 +497,29 @@ class LuaLike {
 
   /// Set a value in LuaLike global environment
   void setGlobal(String name, Object? value) {
+    final backend = runtime;
+    if (backend is LuaGlobalRuntime) {
+      (backend as LuaGlobalRuntime).setGlobal(name, value);
+      return;
+    }
     vm.globals.define(name, valueFromLuaSlot(vm, value));
   }
 
   /// Call a LuaLike function from Dart
-  Future<Object?> call(String functionName, List<Object?> args) {
+  Future<Object?> call(String functionName, List<Object?> args) async {
+    final backend = runtime;
+    if (backend is LuaInvocationRuntime) {
+      return (backend as LuaInvocationRuntime).call(functionName, args);
+    }
     return vm.callFunction(valueFromLuaSlot(vm, functionName), args);
   }
 
   void throwError([String? message]) {
+    final backend = runtime;
+    if (backend is LuaErrorRuntime) {
+      (backend as LuaErrorRuntime).reportHostError(message ?? "thrown");
+      return;
+    }
     vm.reportError(
       message ?? "thrown",
       trace: StackTrace.current,
