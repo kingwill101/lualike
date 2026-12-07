@@ -652,38 +652,8 @@ pub const Environment = @import("environment.zig").Environment(Constant, Closure
 const Frame = @import("frame.zig").Frame(Constant, Closure, Upvalue);
 const PendingOp = @import("frame.zig").PendingOp;
 
-pub const Closure = struct {
-    prototype: *const Prototype,
-    upvalues: []*Upvalue,
-};
-
-pub const Upvalue = struct {
-    frame: ?*Frame = null,
-    index: usize = 0,
-    closed: Constant = .nil,
-
-    pub fn get(self: *Upvalue) !Constant {
-        return if (self.frame) |frame| try readRegister(frame.registers.items, self.index) else self.closed;
-    }
-
-    pub fn set(self: *Upvalue, env: *Environment, value: Constant) !void {
-        if (self.frame) |frame| {
-            frame.registers.items[self.index] = value;
-        } else {
-            const owned = try env.ownCapture(value);
-            env.freeCapture(self.closed);
-            self.closed = owned;
-        }
-    }
-
-    pub fn close(self: *Upvalue, env: *Environment) !void {
-        const frame = self.frame orelse return;
-        // Always detach on allocation failure: error unwinding must not leave
-        // a closure pointing at a frame that is about to be reused or freed.
-        self.frame = null;
-        self.closed = try env.ownCapture(frame.registers.items[self.index] orelse .nil);
-    }
-};
+pub const Closure = @import("closure.zig").Closure;
+pub const Upvalue = @import("closure.zig").Upvalue;
 
 pub const UpvalueDescriptor = struct { in_stack: bool, index: u8, kind: u8 };
 
