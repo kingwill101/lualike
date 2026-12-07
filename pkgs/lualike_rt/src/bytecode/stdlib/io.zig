@@ -297,8 +297,11 @@ pub fn Library(comptime Core: type) type {
                     .number => |n| try shared.floatText(&buffer, n),
                     else => return fail(ctx, "string or number expected"),
                 };
-                if (c.fwrite(bytes.ptr, 1, bytes.len, stream) != bytes.len)
+                if (ctx.environment.output != null and userdata.closer == null and userdata.file.handle == std.Io.File.stdout().handle) {
+                    try ctx.environment.writeOutput(bytes);
+                } else if (c.fwrite(bytes.ptr, 1, bytes.len, stream) != bytes.len) {
                     return ioError(ctx, c.lualike_errno());
+                }
             }
             return one(ctx, .{ .userdata = userdata });
         }

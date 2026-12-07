@@ -3902,6 +3902,29 @@ test "bytecode callback results survive collection and binary reload" {
     try std.testing.expect(value.boolean);
 }
 
+test "io.write follows output redirection and captures explicit stdout writes" {
+    const source =
+        \\local f <close> = io.tmpfile()
+        \\io.write("A", 12)
+        \\io.output(f)
+        \\io.write("in file")
+        \\io.stdout.write(io.stdout, "B\0")
+        \\f.seek(f, "set")
+        \\return f.read(f, "a") == "in file"
+    ;
+    var output: TestOutput = .{};
+    defer output.deinit();
+    var env: Environment = .{ .allocator = std.testing.allocator, .output = .{ .context = &output, .write = TestOutput.write } };
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const proto = try @import("compiler.zig").compile(arena.allocator(), source);
+    try openLibraries(&env);
+    const result = (try executeWithEnvironment(arena.allocator(), proto.*, &env)).?;
+    try std.testing.expectEqualDeep(Constant{ .boolean = true }, result);
+    try std.testing.expectEqualStrings("A12B\x00", output.bytes.items);
+}
+
 test "native print preserves byte strings exact integers and zero results" {
     var output: TestOutput = .{};
     defer output.deinit();
@@ -4017,7 +4040,7 @@ test "suite files.lua bytecode" {
         "../lualike/luascripts/test/files.lua",
         "test/fixtures/checked_in_files.luac",
         "11a9cbe993bababe8613d4c79e3eec40d5a9441201f5fe5e2c3258e110d21d14",
-        .{ .suffix = "OK\n" },
+        .{ .suffix = "Lua 5.5\n" },
         &.{},
     );
 }
