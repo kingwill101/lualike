@@ -1733,6 +1733,10 @@ const Execution = struct {
                     if (!isConcatPrimitive(preceding)) break;
                     start -= 1;
                 }
+                if (start == index) {
+                    result = try scalar.concatenate(self.allocator, &.{ left, result }, &self.string_budget);
+                    continue;
+                }
                 var operands: [255]?Constant = undefined;
                 const run_length = index - start + 1;
                 @memcpy(operands[0..run_length], registers[a + start .. a + index + 1]);

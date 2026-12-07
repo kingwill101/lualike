@@ -51,8 +51,13 @@ pub fn valueText(buffer: []u8, value: Constant) ![]const u8 {
 
 pub fn concatenate(allocator: std.mem.Allocator, registers: []const ?Constant, budget: *usize) !Constant {
     if (registers.len == 1) return registers[0] orelse error.UninitializedRegister;
-    var buffers: [255][64]u8 = undefined;
-    var strings: [255][]const u8 = undefined;
+    if (registers.len == 2) return concatenateSized(2, allocator, registers, budget);
+    return concatenateSized(255, allocator, registers, budget);
+}
+
+fn concatenateSized(comptime capacity: usize, allocator: std.mem.Allocator, registers: []const ?Constant, budget: *usize) !Constant {
+    var buffers: [capacity][64]u8 = undefined;
+    var strings: [capacity][]const u8 = undefined;
     var total: usize = 0;
     for (registers, 0..) |slot, index| {
         const value = slot orelse return error.UninitializedRegister;
