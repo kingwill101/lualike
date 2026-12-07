@@ -120,6 +120,51 @@ void main() {
     },
   );
 
+  test(
+    'compiled methods evaluate the receiver once and preserve result counts',
+    () {
+      final session = NativeLuaSession();
+      addTearDown(session.close);
+      expect(
+        session.executeBytecode(
+          compile('''
+      local n=0
+      local t={m=function(self,a,b) return self,a,b end}
+      local env={obj=function() n=n+1; return t end,select=select}
+      local f=assert(load("return obj():m(4,5)",nil,"t",env))
+      local self,a,b=f()
+      assert(n==1 and self==t and a==4 and b==5)
+      return assert(load("return select('#',(obj():m()))",nil,"t",env))()==1
+    '''),
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test('operator errors report the operand types', () {
+    final session = NativeLuaSession();
+    addTearDown(session.close);
+    for (final (expression, message) in [
+      ('{} | 1', 'perform bitwise operation on a table value'),
+      ('{} < 1', 'compare table with number'),
+      ('{} <= {}', 'compare two table values'),
+      ('math.pi()', "number value (field 'pi')"),
+      ('_G()', "table value (global '_G')"),
+      ('#42', 'get length of a number value'),
+      ('(1)..{}', 'concatenate a table value'),
+    ]) {
+      final code =
+          'local ok,e=pcall(assert(load("return $expression"))); '
+          'return not ok and string.find(e,"$message",1,true)~=nil';
+      expect(
+        session.executeBytecode(compile(code)),
+        isTrue,
+        reason: expression,
+      );
+    }
+  });
+
   test('load reports source lines and syntax expectations', () {
     final session = NativeLuaSession();
     addTearDown(session.close);

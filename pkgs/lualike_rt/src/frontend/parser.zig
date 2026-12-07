@@ -515,7 +515,7 @@ pub const Exp = union(enum) {
     field: struct { key: *Exp, value: *Exp },
     index: struct { obj: *Exp, key: *Exp },
     dot: struct { obj: *Exp, key: []const u8 },
-    method_call: struct { obj: *Exp, method: []const u8, args: []*Exp },
+    method_call: struct { obj: *Exp, method: []const u8, args: []*Exp, line: u32 = 1, single_result: bool = false },
     function: struct { params: [][]const u8, is_vararg: bool, body: []*Stat, vararg_name: ?[]const u8 = null, first_line: u32 = 0, last_line: u32 = 0 },
 };
 
@@ -1375,6 +1375,7 @@ pub const Parser = struct {
             const exp = try self.parseExp();
             try self.expect(.rparen);
             if (exp.* == .call) exp.call.single_result = true;
+            if (exp.* == .method_call) exp.method_call.single_result = true;
             if (exp.* == .vararg) exp.* = .vararg_single;
             return self.parseSuffix(exp);
         }
@@ -1407,7 +1408,7 @@ pub const Parser = struct {
                 if (name_tok.kind != .name) return error.ParseError;
                 const method = self.lexer.slice(name_tok);
                 const args = try self.parseCallArgs();
-                current = try self.allocExp(Exp{ .method_call = .{ .obj = current, .method = method, .args = args } });
+                current = try self.allocExp(Exp{ .method_call = .{ .obj = current, .method = method, .args = args, .line = t.line } });
             } else if (t.kind == .lparen or t.kind == .lbrace or t.kind == .string) {
                 const args = try self.parseCallArgs();
                 current = try self.allocExp(Exp{ .call = .{ .func = current, .args = args, .line = t.line } });

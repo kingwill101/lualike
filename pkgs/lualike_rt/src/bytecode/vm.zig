@@ -111,6 +111,7 @@ pub const Opcode = enum(u7) {
     get_tab_up = opcode_get_tab_up,
     get_table = opcode_get_table,
     get_field = opcode_get_field,
+    self = opcode_self,
     set_tab_up = opcode_set_tab_up,
     add = opcode_add,
     sub = opcode_sub,
@@ -1757,17 +1758,32 @@ const Execution = struct {
         if (value == .string) return .{ .integer = @intCast(value.string.len) };
         return (try self.binaryMetamethod("__len", value, value)) orelse switch (value) {
             .table => |table| .{ .integer = table.length() },
-            else => error.LengthTypeError,
+            else => self.typeFailure("attempt to get length of a {s} value", .{operandType(value)}),
         };
     }
 
-    fn indexTypeError(self: *Execution, object: Constant) anyerror {
-        var buffer: [80]u8 = undefined;
-        const message = std.fmt.bufPrint(&buffer, "attempt to index a {s} value", .{
-            @import("../shared/base_operations.zig").typeName(std.meta.activeTag(object)),
-        }) catch unreachable;
+    fn operandType(value: Constant) []const u8 {
+        return @import("../shared/base_operations.zig").typeName(std.meta.activeTag(value));
+    }
+
+    fn typeFailure(self: *Execution, comptime format: []const u8, args: anytype) anyerror {
+        var buffer: [128]u8 = undefined;
+        const message = std.fmt.bufPrint(&buffer, format, args) catch unreachable;
         self.env.setError(.{ .string = message }) catch |err| return err;
         return error.LuaError;
+    }
+
+    fn indexTypeError(self: *Execution, object: Constant) anyerror {
+        return self.typeFailure("attempt to index a {s} value", .{operandType(object)});
+    }
+
+    fn comparisonTypeError(self: *Execution, left: Constant, right: Constant) anyerror {
+        const l = operandType(left);
+        const r = operandType(right);
+        return if (std.mem.eql(u8, l, r))
+            self.typeFailure("attempt to compare two {s} values", .{l})
+        else
+            self.typeFailure("attempt to compare {s} with {s}", .{ l, r });
     }
 
     fn getIndex(self: *Execution, receiver: Constant, key: Constant) anyerror!Constant {
@@ -1922,7 +1938,7 @@ const Execution = struct {
         }
         return switch (value) {
             .table => |table| .{ .integer = table.length() },
-            else => error.LengthTypeError,
+            else => self.typeFailure("attempt to get length of a {s} value", .{operandType(value)}),
         };
     }
 
@@ -1962,7 +1978,7 @@ const Execution = struct {
                 continue;
             }
             const method = self.findBinaryMetamethod("__concat", left, result);
-            if (method == .nil) return error.ConcatTypeError;
+            if (method == .nil) return self.typeFailure("attempt to concatenate a {s} value", .{operandType(if (isConcatPrimitive(left)) result else left)});
             const acc = a + count;
             frame.registers.items[acc] = result;
             switch (try self.invokeOrPush(frame, acc, 1, method, &.{ left, result }, .{ .concat = .{
@@ -2128,7 +2144,7 @@ const Execution = struct {
         const r = if (reversed) left else right;
         const name: []const u8 = if (use_le) "__le" else "__lt";
         const method = self.findBinaryMetamethod(name, l, r);
-        if (method == .nil) return error.ComparisonTypeError;
+        if (method == .nil) return self.comparisonTypeError(l, r);
         const slot = try self.comparisonResultSlot(frame);
         switch (try self.invokeOrPush(frame, slot, 1, method, &.{ l, r }, .{ .compare = .{
             .a = slot,
@@ -2156,7 +2172,7 @@ const Execution = struct {
         const name: []const u8 = if (op == opcode_le or op == opcode_le_i or op == opcode_ge_i) "__le" else "__lt";
         if (try self.binaryMetamethod(name, if (reversed) right else left, if (reversed) left else right)) |value|
             return truthy(value);
-        return error.ComparisonTypeError;
+        return self.comparisonTypeError(if (reversed) right else left, if (reversed) left else right);
     }
 
     fn concat(self: *Execution, registers: []const ?Constant) anyerror!Constant {
@@ -2188,13 +2204,15 @@ const Execution = struct {
                 operands[count] = result;
                 result = try concatenate(self.allocator, operands[0 .. count + 1], &self.string_budget);
                 index = start;
-            } else result = (try self.binaryMetamethod("__concat", left, result)) orelse return error.ConcatTypeError;
+            } else result = (try self.binaryMetamethod("__concat", left, result)) orelse return self.typeFailure("attempt to concatenate a {s} value", .{operandType(if (isConcatPrimitive(left)) result else left)});
         }
         return result;
     }
 
     fn bitwiseOperand(self: *Execution, frame: *Frame, pc: usize, register: usize) !i64 {
-        return bitwiseInteger(try readRegister(frame.registers.items, register)) catch |err| {
+        const value = try readRegister(frame.registers.items, register);
+        return bitwiseInteger(value) catch |err| {
+            if (err == error.BitwiseTypeError) return self.typeFailure("attempt to perform bitwise operation on a {s} value", .{operandType(value)});
             if (err != error.NotInteger) return err;
             // Recover a direct field/global name from the current basic block.
             // Stop at control-flow boundaries instead of inventing provenance.
@@ -2281,11 +2299,16 @@ const Execution = struct {
             callee = self.transfer.orderedRemove(0);
         }
         if (callee != .function and callee != .native) {
-            var message: [96]u8 = undefined;
-            const text = std.fmt.bufPrint(&message, "attempt to call a {s} value", .{
-                @import("../shared/base_operations.zig").typeName(std.meta.activeTag(callee)),
-            }) catch unreachable;
-            self.env.setError(.{ .string = text }) catch |err| return self.callFailure(site, handlers[0..prefixes], err);
+            const info = if (prefixes == 0 and call_chain == 0)
+                resolveCallName(frame.function.prototype.*, pc, a)
+            else
+                CallName{};
+            const message = if (info.name) |name|
+                try std.fmt.allocPrint(self.allocator, "attempt to call a {s} value ({s} '{s}')", .{ operandType(callee), info.what, name })
+            else
+                try std.fmt.allocPrint(self.allocator, "attempt to call a {s} value", .{operandType(callee)});
+            defer self.allocator.free(message);
+            self.env.setError(.{ .string = message }) catch |err| return self.callFailure(site, handlers[0..prefixes], err);
             return self.callFailure(site, handlers[0..prefixes], error.LuaError);
         }
         const Base = @import("stdlib/base.zig").Library(@import("vm.zig"));

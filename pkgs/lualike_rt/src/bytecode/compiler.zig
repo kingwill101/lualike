@@ -204,9 +204,9 @@ const Emitter = struct {
             defer self.next_register = temporary_base;
             const wanted = count -| i;
             const destination: u8 = if (i < count) @intCast(@as(usize, base) + i) else try self.reserve(1);
-            if (i + 1 == expressions.len and expr.* == .call and !expr.call.single_result) {
+            if (i + 1 == expressions.len and openCall(expr)) {
                 if (wanted >= 255) return error.SourceCompileLimit;
-                try self.call(expr.call.line, expr.call.func, expr.call.args, destination, @intCast(wanted + 1), 0);
+                try self.call(expr, destination, @intCast(wanted + 1), 0);
                 expanded_last = true;
             } else if (i + 1 == expressions.len and expr.* == .vararg) {
                 if (wanted >= 255) return error.SourceCompileLimit;
@@ -221,9 +221,8 @@ const Emitter = struct {
             for (expressions.len..count) |i| try self.load(@intCast(@as(usize, base) + i), .nil);
     }
     fn expanded(self: *Emitter, expr: *const parser.Exp, target: u8, depth: usize) anyerror!bool {
-        if (expr.* == .call and !expr.call.single_result) {
-            const node = expr.call;
-            try self.call(node.line, node.func, node.args, target, 0, depth);
+        if (openCall(expr)) {
+            try self.call(expr, target, 0, depth);
             return true;
         }
         if (expr.* == .vararg) {
@@ -260,9 +259,8 @@ const Emitter = struct {
                 },
                 .ret_stmt => |ret| {
                     if (statement_index + 1 != statements.len) return error.UnsupportedSourceStatement;
-                    if (!self.hasClosing() and ret.vals.len == 1 and ret.vals[0].* == .call and !ret.vals[0].call.single_result) {
-                        const invocation = ret.vals[0].call;
-                        try self.call(invocation.line, invocation.func, invocation.args, try self.reserve(1), 0, 0);
+                    if (!self.hasClosing() and ret.vals.len == 1 and openCall(ret.vals[0])) {
+                        try self.call(ret.vals[0], try self.reserve(1), 0, 0);
                         const return_c: u32 = if (self.flags & 1 != 0) @intCast(self.parameters + 1) else 0;
                         const last = &self.code.items[self.code.items.len - 1];
                         last.* = (last.* & 0x00ffff80) | @as(u32, @intFromEnum(vm.Opcode.tail_call)) | (return_c << 24);
@@ -366,9 +364,7 @@ const Emitter = struct {
                     }
                 },
                 .expr_call => |expr| {
-                    if (expr.* != .call) return error.UnsupportedSourceStatement;
-                    const node = expr.call;
-                    try self.call(node.line, node.func, node.args, try self.reserve(1), 1, 0);
+                    try self.call(expr, try self.reserve(1), 1, 0);
                 },
                 .block => |body| {
                     const saved = self.locals.items.len;
@@ -537,26 +533,47 @@ const Emitter = struct {
         try self.code.append(self.allocator, instruction);
         try self.lines.append(self.allocator, @intCast(self.current_line));
     }
-    fn call(self: *Emitter, line: u32, callee: *const parser.Exp, args: []const *parser.Exp, a: u8, results: u8, depth: usize) anyerror!void {
+    fn openCall(expr: *const parser.Exp) bool {
+        return switch (expr.*) {
+            .call => !expr.call.single_result,
+            .method_call => !expr.method_call.single_result,
+            else => false,
+        };
+    }
+
+    fn call(self: *Emitter, expr: *const parser.Exp, a: u8, results: u8, depth: usize) anyerror!void {
         if (depth > 64) return error.SourceCompileLimit;
-        const end = @as(usize, a) + args.len + 1;
+        const method = expr.* == .method_call;
+        const args = if (method) expr.method_call.args else expr.call.args;
+        const line = if (method) expr.method_call.line else expr.call.line;
+        const first_arg: usize = if (method) 2 else 1;
+        const end = @as(usize, a) + args.len + first_arg;
         if (end > 255) return error.SourceCompileLimit;
         if (end > self.next_register) _ = try self.reserve(end - self.next_register);
         // Copied callee/argument temporaries are dead once placed in the call
         // window. Keep only the caller's existing live registers above it.
         const temporary_base = self.next_register;
-        try self.abc(.move, a, try self.expression(callee, depth + 1), 0);
+        if (method) {
+            const receiver = try self.expression(expr.method_call.obj, depth + 1);
+            const key = try self.constant(.{ .string = expr.method_call.method });
+            if (key <= 255) {
+                try self.abc(.self, a, receiver, @intCast(key));
+            } else {
+                try self.abc(.move, a + 1, receiver, 0);
+                try self.getField(a, receiver, expr.method_call.method);
+            }
+        } else try self.abc(.move, a, try self.expression(expr.call.func, depth + 1), 0);
         self.next_register = temporary_base;
         var open = false;
         for (args, 0..) |argument, index| {
-            const target: u8 = @intCast(@as(usize, a) + index + 1);
+            const target: u8 = @intCast(@as(usize, a) + index + first_arg);
             if (index + 1 == args.len and try self.expanded(argument, target, depth + 1)) open = true else try self.abc(.move, target, try self.expression(argument, depth + 1), 0);
             self.next_register = temporary_base;
         }
         const previous_line = self.current_line;
         self.current_line = line;
         defer self.current_line = previous_line;
-        try self.abc(.call, a, if (open) 0 else @intCast(args.len + 1), results);
+        try self.abc(.call, a, if (open) 0 else @intCast(args.len + first_arg), results);
     }
     fn arithmeticOpcode(op: parser.BinOp) ?vm.Opcode {
         return switch (op) {
@@ -588,7 +605,7 @@ const Emitter = struct {
             .integer_literal => |v| try self.load(a, .{ .integer = v }),
             .number_literal => |v| try self.load(a, .{ .number = v }),
             .string_literal => |v| try self.load(a, .{ .string = v }),
-            .call => |node| try self.call(node.line, node.func, node.args, a, 2, depth + 1),
+            .call, .method_call => try self.call(exp, a, 2, depth + 1),
             .vararg, .vararg_single => try self.abc(.vararg, a, @intCast(self.parameters), 2),
             .function => |node| {
                 if (node.vararg_name != null or node.params.len >= 255)
