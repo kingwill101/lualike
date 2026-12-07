@@ -2756,10 +2756,10 @@ class _PrototypeContext {
     return tempReg;
   }
 
-  int get _currentInstructionIndex => builder.instructions.length;
+  int get _currentInstructionIndex => builder.instructionCount;
 
   void _patchJump(int jumpIndex, int targetIndex) {
-    final instruction = builder.instructions[jumpIndex] as AsJInstruction;
+    final instruction = builder.instructionAt(jumpIndex) as AsJInstruction;
     final offset = targetIndex - jumpIndex - 1;
     builder.replaceInstruction(
       jumpIndex,
@@ -4048,7 +4048,7 @@ class _PrototypeContext {
         }
       }
       final instruction =
-          builder.instructions[entry.jumpIndex] as AsJInstruction;
+          builder.instructionAt(entry.jumpIndex) as AsJInstruction;
       final offset = target - entry.jumpIndex - 1;
       builder.replaceInstruction(
         entry.jumpIndex,

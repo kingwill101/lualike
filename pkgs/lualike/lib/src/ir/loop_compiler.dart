@@ -85,7 +85,7 @@ class LoopIrCompiler {
       sBx: 0, // placeholder
     );
 
-    final bodyStartIndex = protoBuilder.instructions.length;
+    final bodyStartIndex = protoBuilder.instructionCount;
 
     for (final statement in body) {
       final compiled = _compileStatement(

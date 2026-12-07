@@ -38,6 +38,10 @@ class LualikeIrPrototypeBuilder {
   List<LualikeIrInstruction> get instructions =>
       List.unmodifiable(_instructions);
 
+  int get instructionCount => _instructions.length;
+
+  LualikeIrInstruction instructionAt(int index) => _instructions[index];
+
   int addInstruction(LualikeIrInstruction instruction, {int? line}) {
     _instructions.add(instruction);
     _lineInfo.add(line ?? 0);
