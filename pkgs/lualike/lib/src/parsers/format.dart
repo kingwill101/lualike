@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:petitparser/petitparser.dart';
@@ -8,6 +9,8 @@ abstract class FormatPart {}
 
 class LiteralPart extends FormatPart {
   final String text;
+  late final Uint8List utf8Bytes = utf8.encode(text).asUnmodifiableView();
+
   LiteralPart(this.text);
   @override
   String toString() => 'LiteralPart("$text")';

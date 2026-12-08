@@ -7,6 +7,31 @@ import 'package:lualike_test/test.dart';
 
 void main() {
   group('String Library string.format', () {
+    test(
+      'format interns short results and keeps long results distinct',
+      () async {
+        final bridge = LuaLike();
+        await bridge.execute("""
+        for size = 40, 41 do
+          local body = string.rep('a', size - 1)
+          local a, b = string.format('%s!', body), string.format('%s!', body)
+          assert(a == b and #a == size)
+          assert((string.format('%p', a) == string.format('%p', b)) == (size == 40))
+        end
+      """);
+      },
+    );
+
+    test('escaped percent consumes no argument', () async {
+      final bridge = LuaLike();
+      await bridge.execute("""
+        result = string.format('%%:%s:%%', 'ok')
+        local ok, err = pcall(string.format, '%5%', 1)
+        assert(not ok and string.find(err, "invalid conversion", 1, true))
+      """);
+      expect((bridge.getGlobal('result') as Value).raw.toString(), '%:ok:%');
+    });
+
     test('complex %q and %s interaction from strings.lua', () async {
       final bridge = LuaLike();
       // This is the failing test case from .lua-tests/strings.lua

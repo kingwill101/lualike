@@ -1580,7 +1580,7 @@ String _formatHex(_FormatContext ctx, bool uppercase) {
 class _FormatContext {
   final Object? value;
   final int valueIndex;
-  final Set<String> flags;
+  final String flags;
   final String width;
   final String precision;
   final String specifier;
@@ -1728,6 +1728,62 @@ class _StringFormat extends BuiltinFunction {
   );
 
   @override
+  bool get canBytecodeInlineFixedArity => true;
+
+  @override
+  Object? fastCall2(Object? arg0, Object? arg1) =>
+      _formatStringArgs(arg0, arg1, null);
+
+  @override
+  Object? fastCall3(Object? arg0, Object? arg1, Object? arg2) =>
+      _formatStringArgs(arg0, arg1, arg2);
+
+  Object? _formatStringArgs(Object? format, Object? first, Object? second) {
+    final rawFormat = rawLuaSlot(format);
+    if (rawFormat is! LuaString && rawFormat is! String) {
+      return BuiltinFunction.fastCallUnsupported;
+    }
+    final firstString = _plainString(first);
+    final secondString = _plainString(second);
+    if (firstString == null || (second != null && secondString == null)) {
+      return BuiltinFunction.fastCallUnsupported;
+    }
+    List<FormatPart> parts;
+    try {
+      parts = FormatStringParser.parseCached(rawFormat.toString());
+    } on FormatException {
+      return BuiltinFunction.fastCallUnsupported;
+    }
+    final bytes = BytesBuilder();
+    var consumed = 0;
+    for (final part in parts) {
+      if (part is LiteralPart) {
+        bytes.add(part.utf8Bytes);
+      } else if (part is SpecifierPart && part.full == '%%') {
+        bytes.addByte(0x25);
+      } else if (part is SpecifierPart && part.full == '%s') {
+        final arg = switch (consumed) {
+          0 => firstString,
+          1 => secondString,
+          _ => null,
+        };
+        if (arg == null) return BuiltinFunction.fastCallUnsupported;
+        bytes.add(arg.bytes);
+        consumed++;
+      } else {
+        return BuiltinFunction.fastCallUnsupported;
+      }
+    }
+    return _luaStringResultValue(interpreter, LuaString(bytes.takeBytes()));
+  }
+
+  LuaString? _plainString(Object? arg) {
+    if (arg is! Value) return null;
+    final raw = arg.raw;
+    return raw is LuaString && !arg.hasMetamethod('__tostring') ? raw : null;
+  }
+
+  @override
   Future<Object?> call(List<Object?> args) async {
     if (args.isEmpty) {
       throw LuaError.typeError("string.format requires a format string");
@@ -1753,13 +1809,17 @@ class _StringFormat extends BuiltinFunction {
       rethrow;
     }
 
-    final buffer = <Object>[];
+    final bytesBuilder = BytesBuilder();
     int argIndex = 1;
 
     for (final part in formatParts) {
       if (part is LiteralPart) {
-        buffer.add(part.text);
+        bytesBuilder.add(part.utf8Bytes);
       } else if (part is SpecifierPart) {
+        if (part.full == '%%') {
+          bytesBuilder.addByte(0x25);
+          continue;
+        }
         // Validate the format specifier
         _validateFormatSpecifier(part);
 
@@ -1773,7 +1833,7 @@ class _StringFormat extends BuiltinFunction {
         final ctx = _FormatContext(
           value: cachedPrimitiveOrValue(interpreter, currentArg),
           valueIndex: argIndex + 1,
-          flags: part.flags.split('').toSet(),
+          flags: part.flags,
           width: part.width ?? '',
           precision: part.precision ?? '',
           specifier: part.specifier,
@@ -1829,30 +1889,18 @@ class _StringFormat extends BuiltinFunction {
           case 'p':
             formatted = _formatPointer(ctx);
             break;
-          case '%':
-            formatted = '%';
-            // Don't increment argIndex for %% - it doesn't consume an argument
-            buffer.add(formatted);
-            continue;
           default:
-            throw LuaError(
-              "invalid conversion '%${part.specifier}' to 'format'",
-            );
+            throw LuaError("invalid conversion '${part.full}' to 'format'");
         }
-        buffer.add(formatted);
+        bytesBuilder.add(
+          formatted is LuaString
+              ? formatted.bytes
+              : utf8.encode(formatted.toString()),
+        );
         argIndex++;
       }
     }
-
-    final bytesBuilder = BytesBuilder(copy: false);
-    for (final item in buffer) {
-      if (item is LuaString) {
-        bytesBuilder.add(item.bytes);
-      } else {
-        bytesBuilder.add(utf8.encode(item.toString()));
-      }
-    }
-    return valueFromOptionalLuaSlot(
+    return _luaStringResultValue(
       interpreter,
       LuaString(bytesBuilder.takeBytes()),
     );
