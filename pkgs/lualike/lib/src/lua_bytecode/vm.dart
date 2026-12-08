@@ -1,5 +1,6 @@
 import 'dart:async' show FutureOr;
 import 'package:lualike/src/builtin_function.dart';
+import 'package:lualike/src/lua_bytecode/runtime.dart' show LuaBytecodeRuntime;
 import 'package:lualike/src/call_stack.dart';
 import 'package:lualike/src/coroutine.dart';
 import 'package:lualike/src/environment.dart';

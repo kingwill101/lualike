@@ -259,11 +259,13 @@ LuaChunkLoadResult loadLuaBytecodeSourceChunk(
         }
       }
 
+      timing?.switchTo('compile');
       chunk = const LuaBytecodeEmitter().compileChunk(
         ast,
         chunkName: request.chunkName,
         sourceName: request.chunkName,
       );
+      timing?.switchTo('load + execute');
       if (cache != null && cache.length == 32) cache.remove(cache.keys.first);
     }
     if (cache != null) cache[key] = chunk;
@@ -447,6 +449,7 @@ class LuaBytecodeRuntime with FixedLuaMode implements LuaRuntime {
     List<Object?> args, {
     String? debugName,
     String debugNameWhat = '',
+    bool preserveBuiltinResults = false,
   }) async {
     final prepared = _prepareCallable(function, args);
     final callee = prepared.callee;
@@ -482,6 +485,12 @@ class LuaBytecodeRuntime with FixedLuaMode implements LuaRuntime {
       );
     }
     try {
+      // The VM consumes LuaResults directly. Value.call wraps this carrier
+      // for public callers, which would allocate a wrapper just to unpack it.
+      if (rawLuaSlot(callee) case final BuiltinFunction builtin
+          when preserveBuiltinResults) {
+        return await builtin.call(args);
+      }
       return await callee.call(args);
     } finally {
       if (!alreadyFramed) {

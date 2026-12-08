@@ -522,9 +522,16 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
 
     runtime.pushExternalGcRoots(tempRootProvider);
     final yieldableAtCallEntry = runtime.isYieldable;
-    List<Value> returnTransferValues = const <Value>[];
+    List<Value>? returnTransferValues;
     try {
-      final result = await runtime.callFunction(callee, rewrittenArgs);
+      final activeRuntime = runtime;
+      final result = activeRuntime is LuaBytecodeRuntime
+          ? await activeRuntime.callFunction(
+              callee,
+              rewrittenArgs,
+              preserveBuiltinResults: true,
+            )
+          : await activeRuntime.callFunction(callee, rewrittenArgs);
       final normalized = _normalizeResults(result);
       returnTransferValues = normalized;
       return normalized;
@@ -534,10 +541,14 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
       rethrow;
     } finally {
       final returnDebugInterpreter = _debugInterpreter;
-      if (returnDebugInterpreter != null) {
+      if (returnDebugInterpreter != null &&
+          (returnTransferValues == null ||
+              runtime.getCurrentCoroutine() != null ||
+              (returnDebugInterpreter.debugHookFunction != null &&
+                  returnDebugInterpreter.debugHookMask.contains('r')))) {
         final topFrame = runtime.callStack.top;
         if (topFrame != null) {
-          _setTransferInfo(topFrame, returnTransferValues);
+          _setTransferInfo(topFrame, returnTransferValues ?? const <Value>[]);
         }
         final interpreter = returnDebugInterpreter;
         await interpreter.fireDebugHook('return');
@@ -649,14 +660,7 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
     }
 
     final firstArg = frame.slotValue(word.a + 1);
-    final firstArgResults = luaResultValues(firstArg);
-    final primaryCondition =
-        firstArgResults != null && firstArgResults.isNotEmpty
-        ? firstArgResults.first is Value
-              ? firstArgResults.first as Value
-              : runtimeValue(runtime, firstArgResults.first)
-        : firstArg;
-    if (!isLuaTruthy(primaryCondition)) {
+    if (luaResultValues(firstArg) != null || !isLuaTruthy(firstArg)) {
       return inlineBuiltinUnhandled;
     }
     if (word.c == 1) {
@@ -703,7 +707,7 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
       }
       return inlineBuiltinUnhandled;
     }
-    if (!_canInlineBuiltinWithoutManagedFrame(builtin)) {
+    if (!builtin.canBytecodeInlineFixedArity) {
       return inlineBuiltinUnhandled;
     }
     final rawFastResult = _tryInlineBuiltinFastArityRawFromFrame(
@@ -761,6 +765,11 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
         frame.rawSlot(word.a + 1),
         frame.rawSlot(word.a + 2),
       ),
+      3 => builtin.fastCall3(
+        frame.rawSlot(word.a + 1),
+        frame.rawSlot(word.a + 2),
+        frame.rawSlot(word.a + 3),
+      ),
       _ => BuiltinFunction.fastCallUnsupported,
     };
   }
@@ -771,19 +780,26 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
     int resultSpec,
     Object? result,
   ) {
-    if (isLuaResults(result)) {
-      return inlineBuiltinUnhandled;
+    if (result is LuaResults) {
+      final count = resultSpec == 0 ? result.length : resultSpec - 1;
+      for (var i = 0; i < count; i++) {
+        frame.setRegisterSlot(
+          register + i,
+          i < result.length ? result[i] : null,
+        );
+      }
+      if (resultSpec == 0) {
+        frame.top = register + count;
+        return frame.top;
+      }
+      return null;
     }
     final normalizedValue = switch (result) {
       null => framePrimitiveValue(runtime, null),
-      final Value value when isSharedRuntimeConstant(runtime, value) =>
-        switch (rawLuaSlot(value)) {
-          null ||
-          bool() ||
-          num() ||
-          BigInt() => framePrimitiveValue(runtime, rawLuaSlot(value)),
-          _ => value,
-        },
+      final Value value
+          when isLuaScalarPrimitiveSlot(rawLuaSlot(value)) &&
+              isSharedRuntimeConstant(runtime, value) =>
+        framePrimitiveValue(runtime, rawLuaSlot(value)),
       final Value value when luaResultValues(value) == null => value,
       final raw => switch (raw) {
         bool() || num() || BigInt() => framePrimitiveValue(runtime, raw),
@@ -1172,7 +1188,7 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
 
     runtime.pushExternalGcRoots(tempRootProvider);
     final yieldableAtCallEntry = runtime.isYieldable;
-    List<Value> returnTransferValues = const <Value>[];
+    List<Value>? returnTransferValues;
     try {
       final result = await action();
       returnTransferValues = result;
@@ -1183,10 +1199,14 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
       rethrow;
     } finally {
       final returnDebugInterpreter = _debugInterpreter;
-      if (returnDebugInterpreter != null) {
+      if (returnDebugInterpreter != null &&
+          (returnTransferValues == null ||
+              runtime.getCurrentCoroutine() != null ||
+              (returnDebugInterpreter.debugHookFunction != null &&
+                  returnDebugInterpreter.debugHookMask.contains('r')))) {
         final topFrame = runtime.callStack.top;
         if (topFrame != null) {
-          _setTransferInfo(topFrame, returnTransferValues);
+          _setTransferInfo(topFrame, returnTransferValues ?? const <Value>[]);
         }
         final interpreter = returnDebugInterpreter;
         await interpreter.fireDebugHook('return');
