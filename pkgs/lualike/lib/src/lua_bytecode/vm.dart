@@ -1183,42 +1183,65 @@ final class LuaBytecodeVm {
       final debugInterpreter = _debugInterpreter;
       final hasDebugHook = debugInterpreter?.debugHookFunction != null;
       final previousVisibleLine = hasDebugHook ? callFrame.currentLine : -1;
-      final needsCoroutineWideBoundary =
+      final inChildCoroutine =
           currentCoroutine != null && !identical(currentCoroutine, mainThread);
+      // An existing global binding can be updated without invoking __newindex.
+      // Keep the normal Value store for GC barriers and environment updates.
+      Value? existingGlobalKey;
+      if (opcode == Opcode.setTabUp && !inChildCoroutine && !hasDebugHook) {
+        final table = frame.closure.readUpvalue(word.a);
+        if (table.globalProxyEnvironment != null &&
+            table.tableWeakMode == null) {
+          final key = frame.closure.constantValue(word.b);
+          if (table.rawContainsKey(key)) existingGlobalKey = key;
+        }
+      }
+      final plainConcat =
+          opcode == Opcode.concat &&
+          word.b == 2 &&
+          !inChildCoroutine &&
+          !hasDebugHook &&
+          canFastPathConcat(frame.rawSlot(word.a)) &&
+          canFastPathConcat(frame.rawSlot(word.a + 1));
       final opTimer = hasProfile ? (Stopwatch()..start()) : null;
       try {
-        if (needsCoroutineWideBoundary) {
-          await _preserveSuspendingBytecodeBoundary(
-            currentCoroutine: currentCoroutine,
-            mainThread: mainThread,
-          );
-        } else if (opcode.needsSuspendingBoundary &&
-            _needsSuspendingOpcodeBoundaryForInstruction(frame, opcode, word)) {
-          await _preserveSuspendingBytecodeBoundary(
-            currentCoroutine: currentCoroutine,
-            mainThread: mainThread,
-          );
+        if (inChildCoroutine && frame.safePointCounter == 0 ||
+            opcode.needsSuspendingBoundary &&
+                (inChildCoroutine ||
+                    !plainConcat &&
+                        existingGlobalKey == null &&
+                        _needsSuspendingOpcodeBoundaryForInstruction(
+                          frame,
+                          opcode,
+                          word,
+                        ))) {
+          // Child coroutines split before suspendable instructions and at
+          // periodic safe points during runs of ordinary instructions.
+          if (!hasDebugHook) await Future<void>.value();
         }
         final forceLineHook = frame.forceNextLineHook;
         frame.forceNextLineHook = false;
         final deferCountHook = hasDebugHook
             ? _deferCountHookForOpcode(opcode)
             : false;
-        if (hasDebugHook && !deferCountHook) {
+        if (hasDebugHook &&
+            !deferCountHook &&
+            debugInterpreter!.prepareCountDebugHook()) {
           _syncDebugLocals(frame, callFrame: callFrame);
-          await debugInterpreter!.maybeFireCountDebugHook();
+          await debugInterpreter.fireDebugHook('count');
         }
         if (lineNumber != null) {
           callFrame.currentLine = lineNumber;
           final suppressOwnLineHook = opcode == Opcode.jmp && word.sJ < 0;
           if (hasDebugHook &&
               opcode != Opcode.varArgPrep &&
-              !suppressOwnLineHook) {
+              !suppressOwnLineHook &&
+              debugInterpreter!.prepareLineDebugHook(
+                lineNumber,
+                force: forceLineHook,
+              )) {
             _syncDebugLocals(frame, callFrame: callFrame);
-            await debugInterpreter!.maybeFireLineDebugHook(
-              lineNumber,
-              force: forceLineHook,
-            );
+            await debugInterpreter.fireDebugHook('line', line: lineNumber);
           }
         }
         switch (opcode) {
@@ -1958,7 +1981,13 @@ final class LuaBytecodeVm {
             {
               frame.setRegister(
                 word.a,
-                await _executeConcatInstruction(frame, word.a, word.b),
+                plainConcat
+                    ? OperatorExtension.concatOperands(
+                        rawLuaSlot(frame.rawSlot(word.a)),
+                        rawLuaSlot(frame.rawSlot(word.a + 1)),
+                        runtime,
+                      )
+                    : await _executeConcatInstruction(frame, word.a, word.b),
               );
               break;
             }
@@ -2384,7 +2413,7 @@ final class LuaBytecodeVm {
                 List<Value>? results;
                 if (_debugInterpreter?.debugHookFunction == null &&
                     rawCallee is BuiltinFunction &&
-                    _canInlineBuiltinWithoutManagedFrame(rawCallee)) {
+                    rawCallee.canBytecodeInlineWithoutManagedFrame) {
                   final storedAssertResult = _tryStoreInlineAssertSuccess(
                     frame,
                     word,
@@ -2747,9 +2776,11 @@ final class LuaBytecodeVm {
             }
         }
 
-        if (hasDebugHook && deferCountHook) {
+        if (hasDebugHook &&
+            deferCountHook &&
+            debugInterpreter!.prepareCountDebugHook()) {
           _syncDebugLocals(frame, callFrame: callFrame);
-          await debugInterpreter!.maybeFireCountDebugHook();
+          await debugInterpreter.fireDebugHook('count');
         }
         frame.openTop = nextOpenTop;
       } finally {
@@ -2762,27 +2793,6 @@ final class LuaBytecodeVm {
 
     await _closeFrameForCoroutine(frame, error: null);
     return const <Value>[];
-  }
-
-  Future<void> _preserveSuspendingBytecodeBoundary({
-    required Coroutine? currentCoroutine,
-    required Coroutine mainThread,
-  }) async {
-    if (_debugInterpreter?.debugHookFunction != null) {
-      return;
-    }
-    if (currentCoroutine != null && !identical(currentCoroutine, mainThread)) {
-      // Non-main coroutines still rely on the legacy per-opcode async split to
-      // preserve suspended expression state across yield/resume hops. Keep that
-      // broader boundary only there so hot main-thread loops stay fast.
-      await Future<void>.value();
-      return;
-    }
-    // Yield-sensitive bytecode opcodes relied on the old per-opcode hook awaits
-    // to create an async boundary before entering resumable metamethod logic.
-    // Preserve that boundary only for opcodes that can suspend through
-    // metamethod/table fallback instead of paying it on every instruction.
-    await Future<void>.value();
   }
 
   /// Like [OpcodeAnalysis.needsSuspendingBoundary] but with per-operand
@@ -2837,20 +2847,23 @@ final class LuaBytecodeVm {
         frame.closure.readUpvalue(word.b),
         rawStringKey: stringConstantRaw(frame.closure.prototype, word.c),
       ),
-      Opcode.getTable ||
-      Opcode.getI ||
-      Opcode.getField => !_canSkipSuspendingBoundaryForTableGet(
-        frame.register(word.b),
-        key: switch (opcode) {
-          Opcode.getTable => frame.register(word.c),
-          Opcode.getI => runtime.constantPrimitiveValue(word.c),
-          _ => null,
-        },
-        rawStringKey: switch (opcode) {
-          Opcode.getField => stringConstantRaw(frame.closure.prototype, word.c),
-          _ => null,
-        },
-      ),
+      Opcode.getTable || Opcode.getI || Opcode.getField =>
+        !frame.register(word.b).hasPlainTableStorage &&
+            !_canSkipSuspendingBoundaryForTableGet(
+              frame.register(word.b),
+              key: switch (opcode) {
+                Opcode.getTable => frame.register(word.c),
+                Opcode.getI => runtime.constantPrimitiveValue(word.c),
+                _ => null,
+              },
+              rawStringKey: switch (opcode) {
+                Opcode.getField => stringConstantRaw(
+                  frame.closure.prototype,
+                  word.c,
+                ),
+                _ => null,
+              },
+            ),
       Opcode.setTabUp => !_canSkipSuspendingBoundaryForTableSet(
         frame.closure.readUpvalue(word.a),
       ),
@@ -2930,6 +2943,7 @@ final class LuaBytecodeVm {
   }
 
   bool _canSkipSuspendingBoundaryForTableSet(Value table) {
+    if (table.hasPlainTableStorage) return true;
     final rawTable = rawLuaSlot(table);
     final hasWeakMode = table.tableWeakMode != null;
     return (rawTable is TableStorage || rawTable is Map) &&
@@ -3054,8 +3068,5 @@ void _resetResumeLineHookState(
 }) {
   final targetCallFrame = callFrame ?? runtime.callStack.top;
   targetCallFrame?.lastDebugHookLine = -1;
-  debugInterpreter?.rememberDebugHookLine(
-    -1,
-    source: frame.closure.debugInfo.source,
-  );
+  debugInterpreter?.rememberDebugHookLine(-1, source: frame.closure.source);
 }
