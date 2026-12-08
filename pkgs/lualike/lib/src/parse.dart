@@ -17,6 +17,8 @@ String _normalizeLineEndings(String source) {
       .replaceAll('\r', '\n');
 }
 
+final _filePathPattern = RegExp(r'^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$');
+
 bool _looksLikeFilePath(String urlString) {
   if (urlString.isEmpty) {
     return false;
@@ -26,7 +28,7 @@ bool _looksLikeFilePath(String urlString) {
       urlString.startsWith('../')) {
     return true;
   }
-  return RegExp(r'^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$').hasMatch(urlString);
+  return _filePathPattern.hasMatch(urlString);
 }
 
 Object? _sourceFileUrl(Object? url) => switch (url) {
@@ -41,17 +43,14 @@ String _normalizeFilePreamble(String source, Object? url) {
     return source;
   }
 
-  final urlString = url.toString();
-  if (!_looksLikeFilePath(urlString)) {
-    return source;
-  }
-
   var offset = 0;
   if (source.startsWith('\uFEFF')) {
     offset = 1;
   }
 
-  if (offset >= source.length || source.codeUnitAt(offset) != 0x23) {
+  if (offset >= source.length ||
+      source.codeUnitAt(offset) != 0x23 ||
+      !_looksLikeFilePath(url.toString())) {
     return source;
   }
 
