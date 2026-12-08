@@ -45,27 +45,32 @@ CallFrame? _resolveVisibleRunningBytecodeCoroutineFrame(
   if (level <= 0) {
     return null;
   }
-  final frames = runtime.callStack.frames.toList(growable: false);
-  final baseDepth = coroutine.debugCallStackBaseDepth;
-  if (baseDepth >= frames.length) {
-    return null;
+  for (final frame in _visibleRunningCoroutineFrames(
+    runtime,
+    coroutine,
+    level,
+  )) {
+    return frame;
   }
-  final visibleFrames = <CallFrame>[];
-  for (final frame in frames.skip(baseDepth).toList(growable: false).reversed) {
-    final isHookFrame = frame.isDebugHook || frame.debugNameWhat == 'hook';
+  return null;
+}
+
+Iterable<CallFrame> _visibleRunningCoroutineFrames(
+  LuaRuntime runtime,
+  Coroutine coroutine,
+  int startLevel,
+) sync* {
+  final frames = runtime.callStack.frames;
+  final base = coroutine.debugCallStackBaseDepth;
+  var level = 0;
+  for (var i = frames.length - 1; i >= base; i--) {
+    final frame = frames[i];
     final isSyntheticHookWrapper =
-        isHookFrame &&
+        frame.isDebugHook &&
         (frame.debugName == null || frame.debugName!.isEmpty) &&
         frame.debugNameWhat.isEmpty;
-    if (isSyntheticHookWrapper) {
-      continue;
-    }
-    visibleFrames.add(frame);
+    if (!isSyntheticHookWrapper && ++level >= startLevel) yield frame;
   }
-  if (level > visibleFrames.length) {
-    return null;
-  }
-  return visibleFrames[level - 1];
 }
 
 bool _hasStrippedDebugInfo(Value? callable) =>
@@ -1618,12 +1623,8 @@ class _Traceback extends BuiltinFunction {
     Interpreter runtime,
     int startLevel,
   ) sync* {
-    for (var level = startLevel; ; level++) {
-      final frame = runtime.getVisibleFrameAtLevel(level);
-      if (frame == null) {
-        return;
-      }
-      yield frame;
+    if (startLevel > 0) {
+      yield* runtime.visibleFrames().skip(startLevel - 1);
     }
   }
 
@@ -1635,17 +1636,8 @@ class _Traceback extends BuiltinFunction {
     if (runtime != null &&
         coroutine.status == CoroutineStatus.running &&
         identical(runtime.getCurrentCoroutine(), coroutine)) {
-      for (var level = startLevel; ; level++) {
-        final frame = _resolveVisibleRunningBytecodeCoroutineFrame(
-          runtime,
-          coroutine,
-          level,
-        );
-        if (frame == null) {
-          return;
-        }
-        yield frame;
-      }
+      yield* _visibleRunningCoroutineFrames(runtime, coroutine, startLevel);
+      return;
     }
     if (coroutine.status == CoroutineStatus.suspended) {
       final bytecodeFrames = bytecodeSuspendedCoroutineFrames(

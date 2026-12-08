@@ -820,9 +820,21 @@ class Interpreter extends AstVisitor<Object?>
       return null;
     }
 
-    var visibleLevel = 0;
+    for (final frame in visibleFrames(
+      skipDebugHooks: skipDebugHooks,
+      hideEnclosingDebugHooks: hideEnclosingDebugHooks,
+    )) {
+      if (--level == 0) return frame;
+    }
+    return null;
+  }
+
+  Iterable<CallFrame> visibleFrames({
+    bool skipDebugHooks = false,
+    bool hideEnclosingDebugHooks = false,
+  }) sync* {
     var keptCurrentHookFrame = false;
-    for (final frame in callStack.frames.toList().reversed) {
+    for (final frame in callStack.frames.reversed) {
       final isHookFrame = frame.isDebugHook || frame.debugNameWhat == 'hook';
       if (skipDebugHooks && isHookFrame) {
         continue;
@@ -837,12 +849,8 @@ class Interpreter extends AstVisitor<Object?>
       if (env != null && _hiddenDebugFrameEnvs.contains(env)) {
         continue;
       }
-      visibleLevel++;
-      if (visibleLevel == level) {
-        return frame;
-      }
+      yield frame;
     }
-    return null;
   }
 
   CallFrame? findFrameForCallable(Value? callable) {
@@ -852,7 +860,7 @@ class Interpreter extends AstVisitor<Object?>
     if (identifierFrameLookupFastPathEnabled) {
       return callStack.findLatestFrameForCallable(callable);
     }
-    for (final frame in callStack.frames.toList().reversed) {
+    for (final frame in callStack.frames.reversed) {
       if (identical(frame.callable, callable)) {
         return frame;
       }
