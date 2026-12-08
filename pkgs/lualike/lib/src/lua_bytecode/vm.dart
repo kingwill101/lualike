@@ -526,15 +526,12 @@ final class LuaBytecodeVm {
             frame.setRegisterSlot(word.a, word.sBx.toDouble());
             break;
           case Opcode.loadK:
-            frame.setRegister(
-              word.a,
-              constantValue(runtime, prototype, word.bx),
-            );
+            frame.setRegister(word.a, frame.closure.constantValue(word.bx));
             break;
           case Opcode.loadKx:
             frame.setRegister(
               word.a,
-              constantValue(runtime, prototype, _consumeExtraArg(frame).ax),
+              frame.closure.constantValue(_consumeExtraArg(frame).ax),
             );
             break;
           case Opcode.loadFalse:
@@ -587,7 +584,7 @@ final class LuaBytecodeVm {
               targetRegister: word.a,
               left: frame.rawSlot(word.b),
               right: word.kFlag
-                  ? constantValue(runtime, prototype, word.c)
+                  ? frame.closure.constantValue(word.c)
                   : frame.rawSlot(word.c),
               operation: switch (opcode) {
                 Opcode.add || Opcode.addK => LuaBinaryOperation.add,
@@ -786,7 +783,7 @@ final class LuaBytecodeVm {
               }
               final receiver = frame.register(word.a);
               final valueSlot = word.kFlag
-                  ? constantValue(runtime, prototype, word.c)
+                  ? frame.closure.constantValue(word.c)
                   : frame.rawSlot(word.c);
               if (!_tryFastTableSetSlot(
                 receiver,
@@ -806,7 +803,7 @@ final class LuaBytecodeVm {
               }
               final receiver = frame.register(word.a);
               final valueSlot = word.kFlag
-                  ? constantValue(runtime, prototype, word.c)
+                  ? frame.closure.constantValue(word.c)
                   : frame.rawSlot(word.c);
               if (!_tryFastTableSetSlot(receiver, word.b, valueSlot)) {
                 _rewindSyncPc(frame);
@@ -822,7 +819,7 @@ final class LuaBytecodeVm {
               }
               final receiver = frame.register(word.a);
               final valueSlot = word.kFlag
-                  ? constantValue(runtime, prototype, word.c)
+                  ? frame.closure.constantValue(word.c)
                   : frame.rawSlot(word.c);
               final rawKey = stringConstantRaw(prototype, word.b);
               if (!_tryFastTableSetStringKeySlot(receiver, rawKey, valueSlot)) {
@@ -936,7 +933,6 @@ final class LuaBytecodeVm {
     LuaBytecodeInstructionWord word,
     Opcode opcode,
   ) {
-    final prototype = frame.closure.prototype;
     final left = frame.register(word.a);
     final bool? result = switch (opcode) {
       Opcode.eq => _syncEq(left, frame.register(word.b)),
@@ -950,7 +946,7 @@ final class LuaBytecodeVm {
         frame.register(word.b),
         PrimitiveCompare.lessThanOrEqual,
       ),
-      Opcode.eqK => _syncEq(left, constantValue(runtime, prototype, word.b)),
+      Opcode.eqK => _syncEq(left, frame.closure.constantValue(word.b)),
       // B is a signed immediate (sB), not an unsigned field.
       Opcode.eqI => compareImmediateEquals(left, signedB(word)),
       Opcode.ltI => tryPrimitiveImmediateOrdering(
@@ -1193,17 +1189,14 @@ final class LuaBytecodeVm {
             }
           case Opcode.loadK:
             {
-              frame.setRegister(
-                word.a,
-                constantValue(runtime, prototype, word.bx),
-              );
+              frame.setRegister(word.a, frame.closure.constantValue(word.bx));
               break;
             }
           case Opcode.loadKx:
             {
               frame.setRegister(
                 word.a,
-                constantValue(runtime, prototype, _consumeExtraArg(frame).ax),
+                frame.closure.constantValue(_consumeExtraArg(frame).ax),
               );
               break;
             }
@@ -1249,7 +1242,7 @@ final class LuaBytecodeVm {
                 frame.setRegister(word.a, fastValue);
                 break;
               }
-              final key = stringConstant(runtime, prototype, word.c);
+              final key = frame.closure.constantValue(word.c);
               try {
                 final value = await _tableGet(receiver, key);
                 frame.setRegister(word.a, value);
@@ -1331,7 +1324,7 @@ final class LuaBytecodeVm {
                 frame.setRegisterSlot(word.a, fastSlot);
                 break;
               }
-              final key = stringConstant(runtime, prototype, word.c);
+              final key = frame.closure.constantValue(word.c);
               try {
                 final value = await _tableGet(receiver, key);
                 frame.setRegister(word.a, value);
@@ -1356,10 +1349,14 @@ final class LuaBytecodeVm {
               final receiver = frame.closure.readUpvalue(word.a);
               final rawKey = stringConstantRaw(prototype, word.b);
               final value = rkValue(frame, word.c, word.kFlag);
+              if (existingGlobalKey != null) {
+                receiver[existingGlobalKey] = value;
+                break;
+              }
               if (_tryFastTableSetStringKey(receiver, rawKey, value)) {
                 break;
               }
-              final key = stringConstant(runtime, prototype, word.b);
+              final key = frame.closure.constantValue(word.b);
               try {
                 await _tableSet(receiver, key, value);
               } on YieldException catch (error) {
@@ -1391,7 +1388,7 @@ final class LuaBytecodeVm {
               final receiver = frame.register(word.a);
               final keySlot = frame.rawSlot(word.b);
               final valueSlot = word.kFlag
-                  ? constantValue(runtime, prototype, word.c)
+                  ? frame.closure.constantValue(word.c)
                   : frame.rawSlot(word.c);
               if (_tryFastTableSetSlot(receiver, keySlot, valueSlot)) {
                 break;
@@ -1420,7 +1417,7 @@ final class LuaBytecodeVm {
             {
               final receiver = frame.register(word.a);
               final valueSlot = word.kFlag
-                  ? constantValue(runtime, prototype, word.c)
+                  ? frame.closure.constantValue(word.c)
                   : frame.rawSlot(word.c);
               if (_tryFastTableSetSlot(receiver, word.b, valueSlot)) {
                 break;
@@ -1450,12 +1447,12 @@ final class LuaBytecodeVm {
               final receiver = frame.register(word.a);
               final rawKey = stringConstantRaw(prototype, word.b);
               final valueSlot = word.kFlag
-                  ? constantValue(runtime, prototype, word.c)
+                  ? frame.closure.constantValue(word.c)
                   : frame.rawSlot(word.c);
               if (_tryFastTableSetStringKeySlot(receiver, rawKey, valueSlot)) {
                 break;
               }
-              final key = stringConstant(runtime, prototype, word.b);
+              final key = frame.closure.constantValue(word.b);
               final value = valueFromLuaSlot(runtime, valueSlot);
               try {
                 await _tableSet(receiver, key, value);
@@ -1503,7 +1500,7 @@ final class LuaBytecodeVm {
                 frame.setRegister(word.a, fastValue);
                 break;
               }
-              final key = stringConstant(runtime, prototype, word.c);
+              final key = frame.closure.constantValue(word.c);
               try {
                 final value = await _tableGet(receiver, key);
                 frame.setRegister(word.a, value);
@@ -1531,7 +1528,7 @@ final class LuaBytecodeVm {
                 frame,
                 targetRegister: word.a,
                 left: frame.rawSlot(word.b),
-                right: constantValue(runtime, prototype, word.c),
+                right: frame.closure.constantValue(word.c),
                 operation: LuaBinaryOperation.add,
               );
               break;
@@ -1542,7 +1539,7 @@ final class LuaBytecodeVm {
                 frame,
                 targetRegister: word.a,
                 left: frame.rawSlot(word.b),
-                right: constantValue(runtime, prototype, word.c),
+                right: frame.closure.constantValue(word.c),
                 operation: LuaBinaryOperation.sub,
               );
               break;
@@ -1553,7 +1550,7 @@ final class LuaBytecodeVm {
                 frame,
                 targetRegister: word.a,
                 left: frame.rawSlot(word.b),
-                right: constantValue(runtime, prototype, word.c),
+                right: frame.closure.constantValue(word.c),
                 operation: LuaBinaryOperation.mul,
               );
               break;
@@ -1564,7 +1561,7 @@ final class LuaBytecodeVm {
                 frame,
                 targetRegister: word.a,
                 left: frame.rawSlot(word.b),
-                right: constantValue(runtime, prototype, word.c),
+                right: frame.closure.constantValue(word.c),
                 operation: LuaBinaryOperation.mod,
               );
               break;
@@ -1575,7 +1572,7 @@ final class LuaBytecodeVm {
                 frame,
                 targetRegister: word.a,
                 left: frame.rawSlot(word.b),
-                right: constantValue(runtime, prototype, word.c),
+                right: frame.closure.constantValue(word.c),
                 operation: LuaBinaryOperation.pow,
               );
               break;
@@ -1586,7 +1583,7 @@ final class LuaBytecodeVm {
                 frame,
                 targetRegister: word.a,
                 left: frame.rawSlot(word.b),
-                right: constantValue(runtime, prototype, word.c),
+                right: frame.closure.constantValue(word.c),
                 operation: LuaBinaryOperation.div,
               );
               break;
@@ -1597,7 +1594,7 @@ final class LuaBytecodeVm {
                 frame,
                 targetRegister: word.a,
                 left: frame.rawSlot(word.b),
-                right: constantValue(runtime, prototype, word.c),
+                right: frame.closure.constantValue(word.c),
                 operation: LuaBinaryOperation.idiv,
               );
               break;
@@ -1608,7 +1605,7 @@ final class LuaBytecodeVm {
                 frame,
                 targetRegister: word.a,
                 left: frame.rawSlot(word.b),
-                right: constantValue(runtime, prototype, word.c),
+                right: frame.closure.constantValue(word.c),
                 operation: LuaBinaryOperation.band,
               );
               break;
@@ -1619,7 +1616,7 @@ final class LuaBytecodeVm {
                 frame,
                 targetRegister: word.a,
                 left: frame.rawSlot(word.b),
-                right: constantValue(runtime, prototype, word.c),
+                right: frame.closure.constantValue(word.c),
                 operation: LuaBinaryOperation.bor,
               );
               break;
@@ -1630,7 +1627,7 @@ final class LuaBytecodeVm {
                 frame,
                 targetRegister: word.a,
                 left: frame.rawSlot(word.b),
-                right: constantValue(runtime, prototype, word.c),
+                right: frame.closure.constantValue(word.c),
                 operation: LuaBinaryOperation.bxor,
               );
               break;
@@ -1957,7 +1954,7 @@ final class LuaBytecodeVm {
             }
           case Opcode.mmBinK:
             {
-              final constant = constantValue(runtime, prototype, word.b);
+              final constant = frame.closure.constantValue(word.b);
               final (left, right) = word.kFlag
                   ? (constant, frame.register(word.a))
                   : (frame.register(word.a), constant);
@@ -2133,7 +2130,7 @@ final class LuaBytecodeVm {
                 word,
                 rawEquals(
                   frame.register(word.a),
-                  constantValue(runtime, prototype, word.b),
+                  frame.closure.constantValue(word.b),
                 ),
               );
               break;

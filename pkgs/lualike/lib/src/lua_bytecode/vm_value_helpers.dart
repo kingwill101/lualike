@@ -102,6 +102,36 @@ final class LuaBytecodeClosure extends BuiltinFunction
   LuaBytecodeFrame? firstPooledFrame;
   FunctionBody? _debugFunctionBody;
 
+  late final List<Value?> _constants = constantValueCacheFor(
+    runtime,
+    prototype,
+  );
+
+  Value constantValue(int index) {
+    if (index < 0 || index >= prototype.constants.length) {
+      throw RangeError.range(index, 0, prototype.constants.length - 1, 'index');
+    }
+    final cache = _constants;
+    if (cache[index] case final cached?) {
+      return cached;
+    }
+    final value = switch (prototype.constants[index]) {
+      LuaBytecodeNilConstant() => runtime.constantPrimitiveValue(null),
+      LuaBytecodeBooleanConstant(:final value) =>
+        runtime.constantPrimitiveValue(value),
+      LuaBytecodeIntegerConstant(:final value) =>
+        runtime.constantPrimitiveValue(value),
+      LuaBytecodeFloatConstant(:final value) => runtime.constantPrimitiveValue(
+        value,
+      ),
+      LuaBytecodeStringConstant(:final value) => runtime.constantStringValue(
+        value.codeUnits,
+      ),
+    };
+    cache[index] = value;
+    return value;
+  }
+
   int get upvalueCount => _upvalues.length;
 
   FunctionBody get debugFunctionBody =>
@@ -295,39 +325,8 @@ Value hydrateClosureCallableValue(
   return value;
 }
 
-Value constantValue(
-  LuaRuntime runtime,
-  LuaBytecodePrototype prototype,
-  int index,
-) {
-  if (index < 0 || index >= prototype.constants.length) {
-    throw RangeError.range(index, 0, prototype.constants.length - 1, 'index');
-  }
-  final cache = constantValueCacheFor(runtime, prototype);
-  if (cache[index] case final cached?) {
-    return cached;
-  }
-  final value = switch (prototype.constants[index]) {
-    LuaBytecodeNilConstant() => runtime.constantPrimitiveValue(null),
-    LuaBytecodeBooleanConstant(:final value) => runtime.constantPrimitiveValue(
-      value,
-    ),
-    LuaBytecodeIntegerConstant(:final value) => runtime.constantPrimitiveValue(
-      value,
-    ),
-    LuaBytecodeFloatConstant(:final value) => runtime.constantPrimitiveValue(
-      value,
-    ),
-    LuaBytecodeStringConstant(:final value) => runtime.constantStringValue(
-      value.codeUnits,
-    ),
-  };
-  cache[index] = value;
-  return value;
-}
-
-final Expando<Map<LuaBytecodePrototype, List<Value?>>>
-runtimeConstantValueCaches = Expando<Map<LuaBytecodePrototype, List<Value?>>>(
+// Loaded chunks can die while their runtime is still executing.
+final runtimeConstantValueCaches = Expando<Expando<List<Value?>>>(
   'luaBytecodeRuntimeConstantValueCaches',
 );
 
@@ -336,11 +335,11 @@ List<Value?> constantValueCacheFor(
   LuaBytecodePrototype prototype,
 ) {
   final caches = runtimeConstantValueCaches[runtime] ??=
-      <LuaBytecodePrototype, List<Value?>>{};
-  return caches.putIfAbsent(
-    prototype,
-    () =>
-        List<Value?>.filled(prototype.constants.length, null, growable: false),
+      Expando<List<Value?>>();
+  return caches[prototype] ??= List<Value?>.filled(
+    prototype.constants.length,
+    null,
+    growable: false,
   );
 }
 
@@ -356,12 +355,6 @@ Object? constantRaw(LuaBytecodePrototype prototype, int index) {
     LuaBytecodeStringConstant(:final value) => value,
   };
 }
-
-Value stringConstant(
-  LuaRuntime runtime,
-  LuaBytecodePrototype prototype,
-  int index,
-) => constantValue(runtime, prototype, index);
 
 String stringConstantRaw(LuaBytecodePrototype prototype, int index) {
   if (index < 0 || index >= prototype.constants.length) {
@@ -847,9 +840,9 @@ bool supportsEqualityMetamethod(Value left, Value right) {
   return getLuaType(left) == 'table' && getLuaType(right) == 'table';
 }
 
-Value rkValue(dynamic frame, int operand, bool isConstant) {
+Value rkValue(LuaBytecodeFrame frame, int operand, bool isConstant) {
   return isConstant
-      ? constantValue(frame.runtime, frame.closure.prototype, operand)
+      ? frame.closure.constantValue(operand)
       : frame.register(operand);
 }
 
