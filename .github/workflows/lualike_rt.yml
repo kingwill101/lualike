@@ -1,0 +1,29 @@
+name: LuaLike native runtime
+
+on:
+  push:
+    branches: [master, work/zig-bytecode-parity]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pkgs/lualike_rt
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: zig build test -Dllvm=true --summary all
+      - run: dart test
+      - run: dart run example/main.dart
