@@ -103,6 +103,7 @@ bool _matchesLegacyPayloadMarker(
   int offset,
   List<int> marker,
 ) {
+  if (bytes.length - offset < marker.length) return false;
   for (var index = 0; index < marker.length; index++) {
     if (bytes[offset + index] != marker[index]) {
       return false;
@@ -224,25 +225,37 @@ LuaChunkLoadResult loadLuaBytecodeSourceChunk(
   }
 
   try {
-    final ast = parse(source, url: request.chunkName);
-    final semanticError = validateProgramSemantics(ast);
-    if (semanticError != null) {
-      return LuaChunkLoadResult.failure(
-        _adjustLoadValidationError(source, semanticError),
-      );
-    }
-    if (source.contains('goto') || source.contains('::')) {
-      final gotoError = GotoLabelValidator().checkGotoLabelViolations(ast);
-      if (gotoError != null) {
-        return LuaChunkLoadResult.failure(gotoError);
+    final cache =
+        runtime is LuaBytecodeRuntime &&
+            source.length <= 4096 &&
+            request.chunkName.length <= 4096
+        ? runtime._recentSourceChunks
+        : null;
+    final key = (source, request.chunkName);
+    var chunk = cache?.remove(key);
+    if (chunk == null) {
+      final ast = parse(source, url: request.chunkName);
+      final semanticError = validateProgramSemantics(ast);
+      if (semanticError != null) {
+        return LuaChunkLoadResult.failure(
+          _adjustLoadValidationError(source, semanticError),
+        );
       }
-    }
+      if (source.contains('goto') || source.contains('::')) {
+        final gotoError = GotoLabelValidator().checkGotoLabelViolations(ast);
+        if (gotoError != null) {
+          return LuaChunkLoadResult.failure(gotoError);
+        }
+      }
 
-    final chunk = const LuaBytecodeEmitter().compileChunk(
-      ast,
-      chunkName: request.chunkName,
-      sourceName: request.chunkName,
-    );
+      chunk = const LuaBytecodeEmitter().compileChunk(
+        ast,
+        chunkName: request.chunkName,
+        sourceName: request.chunkName,
+      );
+      if (cache != null && cache.length == 32) cache.remove(cache.keys.first);
+    }
+    if (cache != null) cache[key] = chunk;
     final closure = LuaBytecodeClosure.main(
       runtime: runtime,
       chunk: chunk,
@@ -269,6 +282,8 @@ LuaChunkLoadResult loadLuaBytecodeSourceChunk(
 /// Runtime wrapper that executes source by emitting real `lua_bytecode`
 /// chunks and running them through the bytecode VM.
 class LuaBytecodeRuntime with FixedLuaMode implements LuaRuntime {
+  // Only compiled code is shared. Each load binds fresh upvalues and _ENV.
+  final _recentSourceChunks = <(String, String), LuaBytecodeBinaryChunk>{};
   @override
   EngineMode get mode => EngineMode.luaBytecode;
 
@@ -488,31 +503,38 @@ class LuaBytecodeRuntime with FixedLuaMode implements LuaRuntime {
     return result.chunk!;
   }
 
+  /// Synchronous path for the string forms of load(source [, name]).
+  /// Binary chunks and reader functions use the full loader.
+  LuaChunkLoadResult? tryLoadText(Value source, String? name) {
+    final bytes = _sourceBytes(source);
+    if (bytes == null || (bytes.isNotEmpty && bytes.first == 0x1b)) return null;
+    return _loadSourceChunk(
+      LuaChunkLoadRequest(
+        source: source,
+        chunkName: name ?? rawLuaSlot(source).toString(),
+      ),
+    );
+  }
+
   @override
   Future<LuaChunkLoadResult> loadChunk(LuaChunkLoadRequest request) async {
     if (request.environment != null) {
       _ensureValueInterpreter(request.environment!);
     }
-    final normalized = await normalizeChunkLoadRequest(this, request);
-    if (normalized.failure case final failure?) {
-      return failure;
+    var normalizedRequest = request;
+    var bytes = compiledArtifactSourceBytes(request.source);
+    if (bytes == null) {
+      final normalized = await normalizeChunkLoadRequest(this, request);
+      if (normalized.failure case final failure?) {
+        return failure;
+      }
+      normalizedRequest = normalized.request;
+      bytes = compiledArtifactSourceBytes(normalizedRequest.source);
     }
 
-    final normalizedRequest = normalized.request;
-    final sourceBytes = compiledArtifactSourceBytes(normalizedRequest.source);
-    if (sourceBytes != null &&
-        sourceBytes.isNotEmpty &&
-        !looksLikeTrackedLuaBytecodeBytes(sourceBytes) &&
-        sourceBytes.first == 0x1B) {
-      return loadChunkWithLegacyAstSupport(this, normalizedRequest);
-    }
-
-    final luaBytecodeResult = tryLoadLuaBytecodeArtifact(
-      this,
-      normalizedRequest,
-    );
-    if (luaBytecodeResult != null) {
-      return luaBytecodeResult;
+    if (bytes != null && bytes.isNotEmpty && bytes.first == 0x1b) {
+      final artifact = tryLoadLuaBytecodeArtifact(this, normalizedRequest);
+      return artifact ?? loadChunkWithLegacyAstSupport(this, normalizedRequest);
     }
 
     if (!normalizedRequest.mode.contains('t')) {

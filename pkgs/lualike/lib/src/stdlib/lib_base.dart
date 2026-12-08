@@ -1430,6 +1430,39 @@ class LoadFunction extends BuiltinFunction {
   );
 
   @override
+  bool get canBytecodeInlineFixedArity => true;
+
+  @override
+  Object? fastCall1(Object? arg0) => _tryText(arg0, null);
+
+  @override
+  Object? fastCall2(Object? arg0, Object? arg1) {
+    final rawName = rawLuaSlot(arg1);
+    if (rawName is! LuaString && rawName is! String && rawName != null) {
+      return BuiltinFunction.fastCallUnsupported;
+    }
+    return _tryText(arg0, rawName?.toString());
+  }
+
+  Object? _tryText(Object? source, String? name) {
+    final runtime = interpreter;
+    if (runtime is! LuaBytecodeRuntime || source is! Value) {
+      return BuiltinFunction.fastCallUnsupported;
+    }
+    final raw = rawLuaSlot(source);
+    if (raw is! String && raw is! LuaString) {
+      return BuiltinFunction.fastCallUnsupported;
+    }
+    final result = runtime.tryLoadText(source, name);
+    if (result == null) return BuiltinFunction.fastCallUnsupported;
+    return result.chunk ??
+        LuaResults([
+          primitiveValue(null),
+          dartStringValue(result.errorMessage!),
+        ]);
+  }
+
+  @override
   Future<Object?> call(List<Object?> args) async {
     if (args.isEmpty) {
       throw LuaError("load() requires a string or function argument");
@@ -1443,19 +1476,17 @@ class LoadFunction extends BuiltinFunction {
     final envArg = args.length > 3 ? args[3] as Value : null;
     final rawSource = rawLuaSlot(source);
 
-    final defaultChunkName = switch (rawSource) {
-      String text =>
-        text.isNotEmpty && text.codeUnitAt(0) == 0x1B ? "=(load)" : text,
-      LuaString luaString =>
-        luaString.bytes.isNotEmpty && luaString.bytes.first == 0x1B
-            ? "=(load)"
-            : luaString.toString(),
-      _ => "=(load)",
-    };
-    final chunkname = switch (rawLuaSlot(nameArg)) {
-      null => defaultChunkName,
-      final Object rawName => rawName.toString(),
-    };
+    final chunkname =
+        rawLuaSlot(nameArg)?.toString() ??
+        switch (rawSource) {
+          String text =>
+            text.isNotEmpty && text.codeUnitAt(0) == 0x1B ? "=(load)" : text,
+          LuaString luaString =>
+            luaString.bytes.isNotEmpty && luaString.bytes.first == 0x1B
+                ? "=(load)"
+                : luaString.toString(),
+          _ => "=(load)",
+        };
     final mode = switch (rawLuaSlot(modeArg)) {
       null => 'bt',
       final Object rawMode => rawMode.toString(),
