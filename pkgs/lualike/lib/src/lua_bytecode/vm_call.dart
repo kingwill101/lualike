@@ -80,9 +80,7 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
             }
             return await _invokePreparedCall(
               (callee: callee, args: prepared.args),
-              callName: tailNameInfo.name != null
-                  ? tailNameInfo.name
-                  : currentCallName,
+              callName: tailNameInfo.name ?? currentCallName,
               callNameWhat: tailNameInfo.name != null
                   ? tailNameInfo.namewhat
                   : currentCallNameWhat,
