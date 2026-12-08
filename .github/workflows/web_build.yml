@@ -36,6 +36,12 @@ jobs:
       - name: Build web app
         run: bash tool/build_web.sh
 
+      - name: Verify web compiler compatibility
+        run: |
+          dart run build_runner build --release --output web:build/web-compat
+          test -s build/web-compat/main.dart.js
+          test -s build/web-compat/docs.dart.js
+
       - name: Upload web build artifact
         if: success()
         uses: actions/upload-artifact@v4
