@@ -30,6 +30,27 @@ void main() {
       return steps;
     }
 
+    test('sweeping removes reclaimed values from the generation index', () {
+      final interpreter = Interpreter();
+      final gc = interpreter.gc..stop();
+      final value = Value({}, interpreter: interpreter);
+      expect(gc.youngGen.contains(value), isTrue);
+      final excluded = Value.transientPrimitive(1)..isOld = true;
+      gc.ensureTracked(excluded);
+      gc.validateMemoryTracking();
+      expect(gc.oldGen.contains(excluded), isTrue);
+      var completed = false;
+      for (var i = 0; i < 2000 && !completed; i++) {
+        completed = gc.performIncrementalStep(16);
+      }
+      expect(completed, isTrue);
+      expect(value.isFreed, isTrue);
+      expect(gc.youngGen.contains(value), isFalse);
+      expect(gc.oldGen.contains(value), isFalse);
+      expect(excluded.isFreed, isTrue);
+      expect(gc.oldGen.contains(excluded), isFalse);
+    });
+
     test('larger step size completes in fewer iterations', () {
       final smallStepIterations = runIncrementalCycle(2);
       final largeStepIterations = runIncrementalCycle(10);

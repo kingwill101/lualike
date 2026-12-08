@@ -37,6 +37,30 @@ void main() {
         expect(generation.objects.contains(c), isTrue);
       });
 
+      test(
+        'sweep preserves survivor order and updates their removal indices',
+        () async {
+          final objects = List.generate(7, (i) => Value('object $i'));
+          for (final object in objects) {
+            gc.register(object);
+          }
+          final live = [objects[0], objects[2], objects[3], objects[5]];
+          await gc.majorCollection(live);
+          final generation = gc.youngGen;
+          expect(
+            generation.objects.where(objects.contains),
+            orderedEquals(live),
+          );
+          for (final object in objects) {
+            expect(generation.contains(object), live.contains(object));
+          }
+          for (final object in live.reversed) {
+            generation.remove(object);
+            expect(generation.objects, isNot(contains(object)));
+          }
+        },
+      );
+
       test('host execution objects do not enter strong generations', () {
         final environment = Environment(interpreter: vm);
         final box = Box<dynamic>(1, isTransient: true, interpreter: vm);

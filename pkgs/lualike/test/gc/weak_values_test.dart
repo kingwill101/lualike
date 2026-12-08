@@ -14,6 +14,37 @@ void main() {
       gc.stop();
     });
 
+    test('weak discovery follows a previously marked host box', () async {
+      final weak = Value({})..setMetatable({'__mode': 'v'});
+      final live = Value({});
+      weak.raw['live'] = live;
+      weak.raw['dead'] = Value({});
+      final hostBox = Box<Value>(weak)..marked = true;
+
+      await gc.majorCollection([hostBox, live]);
+
+      expect(weak.raw['live'], same(live));
+      expect((weak.raw as Map).containsKey('dead'), isFalse);
+    });
+
+    test(
+      'weak discovery follows a host table enrolled during marking',
+      () async {
+        final live = Value({});
+        final weak = Value({})..setMetatable({'__mode': 'v'});
+        weak.raw['live'] = live;
+        weak.raw['dead'] = Value({});
+        final host = Value({'nested': weak}, skipGcRegistration: true)
+          ..marked = true;
+        expect(host.gcSpace, isNull);
+
+        await gc.majorCollection([host, live]);
+
+        expect(weak.raw['live'], same(live));
+        expect((weak.raw as Map).containsKey('dead'), isFalse);
+      },
+    );
+
     test(
       'weak values table keeps keys but removes entries with dead values',
       () async {

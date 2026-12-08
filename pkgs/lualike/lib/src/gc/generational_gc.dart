@@ -6,6 +6,7 @@ import 'package:lualike/lualike.dart';
 import 'package:lualike/src/gc/gc.dart';
 import 'package:lualike/src/gc/memory_credits.dart';
 import 'package:lualike/src/runtime/lua_slot.dart';
+import 'package:lualike/src/table_storage.dart';
 
 /// Phases of incremental garbage collection
 enum GCPhase { idle, marking, sweeping, finalizing }
@@ -18,7 +19,7 @@ enum GCPhase { idle, marking, sweeping, finalizing }
 class Generation {
   /// The objects belonging to this generation.
   final List<GCObject> objects = [];
-  final Map<GCObject, int> _indexes = HashMap<GCObject, int>.identity();
+  final Map<GCObject, int> _indexes = Map.identity();
 
   /// The age of this generation, incremented after each collection cycle.
   int age = 0;
@@ -57,6 +58,28 @@ class Generation {
   void clear() {
     objects.clear();
     _indexes.clear();
+  }
+
+  // Sweep supplies the dead indices in ascending order after running free().
+  // Keep survivor order and leave the unchanged prefix of the index alone.
+  void _removeSweptObjects(List<int> dead) {
+    if (dead.length == objects.length) {
+      clear();
+      return;
+    }
+    var write = dead.first;
+    var nextDead = 0;
+    for (var read = write; read < objects.length; read++) {
+      final object = objects[read];
+      if (nextDead < dead.length && read == dead[nextDead]) {
+        _indexes.remove(object);
+        nextDead++;
+      } else {
+        objects[write] = object;
+        _indexes[object] = write++;
+      }
+    }
+    objects.length = write;
   }
 
   /// Replaces this generation's contents and rebuilds the identity index.
@@ -128,7 +151,8 @@ class GenerationalGCManager {
     obj.gcSpace = GCGenerationSpace.old;
   }
 
-  void _untrack(GCObject obj) {
+  void _reclaimIncrementalObject(GCObject obj) {
+    // Credit release clears gcSpace, so unlink from the generation first.
     switch (obj.gcSpace) {
       case GCGenerationSpace.young:
         youngGen.remove(obj);
@@ -137,7 +161,9 @@ class GenerationalGCManager {
       case null:
         break;
     }
+    MemoryCredits.instance.onFree(obj);
     obj.gcSpace = null;
+    obj.free();
   }
 
   /// Whether garbage collection is currently stopped.
@@ -403,6 +429,7 @@ class GenerationalGCManager {
 
   /// Whether we're currently in a major collection (affects weak table handling)
   bool _inMajorCollection = false;
+  Set<GCObject>? _weakScanRoots;
   bool _finalizerActive = false;
   bool _manualCollectRunning = false;
 
@@ -646,9 +673,9 @@ class GenerationalGCManager {
 
       obj.marked = true;
 
-      for (final ref in _incrementalReferencesFor(obj)) {
+      _visitIncrementalReferences(obj, (ref) {
         if (ref is! GCObject) {
-          continue;
+          return;
         }
         if (ref is Value && ref.isFreed) {
           ref.revive();
@@ -657,7 +684,7 @@ class GenerationalGCManager {
         if (!ref.marked) {
           pending.add(ref);
         }
-      }
+      });
     }
   }
 
@@ -919,9 +946,7 @@ class GenerationalGCManager {
     );
 
     for (final obj in objectsToFree) {
-      MemoryCredits.instance.onFree(obj);
-      obj.free();
-      _untrack(obj);
+      _reclaimIncrementalObject(obj);
     }
 
     if (_sweepingIndex >= _objectsToSweep.length) {
@@ -1022,9 +1047,7 @@ class GenerationalGCManager {
           }
 
           // Free object now in incremental mode
-          MemoryCredits.instance.onFree(obj);
-          _untrack(obj);
-          obj.free();
+          _reclaimIncrementalObject(obj);
           if (finalized) _alreadyFinalized.remove(obj);
         }
       } finally {
@@ -1058,50 +1081,60 @@ class GenerationalGCManager {
     return 1;
   }
 
-  Iterable<Object?> _incrementalReferencesFor(GCObject obj) sync* {
-    if (obj case final Value value when value.isTable) {
-      final weakMode = value.tableWeakMode;
-      switch (weakMode) {
-        case null:
-          yield* value.getReferencesForGC(strongKeys: true, strongValues: true);
-        case 'v':
-          if (!weakValuesTables.contains(value)) {
-            weakValuesTables.add(value);
-          }
-          yield* value.getReferencesForGC(
-            strongKeys: true,
-            strongValues: false,
-          );
-        case 'k':
-          if (!ephemeronTables.contains(value)) {
-            ephemeronTables.add(value);
-          }
-          yield* <Object?>[
-            if (value.metatable != null) value.metatable,
-            if (value.upvalues != null) ...value.upvalues!,
-          ];
-        case 'kv':
-          if (!allWeakTables.contains(value)) {
-            allWeakTables.add(value);
-          }
-          yield* value.getReferencesForGC(
-            strongKeys: false,
-            strongValues: false,
-          );
-        default:
-          yield* value.getReferencesForGC(strongKeys: true, strongValues: true);
+  void _visitIncrementalReferences(GCObject obj, void Function(Object?) visit) {
+    if (obj is! Value || !obj.isTable) {
+      for (final reference in obj.getReferences()) {
+        visit(reference);
       }
       return;
     }
 
-    yield* obj.getReferences();
+    final mode = obj.tableWeakMode;
+    switch (mode) {
+      case 'k':
+        if (!ephemeronTables.contains(obj)) ephemeronTables.add(obj);
+      case 'v':
+        if (!weakValuesTables.contains(obj)) weakValuesTables.add(obj);
+      case 'kv':
+        if (!allWeakTables.contains(obj)) allWeakTables.add(obj);
+    }
+
+    if (mode != 'k' && mode != 'kv') {
+      final table = obj.raw as Map;
+      final strongValues = mode != 'v';
+      if (table is TableStorage) {
+        table.visitStrongEntries(
+          referencesOnly: true,
+          strongKeys: true,
+          strongValues: strongValues,
+          visit: visit,
+        );
+      } else {
+        for (final key in table.keys) {
+          visit(key);
+        }
+        if (strongValues) {
+          for (final value in table.values) {
+            visit(value);
+          }
+        }
+      }
+    }
+    if (obj.metatable case final metatable?) visit(metatable);
+    if (obj.upvalues case final upvalues?) {
+      for (final upvalue in upvalues) {
+        visit(upvalue);
+      }
+    }
   }
 
   void _enqueueIncrementalReferences(GCObject obj) {
-    for (final ref in _incrementalReferencesFor(obj)) {
-      if (ref is GCObject && !ref.marked) {
-        _enqueueForMarking(ref);
-      }
+    _visitIncrementalReferences(obj, _enqueueUnmarkedReference);
+  }
+
+  void _enqueueUnmarkedReference(Object? reference) {
+    if (reference is GCObject && !reference.marked) {
+      _enqueueForMarking(reference);
     }
   }
 
@@ -1194,10 +1227,15 @@ class GenerationalGCManager {
       // Only count allocation in MemoryCredits if countAllocation is true
       // This excludes transient execution context objects (Environments, Boxes)
       // from collectgarbage("count") to match Lua's behavior
-      MemoryCredits.instance.onAllocate(obj, space: GCGenerationSpace.young);
+      final size = obj.estimatedSize;
+      MemoryCredits.instance.onAllocate(
+        obj,
+        space: GCGenerationSpace.young,
+        estimatedSize: size,
+      );
       // Don't trigger GC immediately during registration - only accumulate debt
       // GC will run at safe points during execution
-      _simulatedAllocationDebt += obj.estimatedSize;
+      _simulatedAllocationDebt += size;
       _requestAutoTrigger();
     } else {
       MemoryCredits.instance.onTrackExcluded(
@@ -1380,11 +1418,7 @@ class GenerationalGCManager {
   }
 
   /// Marks all live objects in a generation starting from the given roots.
-  void _markGeneration(Generation gen, List<Object?> roots) {
-    Logger.debugLazy(
-      () => 'Marking generation (${gen == youngGen ? 'young' : 'old'})',
-      category: 'GC',
-    );
+  void _markRoots(List<Object?> roots) {
     for (final root in roots) {
       _discover(root);
     }
@@ -1473,6 +1507,17 @@ class GenerationalGCManager {
     }
 
     if (obj is GCObject) {
+      // Only objects enrolled in this collector had their marks reset. A
+      // premarked host or foreign object can hide an unvisited weak table.
+      final scanRoots = _weakScanRoots;
+      if (scanRoots != null && obj.marked) {
+        final generation = obj.gcSpace;
+        if (generation == null ||
+            !(generation == GCGenerationSpace.young ? youngGen : oldGen)
+                .contains(obj)) {
+          scanRoots.add(obj);
+        }
+      }
       // Ensure discovered Value objects are tracked by this manager so they
       // participate in separation/promotion and appear in generations. This
       // restores previous behavior used by the Lua GC integration tests.
@@ -2260,7 +2305,7 @@ class GenerationalGCManager {
           '${gen.objects.length} objects',
       category: 'GC',
     );
-    final survivors = <GCObject>[];
+    List<int>? deadIndices;
     final objects = gen.objects;
 
     for (var index = 0; index < objects.length; index++) {
@@ -2268,7 +2313,6 @@ class GenerationalGCManager {
       if (obj.marked) {
         // It's alive, keep it for the next cycle.
         obj.marked = false; // Unmark for the next GC cycle.
-        survivors.add(obj);
       } else {
         // It's dead (unreachable).
         bool hasGc = false;
@@ -2320,7 +2364,6 @@ class GenerationalGCManager {
             category: 'GC',
           );
           _toBeFinalized.add(obj);
-          survivors.add(obj);
         } else {
           // It's truly dead (no finalizer or already finalized), so collect it.
           Logger.debugLazy(
@@ -2330,12 +2373,12 @@ class GenerationalGCManager {
           MemoryCredits.instance.onFree(obj);
           obj.free();
           obj.gcSpace = null;
+          (deadIndices ??= []).add(index);
         }
       }
     }
 
-    // Update the generation with only the survivors (including resurrected objects).
-    gen.replaceAll(survivors);
+    if (deadIndices != null) gen._removeSweptObjects(deadIndices);
   }
 
   /// Calls finalizers for objects in the _toBeFinalized list.
@@ -2481,7 +2524,7 @@ class GenerationalGCManager {
         : [...roots, ...oldGen.objects];
 
     // Mark from roots
-    _markGeneration(youngGen, minorRoots);
+    _markRoots(minorRoots);
 
     // Minor collections also need all-weak clearing for old kv tables that
     // receive young entries. Otherwise an old all-weak table is treated as a
@@ -2554,6 +2597,7 @@ class GenerationalGCManager {
     _currentPhase = GCPhase.idle;
     _resetMarkingQueue();
     _inMajorCollection = true;
+    _weakScanRoots = HashSet<GCObject>.identity();
     if (Logger.enabled) {
       Logger.debugLazy(
         () =>
@@ -2573,8 +2617,7 @@ class GenerationalGCManager {
     allWeakTables.clear();
 
     // Phase 1: Mark all reachable objects
-    _markGeneration(youngGen, roots);
-    _markGeneration(oldGen, roots);
+    _markRoots(roots);
 
     // Ensure top-level locals (Boxes in the active environment chains for the
     // provided roots) are discovered before weak clearing. This guarantees
@@ -2587,8 +2630,7 @@ class GenerationalGCManager {
         if (root is! Environment) continue;
         Environment? env = root;
         while (env != null && visited.add(env)) {
-          for (final entry in env.values.entries) {
-            final boxed = entry.value;
+          for (final boxed in env.values.values) {
             final val = boxed.value;
             if (val is GCObject) {
               _discover(val);
@@ -2599,12 +2641,12 @@ class GenerationalGCManager {
       }
     } catch (_) {}
 
-    // Ensure weak tables are tracked even if discovered via raw Map roots
-    // or alternate wrappers: scan generations and then roots for tables with
-    // weak modes. The root scan is a safety net for wrappers that may not
-    // have been enrolled into generations yet under complex scripts.
     _collectWeakTablesFromGenerations();
-    _collectWeakTablesFromRoots(roots);
+    // The marker defers values of weak-key tables until convergence. Search
+    // those values and any skipped containers for additional weak owners.
+    final weakScanRoots = _weakScanRoots!..addAll(ephemeronTables);
+    _weakScanRoots = null;
+    if (weakScanRoots.isNotEmpty) _collectWeakTablesFromRoots(weakScanRoots);
 
     // Phase 2: Ephemeron convergence for weak keys tables (while objects are still marked)
     _convergeEphemerons();
@@ -2739,12 +2781,25 @@ class GenerationalGCManager {
     }
   }
 
-  void _collectWeakTablesFromRoots(List<Object?> roots) {
+  void _collectWeakTablesFromRoots(Set<GCObject> roots) {
     final visited = HashSet<Object>.identity();
 
     void scan(Object? obj) {
-      if (obj == null) return;
+      if (obj == null || (obj is Value && obj.isRawPrimitive)) return;
       if (!visited.add(obj)) return;
+      // Explicit scan roots can carry a mark from before enrollment. For
+      // other local objects the marker already followed the strong edges.
+      // Weak tables still need their mode-specific traversal below.
+      if (obj is GCObject && obj.marked && !roots.contains(obj)) {
+        final space = obj.gcSpace;
+        if (space != null &&
+            (space == GCGenerationSpace.young ? youngGen : oldGen).contains(
+              obj,
+            ) &&
+            (obj is! Value || !obj.isTable || obj.tableWeakMode == null)) {
+          return;
+        }
+      }
 
       if (obj is Value) {
         if (obj.isTable) {

@@ -68,7 +68,11 @@ class MemoryCredits {
   }
 
   /// Records a freshly allocated object.
-  void onAllocate(GCObject obj, {required GCGenerationSpace space}) {
+  void onAllocate(
+    GCObject obj, {
+    required GCGenerationSpace space,
+    int? estimatedSize,
+  }) {
     // Check if object already has credits assigned - if so, skip to avoid double-counting.
     final existingCredits = _creditsOf(obj);
     if (existingCredits != null) {
@@ -81,11 +85,9 @@ class MemoryCredits {
 
     if (_isExcluded(obj)) {
       _setExcluded(obj, false);
-      onAllocate(obj, space: space);
-      return;
     }
 
-    final credits = obj.estimatedSize;
+    final credits = estimatedSize ?? obj.estimatedSize;
 
     // Debug: Capture stack trace if enabled
     if (enableStackTraces) {
@@ -219,37 +221,17 @@ class MemoryCredits {
     var recalculatedOld = 0;
 
     for (final obj in young) {
-      final excluded = _isExcluded(obj);
-      final credits = excluded ? 0 : obj.estimatedSize;
-      if (!excluded) {
-        recalculatedYoung += credits;
-      }
-      if (excluded) {
-        _setCredits(obj, null);
-        obj.gcSpace = null;
-        _setExcluded(obj, true);
-      } else {
-        _setCredits(obj, credits);
-        obj.gcSpace = GCGenerationSpace.young;
-        _setExcluded(obj, false);
-      }
+      final credits = _isExcluded(obj) ? null : obj.estimatedSize;
+      _setCredits(obj, credits);
+      obj.gcSpace = GCGenerationSpace.young;
+      recalculatedYoung += credits ?? 0;
     }
 
     for (final obj in old) {
-      final excluded = _isExcluded(obj);
-      final credits = excluded ? 0 : obj.estimatedSize;
-      if (!excluded) {
-        recalculatedOld += credits;
-      }
-      if (excluded) {
-        _setCredits(obj, null);
-        obj.gcSpace = null;
-        _setExcluded(obj, true);
-      } else {
-        _setCredits(obj, credits);
-        obj.gcSpace = GCGenerationSpace.old;
-        _setExcluded(obj, false);
-      }
+      final credits = _isExcluded(obj) ? null : obj.estimatedSize;
+      _setCredits(obj, credits);
+      obj.gcSpace = GCGenerationSpace.old;
+      recalculatedOld += credits ?? 0;
     }
 
     _young = recalculatedYoung;
