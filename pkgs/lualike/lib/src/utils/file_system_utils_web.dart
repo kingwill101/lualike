@@ -46,3 +46,12 @@ Future<bool> deletePath(String path, {bool recursive = true}) async => false;
 Future<void> renameFile(String oldPath, String newPath) async {
   throw UnsupportedError('File renaming is not supported on web platform');
 }
+
+Uri get executableDirectoryUri => Uri.base.resolve('.');
+
+bool isFileSync(String path) => false;
+
+String readFileStringSync(String path) =>
+    throw UnsupportedError('Synchronous filesystem reads require dart:io');
+
+Future<List<int>?> readAssetBytes(Uri uri) async => null;

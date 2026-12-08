@@ -1,21 +1,22 @@
-import 'dart:io';
+import 'utils/file_system_utils_io.dart'
+    if (dart.library.js_interop) 'utils/file_system_utils_web.dart'
+    show executableDirectoryUri, readAssetBytes;
 
 /// Loads compiled Lua bytecode from the filesystem or the CLI bundle.
 ///
 /// By default the loader checks the legacy build hook output in
 /// `build/lua/`. It also probes the bundle-local `assets/` directory beside
 /// the resolved executable, which is where `dart build cli` places data
-/// assets.
+/// assets. In a browser the loader has no local filesystem and
+/// [loadBytecode] returns null.
 class LuaAssetLoader {
   /// Creates a [LuaAssetLoader].
   ///
   /// [buildDir] defaults to `build/lua/` relative to the current directory.
   /// [bundleDir] defaults to the executable's parent directory.
   LuaAssetLoader({Uri? buildDir, Uri? bundleDir})
-    : buildDir = buildDir ?? Directory.current.uri.resolve('build/lua/'),
-      bundleDir =
-          bundleDir ??
-          Directory.fromUri(Uri.file(Platform.resolvedExecutable)).parent.uri;
+    : buildDir = buildDir ?? Uri.base.resolve('build/lua/'),
+      bundleDir = bundleDir ?? executableDirectoryUri;
 
   /// The legacy directory containing compiled bytecode files.
   final Uri buildDir;
@@ -32,10 +33,8 @@ class LuaAssetLoader {
   /// legacy `build/lua/` output.
   Future<List<int>?> loadBytecode(String assetName) async {
     for (final directory in <Uri>[bundleDir.resolve('assets/'), buildDir]) {
-      final file = File.fromUri(directory.resolve(assetName));
-      if (await file.exists()) {
-        return file.readAsBytes();
-      }
+      final bytes = await readAssetBytes(directory.resolve(assetName));
+      if (bytes != null) return bytes;
     }
     return null;
   }

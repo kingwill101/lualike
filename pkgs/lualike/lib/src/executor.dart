@@ -1,4 +1,4 @@
-import 'dart:io' show stderr;
+import 'utils/io_abstractions.dart' show stderr;
 
 import 'package:lualike/src/lua_bytecode/phase_timing.dart';
 import 'exceptions.dart';

@@ -33,18 +33,18 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Align build daemon with webdev
-        run: flutter pub upgrade build_daemon
+      - name: Build web app
+        run: bash tool/build_web.sh
 
-      - name: Activate webdev
-        run: dart pub global activate webdev
-
-      - name: Build (webdev)
-        run: dart pub global run webdev build
+      - name: Verify web compiler compatibility
+        run: |
+          dart run build_runner build --release --output web:build/web-compat
+          test -s build/web-compat/main.dart.js
+          test -s build/web-compat/docs.dart.js
 
       - name: Upload web build artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: lualike-web-build
-          path: pkgs/lualike/build/
+          path: pkgs/lualike/build/web/

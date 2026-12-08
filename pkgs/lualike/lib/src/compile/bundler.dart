@@ -1,4 +1,6 @@
-import 'dart:io';
+import '../utils/file_system_utils_io.dart'
+    if (dart.library.js_interop) '../utils/file_system_utils_web.dart'
+    show isFileSync, readFileStringSync;
 
 import 'package:lualike/src/ast.dart';
 import 'package:lualike/src/compile/compiler_pass.dart';
@@ -131,7 +133,7 @@ class Bundler extends CompilerPass {
     for (final base in [currentDir, ...searchPaths]) {
       for (final ext in ['', '.lua']) {
         final full = '$base/$modulePath$ext';
-        if (FileSystemEntity.isFileSync(full)) {
+        if (isFileSync(full)) {
           return full;
         }
       }
@@ -148,7 +150,7 @@ class Bundler extends CompilerPass {
     }
     _resolved.add(filePath);
 
-    final source = File(filePath).readAsStringSync();
+    final source = readFileStringSync(filePath);
     final program = parse(source, url: filePath);
 
     final moduleVar = _makeModuleVar(filePath);
