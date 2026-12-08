@@ -28,6 +28,237 @@ void main() {
     });
 
     test(
+      'format preserves bytes and calls tostring once on fallback',
+      () async {
+        final result = await executeCode("""
+local binary = string.char(0, 255, 65)
+local fmt = '%%%s%s%%'
+assert(string.format(fmt, binary, binary) == '%' .. binary .. binary .. '%')
+local calls = 0
+local obj = setmetatable({}, {__tostring = function()
+  calls = calls + 1
+  return 'hook'
+end})
+assert(string.format(fmt, binary, obj) == '%' .. binary .. 'hook%')
+assert(calls == 1)
+assert(not pcall(string.format, '%s%s', binary))
+return true
+""", mode: EngineMode.luaBytecode);
+        expect(_unwrap(result), isTrue);
+      },
+    );
+
+    test(
+      'assert forwards open results, pads fixed results and preserves errors',
+      () async {
+        final result = await executeCode("""
+local token = {}
+local function many() return token, nil, 3, nil end
+local function capture(...) return select('#', ...), ... end
+local n, a, b, c, d = capture(assert(many()))
+local x, y, z = assert(token)
+local ok, err = pcall(function() local v = assert(false, token) end)
+return n == 4 and a == token and b == nil and c == 3 and d == nil
+   and x == token and y == nil and z == nil and not ok and err == token
+""", mode: EngineMode.luaBytecode);
+        expect(_unwrap(result), isTrue);
+      },
+    );
+
+    test(
+      'repeated loads isolate environments, upvalues and source names',
+      () async {
+        final result = await executeCode("""
+local source = 'return value'
+local a = assert(load(source, '@a.lua', 't', {value=1}))
+local b = assert(load(source, '@a.lua', 't', {value=2}))
+local c = assert(load(source, '@c.lua', 't', {value=3}))
+assert(a ~= b and debug.upvalueid(a, 1) ~= debug.upvalueid(b, 1))
+debug.setupvalue(a, 1, {value=4})
+return a()==4 and b()==2 and c()==3 and debug.getinfo(c,'S').source=='@c.lua'
+""", mode: EngineMode.luaBytecode);
+        expect(_unwrap(result), isTrue);
+      },
+    );
+
+    test('load preserves arity and chunk names across input types', () async {
+      final result = await executeCode('''
+local function loadNamed(source, name)
+  local f, err = load(source, name)
+  return f, err
+end
+local f, err = loadNamed('return 42', '@one.lua')
+assert(f() == 42 and err == nil and debug.getinfo(f, 'S').source == '@one.lua')
+local bad, message = loadNamed('return (', '@bad.lua')
+assert(bad == nil and message:find('bad.lua', 1, true))
+assert(select('#', load('return (')) == 2)
+assert(select('#', load('return 42')) == 1)
+local binary = assert(loadNamed(string.dump(f), '@binary'))
+local parts = {'return ', '21*2'}
+local reader = assert(loadNamed(function() return table.remove(parts, 1) end))
+return binary() == reader()
+''', mode: EngineMode.luaBytecode);
+      expect(_unwrap(result), isTrue);
+    });
+
+    test('ipairs observes table and metatable changes between steps', () async {
+      final result = await executeCode('''
+local t = {false, "old", [4] = "past the hole"}
+local function forward(x) return ipairs(x) end
+local it, same, zero, padding = forward(t)
+assert(type(it) == "function" and same == t and zero == 0 and padding == nil)
+assert(select("#", ipairs(t)) == 3)
+assert(it == (ipairs(t)))
+ipairs(t)
+local ok = pcall(ipairs, false)
+assert(not ok)
+local iter, state, initial = ipairs(t)
+local seen = 0
+for i, v, extra in iter, state, initial do
+  seen = seen + 1
+  assert(extra == nil)
+  if i == 1 then
+    assert(v == false)
+    t[2] = "new"
+  elseif i == 2 then
+    assert(v == "new")
+    setmetatable(t, {__index = function(_, k)
+      if k == 3 then return "fallback" end
+    end})
+  elseif i == 3 then
+    assert(v == "fallback")
+    setmetatable(t, nil)
+    t[4] = nil
+  else error("iterator continued past a hole") end
+end
+assert(seen == 3)
+local function other(_, i) if i == 0 then return 8, false, 3 end end
+for i, v, extra in other, t, 0 do assert(i == 8 and v == false and extra == 3) end
+return true
+''', mode: EngineMode.luaBytecode);
+      expect(_unwrap(result), isTrue);
+    });
+
+    test(
+      'closure factories preserve upvalues and trailing nil results',
+      () async {
+        final result = await executeCode('''
+local function factory(x, ...)
+  return function(y) x = x + y; return x end, x, nil
+end
+local a, v, n = factory(5, 37)
+local b = factory(100)
+collectgarbage()
+assert(a(2) == 7 and b(1) == 101 and a(-1) == 6 and v == 5 and n == nil)
+assert(select('#', factory(17)) == 3)
+local run = assert(load('return function() return "ok" end'))
+local co = coroutine.create(function() local f = run(); coroutine.yield(f); return f() end)
+local ok, f = coroutine.resume(co)
+assert(ok and f() == 'ok')
+local done, s = coroutine.resume(co)
+assert(done and s == 'ok')
+return true
+''', mode: EngineMode.luaBytecode);
+        expect(_unwrap(result), isTrue);
+      },
+    );
+
+    test(
+      'string.sub handles fixed arity and coercion at the same call site',
+      () async {
+        final result = await executeCode('''
+local function slice(s, i, j)
+  local value, extra = string.sub(s, i, j)
+  assert(extra == nil)
+  return value
+end
+local binary = string.char(0, 255, 65)
+assert(slice(binary, -2, -1) == string.char(255, 65))
+assert(slice("abcdef", "2", 4) == "bcd")
+assert(slice(1234, 1, 2) == "12")
+assert(string.sub(binary, -1) == "A")
+local ok, err = pcall(slice, binary, {}, 2)
+assert(not ok and string.find(err, "bad argument #2", 1, true))
+return true
+''', mode: EngineMode.luaBytecode);
+        expect(_unwrap(result), isTrue);
+      },
+    );
+
+    test('integer for loops span signed limits in either direction', () async {
+      final result = await executeCode('''
+local lo, hi = math.mininteger, math.maxinteger
+local function check(first, last, step, expected)
+  local n = 0
+  for i = first, last, step do
+    n = n + 1
+    assert(i == expected[n])
+  end
+  assert(n == #expected)
+end
+check(lo, hi, hi, {lo, -1, hi - 1})
+check(hi, lo, lo, {hi, -1})
+check(0, 0, lo, {0})
+return true
+''', mode: EngineMode.luaBytecode);
+      expect(_unwrap(result), isTrue);
+    });
+
+    test('block keywords can prefix names in statement position', () async {
+      final result = await executeCode('''
+local ending, elsewhere, elseif_count, until2, returning = 0, 0, 0, 0, 0
+repeat
+  until2 = until2 + 1
+  if until2 == 1 then
+    ending = 1
+  elseif until2 == 2 then
+    elseif_count = 2
+  else
+    elsewhere = 3
+  end
+until until2 == 3
+returning = 4
+return ending + elsewhere + elseif_count + until2 + returning
+''', mode: EngineMode.luaBytecode);
+      expect(_unwrap(result), 13);
+    });
+
+    test('global writes dispatch __newindex again after deletion', () async {
+      final result = await executeCode('''
+local calls = 0
+local old = getmetatable(_G)
+existing = 1
+setmetatable(_G, { __newindex = function(t, k, v)
+  calls = calls + 1
+  rawset(t, k, v)
+end })
+existing = function() return 17 end
+assert(existing() == 17 and calls == 0)
+existing = nil
+existing = 9
+assert(calls == 1 and existing == 9)
+setmetatable(_G, old)
+return calls
+''', mode: EngineMode.luaBytecode);
+      expect(_unwrap(result), 1);
+    });
+
+    test('leaf call fallback invokes the arithmetic metamethod once', () async {
+      final result = await executeCode('''
+local function add(a, b) return a + b end
+local calls = 0
+local value = setmetatable({}, {__add = function()
+  calls = calls + 1
+  return 27
+end})
+assert(add(2, 3) == 5)
+assert(add(value, 3) == 27)
+return calls
+''', mode: EngineMode.luaBytecode);
+      expect(result, 1);
+    });
+
+    test(
       'variable shifts use 64-bit Lua counts and logical right shift',
       () async {
         final result = await executeCode('''
@@ -1422,6 +1653,68 @@ return a[2], b, c == print, a[1].alo == assert
 ''', mode: EngineMode.luaBytecode);
 
         expect(_flatten(result), equals(<Object?>[10, 10, true, true]));
+      },
+    );
+
+    test(
+      'load returns a Lua error for a truncated binary payload marker',
+      () async {
+        final bridge = LuaLike(engineMode: EngineMode.luaBytecode);
+        await bridge.execute('''
+        local header = string.sub(string.dump(function() end), 1, 40)
+        local chunk, message = load(header .. 'SRCJ', 'truncated', 'b')
+        assert(chunk == nil and type(message) == 'string')
+      ''');
+      },
+    );
+
+    test(
+      'comparison branches preserve results and yielding metamethods',
+      () async {
+        final bridge = LuaLike(engineMode: EngineMode.luaBytecode);
+        await bridge.execute('''
+        local function choose(a, b)
+          if a < b then return 11 else return 22 end
+        end
+        assert(choose(1, 2) == 11 and choose(2, 1) == 22)
+        local calls = 0
+        local mt = {__lt = function()
+          calls = calls + 1
+          return coroutine.yield(33)
+        end}
+        local co = coroutine.create(function()
+          return choose(setmetatable({}, mt), setmetatable({}, mt))
+        end)
+        local ok, value = coroutine.resume(co)
+        assert(ok and value == 33)
+        ok, value = coroutine.resume(co, false)
+        assert(ok and value == 22 and calls == 1)
+      ''');
+      },
+    );
+
+    test(
+      'unary leaf calls store results and resume metamethods once',
+      () async {
+        final bridge = LuaLike(engineMode: EngineMode.luaBytecode);
+        await bridge.execute('''
+        local function neg(x) return -x end
+        local function flip(x) return ~x end
+        assert(neg(2.5) == -2.5 and flip(2) == -3)
+        local calls = 0
+        local function pause()
+          calls = calls + 1
+          return coroutine.yield(calls)
+        end
+        local t = setmetatable({}, {__unm = pause, __bnot = pause})
+        local co = coroutine.create(function() return neg(t) + flip(t) end)
+        local ok, result = coroutine.resume(co)
+        assert(ok and result == 1)
+        ok, result = coroutine.resume(co, 8)
+        assert(ok and result == 2)
+        ok, result = coroutine.resume(co, 9)
+        assert(ok and result == 17 and calls == 2)
+      ''');
       },
     );
 
