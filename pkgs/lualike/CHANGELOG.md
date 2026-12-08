@@ -1,6 +1,6 @@
 # lualike changelog
 
-## 0.5.7
+## 0.6.0
 
 - Expose the runtime interfaces used by native bytecode embedders and improve Dart bytecode execution for arithmetic and comparisons.
 
