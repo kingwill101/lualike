@@ -29,7 +29,11 @@ normalizeChunkLoadRequest(
     return (request: request, failure: null);
   }
 
-  final materialized = await _materializeReaderSource(runtime, source);
+  final materialized = await _materializeReaderSource(
+    runtime,
+    source,
+    request.mode,
+  );
   if (materialized.errorMessage case final errorMessage?) {
     return (
       request: request,
@@ -51,6 +55,7 @@ normalizeChunkLoadRequest(
 Future<({Value? source, String? errorMessage})> _materializeReaderSource(
   LuaRuntime runtime,
   Value reader,
+  String mode,
 ) async {
   bool? binaryReader;
   final textChunks = <String>[];
@@ -88,21 +93,37 @@ Future<({Value? source, String? errorMessage})> _materializeReaderSource(
       break;
     }
 
+    if (binaryReader == null) {
+      final firstByte = switch (raw) {
+        LuaString string => string.bytes.first,
+        String text => text.codeUnitAt(0),
+        _ => null,
+      };
+      if (firstByte == null) {
+        return (
+          source: null,
+          errorMessage: 'reader function must return a string',
+        );
+      }
+      binaryReader = firstByte == 0x1B;
+      if (!mode.contains(binaryReader ? 'b' : 't')) {
+        final kind = binaryReader ? 'binary' : 'text';
+        return (
+          source: null,
+          errorMessage: "attempt to load a $kind chunk (mode is '$mode')",
+        );
+      }
+    }
+
     switch (raw) {
       case LuaString():
-        if (binaryReader == null && raw.bytes.isNotEmpty) {
-          binaryReader = raw.bytes.first == 0x1B;
-        }
-        if (binaryReader ?? false) {
+        if (binaryReader) {
           byteChunks.add(raw.bytes);
         } else {
           textChunks.add(raw.toLatin1String());
         }
       case String():
-        if (binaryReader == null && raw.isNotEmpty) {
-          binaryReader = raw.codeUnitAt(0) == 0x1B;
-        }
-        if (binaryReader ?? false) {
+        if (binaryReader) {
           try {
             byteChunks.add(Uint8List.fromList(raw.codeUnits));
           } on RangeError {

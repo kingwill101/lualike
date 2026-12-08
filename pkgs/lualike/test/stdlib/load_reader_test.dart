@@ -51,6 +51,23 @@ void main() {
       expect(err.unwrap(), contains('unexpected symbol'));
     });
 
+    test('a mode mismatch stops the reader after its first chunk', () async {
+      await lua.execute(r"""
+        local function check(first, mode, kind)
+          local calls = 0
+          local f, err = load(function()
+            calls = calls + 1
+            assert(calls == 1, "unexpected second read")
+            return first
+          end, "reader", mode)
+          assert(calls == 1 and f == nil)
+          assert(err == "attempt to load a " .. kind .. " chunk (mode is '" .. mode .. "')")
+        end
+        check("return ", "b", "text")
+        check(string.char(27), "t", "binary")
+      """);
+    });
+
     test('handles invalid reader function return types', () async {
       // Test reader function returning boolean
       await lua.execute(r'''
