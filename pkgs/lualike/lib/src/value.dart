@@ -1837,7 +1837,7 @@ class Value with GCObject implements Map<String, dynamic> {
     if (value is Value) {
       return value.hashCode;
     }
-    final numericKey = _canonicalNumericHashKey(value);
+    final numericKey = _exactIntegerValue(value);
     if (numericKey != null) {
       return numericKey.hashCode;
     }
@@ -1847,7 +1847,7 @@ class Value with GCObject implements Map<String, dynamic> {
     return value.hashCode;
   }
 
-  static BigInt? _canonicalNumericHashKey(Object? value) {
+  static BigInt? _exactIntegerValue(Object? value) {
     // Guard non-finite numerics BEFORE the int check.
     // On the JS runtime (web), Infinity may pass `is int` because JavaScript
     // has only one numeric type, causing BigInt.from(Infinity) to throw.
@@ -1870,11 +1870,7 @@ class Value with GCObject implements Map<String, dynamic> {
       if (value.truncateToDouble() != value) {
         return null;
       }
-      try {
-        return BigInt.parse(value.toStringAsFixed(0));
-      } catch (_) {
-        return null;
-      }
+      return BigInt.from(value);
     }
     return null;
   }
@@ -4119,6 +4115,18 @@ extension OperatorExtension on Value {
     throw UnsupportedError(_comparisonTypeError(this, other));
   }
 
+  static bool _intEqualsDouble(int integer, double number) {
+    if (!number.isFinite || !integer.isFinite) {
+      return integer.toDouble() == number;
+    }
+    // Converting the integer to a double is exact within this range.
+    const limit = 9007199254740992;
+    if (integer >= -limit && integer <= limit) {
+      return integer.toDouble() == number;
+    }
+    return BigInt.from(integer) == Value._exactIntegerValue(number);
+  }
+
   bool equals(Object other) {
     final otherRaw = rawLuaSlot(other);
     // Lua: NaN == anything is always false
@@ -4129,108 +4137,20 @@ extension OperatorExtension on Value {
       );
       return false;
     }
-    // Lua: int == float only if float is finite and exactly represents int
-    if ((raw is int || raw is BigInt) && otherRaw is double) {
-      if (!otherRaw.isFinite) {
-        Logger.debugLazy(
-          () => 'COMPARE ==: int == non-finite double, returning false',
-          category: 'Value',
-        );
-        return false;
-      }
-      final intVal = raw is BigInt ? raw as BigInt : BigInt.from(raw);
-      final doubleVal = otherRaw;
-      BigInt intFromDouble;
-      try {
-        // Handle very large numbers that toStringAsFixed might return in scientific notation
-        final stringVal = doubleVal.toStringAsFixed(0);
-        if (stringVal.contains('e') || stringVal.contains('E')) {
-          // Use LuaNumberParser for scientific notation
-          final parsed = LuaNumberParser.parse(stringVal);
-          if (parsed is double) {
-            return false; // If it's not an exact integer, they're not equal
-          }
-          intFromDouble = parsed is BigInt ? parsed : BigInt.from(parsed);
-        } else {
-          intFromDouble = BigInt.parse(stringVal);
-        }
-      } catch (e) {
-        return false; // If we can't parse it as an integer, they're not equal
-      }
-      final doubleFromInt = intVal.toDouble();
-      final isExact = (doubleVal == doubleFromInt) && (intVal == intFromDouble);
-      Logger.debugLazy(
-        () =>
-            'COMPARE ==: int=$intVal, double=$doubleVal, doubleFromInt=$doubleFromInt, intFromDouble=$intFromDouble, isExact=$isExact',
-        category: 'Value',
-      );
-      return isExact;
+    final left = raw;
+    if (left is int && otherRaw is double) {
+      return _intEqualsDouble(left, otherRaw);
     }
-    if (raw is double && (otherRaw is int || otherRaw is BigInt)) {
-      if (!raw.isFinite) {
-        Logger.debugLazy(
-          () =>
-              'COMPARE ==: double == int, but double is not finite, '
-              'returning false',
-          category: 'Value',
-        );
-        return false;
-      }
-      final intVal = otherRaw is BigInt
-          ? otherRaw
-          : BigInt.from(otherRaw as num);
-      final doubleVal = raw;
-      BigInt intFromDouble;
-      try {
-        // Handle very large numbers that toStringAsFixed might return in scientific notation
-        final stringVal = doubleVal.toStringAsFixed(0);
-        if (stringVal.contains('e') || stringVal.contains('E')) {
-          // Use LuaNumberParser for scientific notation
-          final parsed = LuaNumberParser.parse(stringVal);
-          if (parsed is double) {
-            return false; // If it's not an exact integer, they're not equal
-          }
-          intFromDouble = parsed is BigInt ? parsed : BigInt.from(parsed);
-        } else {
-          intFromDouble = BigInt.parse(stringVal);
-        }
-      } catch (e) {
-        return false; // If we can't parse it as an integer, they're not equal
-      }
-      final doubleFromInt = intVal.toDouble();
-      final isExact = (doubleVal == doubleFromInt) && (intVal == intFromDouble);
-      Logger.debugLazy(
-        () =>
-            'COMPARE ==: double=$doubleVal, int=$intVal, doubleFromInt=$doubleFromInt, intFromDouble=$intFromDouble, isExact=$isExact',
-        category: 'Value',
-      );
-      return isExact;
+    if (left is double && otherRaw is int) {
+      return _intEqualsDouble(otherRaw, left);
     }
-    if ((raw is BigInt && otherRaw is double) ||
-        (raw is double && otherRaw is BigInt)) {
-      final d1 = raw is BigInt ? raw.toDouble() : raw;
-      final d2 = otherRaw is BigInt ? otherRaw.toDouble() : otherRaw;
-      Logger.debugLazy(
-        () => 'COMPARE ==: promoting BigInt to double: $d1 == $d2',
-        category: 'Value',
-      );
-      return d1 == d2;
+    if (left is BigInt && otherRaw is num) {
+      return left == Value._exactIntegerValue(otherRaw);
     }
-
+    if (left is num && otherRaw is BigInt) {
+      return Value._exactIntegerValue(left) == otherRaw;
+    }
     if (identical(this, other)) return true;
-    if (raw is BigInt && otherRaw is BigInt) return raw == otherRaw;
-    if (raw is BigInt && otherRaw is num) {
-      if (otherRaw is int) return raw == BigInt.from(otherRaw);
-      return otherRaw.isFinite &&
-          raw.toDouble() == otherRaw &&
-          raw == BigInt.from(otherRaw);
-    }
-    if (raw is num && otherRaw is BigInt) {
-      if (raw is int) return BigInt.from(raw) == otherRaw;
-      return raw.isFinite &&
-          raw == otherRaw.toDouble() &&
-          BigInt.from(raw) == otherRaw;
-    }
 
     if (raw is LuaString && otherRaw is LuaString) {
       return raw == otherRaw;

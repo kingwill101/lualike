@@ -328,6 +328,20 @@ void main() {
       );
     });
 
+    test('exact large doubles and BigInts share equality and hash codes', () {
+      final integer = BigInt.one << 100;
+      for (final n in [integer, -integer]) {
+        final floating = Value(n.toDouble());
+        expect(Value(n) == floating, isTrue);
+        expect(floating == Value(n), isTrue);
+        expect(Value(n).hashCode, floating.hashCode);
+        expect(Value(n + BigInt.one) == floating, isFalse);
+        expect(floating == Value(n - BigInt.one), isFalse);
+      }
+      expect(Value(BigInt.zero) == Value(double.infinity), isFalse);
+      expect(Value(-0.5) == Value(BigInt.zero), isFalse);
+    });
+
     test('Zero variants as table keys - direct assignment', () {
       final table = Value({});
       final negativeZero = Value(-0.0);
