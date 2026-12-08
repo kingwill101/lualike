@@ -295,29 +295,21 @@ extension LuaBytecodeVmArithmetic on LuaBytecodeVm {
   ) {
     final leftRaw = rawLuaSlot(left);
     final rightRaw = rawLuaSlot(right);
-    if (leftRaw is int && rightRaw is int) {
-      return switch (operation) {
-        LuaBinaryOperation.add => leftRaw + rightRaw,
-        LuaBinaryOperation.sub => leftRaw - rightRaw,
-        LuaBinaryOperation.mul => leftRaw * rightRaw,
-        _ => NumberUtils.performArithmetic(
-          operation.operatorSymbol,
-          leftRaw,
-          rightRaw,
-        ),
-      };
-    }
     if (leftRaw is num && rightRaw is num) {
       return switch (operation) {
         LuaBinaryOperation.add => leftRaw + rightRaw,
         LuaBinaryOperation.sub => leftRaw - rightRaw,
         LuaBinaryOperation.mul => leftRaw * rightRaw,
         LuaBinaryOperation.div => leftRaw / rightRaw,
-        _ => NumberUtils.performArithmetic(
-          operation.operatorSymbol,
-          leftRaw,
-          rightRaw,
-        ),
+        LuaBinaryOperation.mod => NumberUtils.modulo(leftRaw, rightRaw),
+        LuaBinaryOperation.pow => NumberUtils.exponentiate(leftRaw, rightRaw),
+        LuaBinaryOperation.idiv => NumberUtils.floorDivide(leftRaw, rightRaw),
+        LuaBinaryOperation.band => NumberUtils.bitwiseAnd(leftRaw, rightRaw),
+        LuaBinaryOperation.bor => NumberUtils.bitwiseOr(leftRaw, rightRaw),
+        LuaBinaryOperation.bxor => NumberUtils.bitwiseXor(leftRaw, rightRaw),
+        LuaBinaryOperation.shl => NumberUtils.leftShift(leftRaw, rightRaw),
+        LuaBinaryOperation.shr => NumberUtils.rightShift(leftRaw, rightRaw),
+        LuaBinaryOperation.concat => throw StateError('unexpected concat'),
       };
     }
     return NumberUtils.performArithmetic(
