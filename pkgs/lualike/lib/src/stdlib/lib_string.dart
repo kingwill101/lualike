@@ -2940,13 +2940,35 @@ class _StringSub extends BuiltinFunction {
   );
 
   @override
+  bool get canBytecodeInlineFixedArity => true;
+
+  @override
+  Object? fastCall2(Object? arg0, Object? arg1) => _fastSlice(arg0, arg1, null);
+
+  @override
+  Object? fastCall3(Object? arg0, Object? arg1, Object? arg2) {
+    final end = rawLuaSlot(arg2);
+    if (end is! int) return BuiltinFunction.fastCallUnsupported;
+    return _fastSlice(arg0, arg1, end);
+  }
+
+  Object? _fastSlice(Object? value, Object? first, int? end) {
+    final subject = rawLuaSlot(value);
+    final start = rawLuaSlot(first);
+    if (start is! int) return BuiltinFunction.fastCallUnsupported;
+    if (subject is String || subject is LuaString) {
+      return _slice(subject!, start, end);
+    }
+    return BuiltinFunction.fastCallUnsupported;
+  }
+
+  @override
   Object? call(List<Object?> args) {
     final value = _requireStringLibrarySubject(this, args, 'sub');
     final strValue = rawLuaSlot(value);
-    final str = strValue is LuaString ? null : strValue.toString();
-    final length = strValue is LuaString ? strValue.length : str!.length;
+    final subject = strValue is LuaString ? strValue : strValue.toString();
 
-    var start = args.length > 1
+    final start = args.length > 1
         ? _requireStringIntegerArgument(
             this,
             args[1],
@@ -2955,7 +2977,7 @@ class _StringSub extends BuiltinFunction {
             methodArgNumber: 1,
           )
         : 1;
-    var end = args.length > 2
+    final end = args.length > 2
         ? _requireStringIntegerArgument(
             this,
             args[2],
@@ -2963,8 +2985,16 @@ class _StringSub extends BuiltinFunction {
             functionArgNumber: 3,
             methodArgNumber: 2,
           )
-        : length;
+        : null;
 
+    return _slice(subject, start, end);
+  }
+
+  Value _slice(Object strValue, int start, int? last) {
+    final length = strValue is LuaString
+        ? strValue.length
+        : (strValue as String).length;
+    var end = last ?? length;
     // Handle negative indices
     if (start < 0) start = length + start + 1;
     if (end < 0) end = length + end + 1;
@@ -2984,14 +3014,11 @@ class _StringSub extends BuiltinFunction {
       if (isAscii) {
         return dartStringValue(latin1.decode(resultBytes));
       }
-      return valueFromOptionalLuaSlot(
-        interpreter,
-        LuaString.fromBytes(resultBytes),
-      );
+      return valueFromOptionalLuaSlot(interpreter, LuaString(resultBytes));
     }
 
     // Extract substring (1-based to 0-based conversion)
-    return dartStringValue(str!.substring(start - 1, end));
+    return dartStringValue((strValue as String).substring(start - 1, end));
   }
 }
 
