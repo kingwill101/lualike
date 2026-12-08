@@ -38,6 +38,10 @@ abstract class BuiltinFunction {
   /// builtin when no debug hook is active.
   bool get canBytecodeInlineWithoutManagedFrame => false;
 
+  /// Allows a fixed-arity call to handle validated inputs before frame setup.
+  /// Unsupported arguments still go through the managed call path.
+  bool get canBytecodeInlineFixedArity => canBytecodeInlineWithoutManagedFrame;
+
   /// Whether this builtin is the base-library `assert` and therefore eligible
   /// for the bytecode VM's dedicated assert-success fast path.
   bool get isBytecodeAssertBuiltin => false;
@@ -61,6 +65,9 @@ abstract class BuiltinFunction {
 
   /// Optional two-argument fast path used by hot bytecode call sites.
   Object? fastCall2(Object? arg0, Object? arg1) => fastCallUnsupported;
+
+  Object? fastCall3(Object? arg0, Object? arg1, Object? arg2) =>
+      fastCallUnsupported;
 
   /// Wraps a raw primitive value in a transient [Value] without creating a
   /// permanent cache entry. This avoids the HashMap overhead in
