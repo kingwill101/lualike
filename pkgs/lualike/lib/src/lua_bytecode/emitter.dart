@@ -1757,18 +1757,18 @@ final class LuaBytecodeStructuredCompiler {
     );
     final scratch = _reserveTempBlock(1);
     try {
-      _emitExpressionToRegister(right, scratch);
+      final rightRegister = _emitOperandRegister(right, scratch);
       _withSourceLine(operatorLine, () {
         _prototype.emitAbc(
           _binaryOpcodeFor(op),
           a: targetRegister,
           b: targetRegister,
-          c: scratch,
+          c: rightRegister,
         );
         _prototype.emitAbc(
           'MMBIN',
           a: targetRegister,
-          b: scratch,
+          b: rightRegister,
           c: _binaryMetamethodEventFor(op),
         );
       });
@@ -1805,17 +1805,17 @@ final class LuaBytecodeStructuredCompiler {
     final scratch = _reserveTempBlock(1);
     try {
       for (final operand in operands.skip(1)) {
-        _emitExpressionToRegister(operand, scratch);
+        final rightRegister = _emitOperandRegister(operand, scratch);
         _prototype.emitAbc(
           _binaryOpcodeFor(op),
           a: targetRegister,
           b: targetRegister,
-          c: scratch,
+          c: rightRegister,
         );
         _prototype.emitAbc(
           'MMBIN',
           a: targetRegister,
-          b: scratch,
+          b: rightRegister,
           c: _binaryMetamethodEventFor(op),
         );
       }
@@ -1855,7 +1855,7 @@ final class LuaBytecodeStructuredCompiler {
                   LuaBytecodeInstructionLayout.offsetSB) {
         _prototype.emitAbc(
           'EQI',
-          a: _emitComparisonOperand(left, operandBase),
+          a: _emitOperandRegister(left, operandBase),
           b: encoded,
           c: 0,
           k: (op == '==') != invert,
@@ -1866,8 +1866,8 @@ final class LuaBytecodeStructuredCompiler {
     final comparison = _comparisonPlanFor(op);
     final firstOperand = comparison.$1 ? right : left;
     final secondOperand = comparison.$1 ? left : right;
-    final firstRegister = _emitComparisonOperand(firstOperand, operandBase);
-    final secondRegister = _emitComparisonOperand(
+    final firstRegister = _emitOperandRegister(firstOperand, operandBase);
+    final secondRegister = _emitOperandRegister(
       secondOperand,
       firstRegister == operandBase ? operandBase + 1 : operandBase,
     );
@@ -1880,7 +1880,7 @@ final class LuaBytecodeStructuredCompiler {
     );
   }
 
-  int _emitComparisonOperand(AstNode node, int targetRegister) {
+  int _emitOperandRegister(AstNode node, int targetRegister) {
     if (_unwrapExpression(node) case Identifier(name: final name)) {
       final resolved = _resolveVariable(name);
       if (resolved.kind == LuaBytecodeStructuredResolvedVariableKind.local) {

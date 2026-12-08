@@ -73,6 +73,23 @@ return first, second, total, tally, t[1], t.x, t:add(1)
       },
     );
 
+    test('reads arithmetic operands from their local registers', () {
+      const source = 'local a, b, c = ...; return a + b + c';
+      final chunk = const LuaBytecodeEmitter().compileSource(source).chunk;
+      final code = chunk.mainPrototype.code;
+      final ops = opcodeNames(chunk);
+      final additions = [
+        for (var i = 0; i < ops.length; i++)
+          if (ops[i] == 'ADD') i,
+      ];
+      expect(additions, hasLength(2));
+      for (final (index, pc) in additions.indexed) {
+        expect(code[pc].c, index + 1);
+        expect(ops[pc + 1], 'MMBIN');
+        expect(code[pc + 1].b, code[pc].c);
+      }
+    });
+
     test('encodes small integer equality operands directly', () async {
       const source = 'local x = 128.0; return x == 128, x ~= 0, x == 129';
       await expectEmittedMatchesSource(source);
