@@ -66,6 +66,10 @@ jobs:
         run: flutter pub get
         working-directory: pkgs/love2d_gpu
 
+      - name: Build shader assets and test the GPU backend
+        run: flutter test
+        working-directory: pkgs/love2d_gpu
+
       - name: Analyze (love2d_gpu)
         run: flutter analyze
         working-directory: pkgs/love2d_gpu
