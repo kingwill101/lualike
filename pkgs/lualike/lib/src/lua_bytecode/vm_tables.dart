@@ -309,12 +309,15 @@ extension LuaBytecodeVmTables on LuaBytecodeVm {
   }
 
   bool _canReadPlainTable(Value table) =>
-      table.tableWeakMode == null && !table.hasMetamethod('__index');
+      table.hasPlainTableStorage ||
+      (table.tableWeakMode == null && !table.hasMetamethod('__index'));
 
   bool _canWritePlainTable(Value table) =>
-      _canReadPlainTable(table) &&
       !Value.rawTableIsMetatable(rawLuaSlot(table)) &&
-      !table.hasMetamethod('__newindex');
+      (table.hasPlainTableStorage ||
+          (table.tableWeakMode == null &&
+              !table.hasMetamethod('__index') &&
+              !table.hasMetamethod('__newindex')));
 
   LuaBytecodeInstructionWord _consumeExtraArg(LuaBytecodeFrame frame) {
     if (frame.pc >= frame.closure.prototype.code.length) {
