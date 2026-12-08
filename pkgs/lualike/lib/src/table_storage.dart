@@ -84,8 +84,8 @@ class TableStorage extends MapBase<dynamic, dynamic> {
   final HashMap<dynamic, dynamic> _hash = HashMap<dynamic, dynamic>();
   final HashMap<dynamic, _HashOrderLink> _hashLinks =
       HashMap<dynamic, _HashOrderLink>();
-  final LinkedHashMap<dynamic, dynamic> _deletedHashSuccessors =
-      LinkedHashMap<dynamic, dynamic>();
+  final _deletedHashSuccessors = HashMap<Object?, _DeletedHashEntry>();
+  late final _deletionOrder = LinkedList<_DeletedHashEntry>();
   final LinkedHashMap<int, Object?> _deletedDenseIndices =
       LinkedHashMap<int, Object?>();
   int _reservedHashSlots = 0;
@@ -203,7 +203,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
     } else if (!_hashLinks.containsKey(key)) {
       _appendHashKey(key);
     }
-    _deletedHashSuccessors.remove(key);
+    _deletedHashSuccessors.remove(key)?.unlink();
   }
 
   @override
@@ -212,7 +212,10 @@ class TableStorage extends MapBase<dynamic, dynamic> {
     _occupied = Uint8List(0);
     _hash.clear();
     _hashLinks.clear();
-    _deletedHashSuccessors.clear();
+    if (_deletedHashSuccessors.isNotEmpty) {
+      _deletionOrder.clear();
+      _deletedHashSuccessors.clear();
+    }
     _deletedDenseIndices.clear();
     _hashHead = null;
     _hashTail = null;
@@ -578,10 +581,14 @@ class TableStorage extends MapBase<dynamic, dynamic> {
   }
 
   void _recordDeletedHashSuccessor(Object? key, dynamic nextKey) {
-    _deletedHashSuccessors.remove(key);
-    _deletedHashSuccessors[key] = nextKey;
-    while (_deletedHashSuccessors.length > _maxDeletedIterationKeys) {
-      _deletedHashSuccessors.remove(_deletedHashSuccessors.keys.first);
+    final entry = _DeletedHashEntry(key, nextKey);
+    _deletedHashSuccessors.remove(key)?.unlink();
+    _deletedHashSuccessors[key] = entry;
+    _deletionOrder.add(entry);
+    if (_deletedHashSuccessors.length > _maxDeletedIterationKeys) {
+      final oldest = _deletionOrder.first;
+      oldest.unlink();
+      _deletedHashSuccessors.remove(oldest.key);
     }
   }
 
@@ -604,7 +611,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
         return candidate;
       }
       if (_deletedHashSuccessors.containsKey(candidate)) {
-        candidate = _deletedHashSuccessors[candidate];
+        candidate = _deletedHashSuccessors[candidate]?.successor;
         continue;
       }
       return null;
@@ -621,10 +628,17 @@ class TableStorage extends MapBase<dynamic, dynamic> {
       return _resolveNextLiveHashKey(liveLink.nextKey);
     }
     if (_deletedHashSuccessors.containsKey(key)) {
-      return _resolveNextLiveHashKey(_deletedHashSuccessors[key]);
+      return _resolveNextLiveHashKey(_deletedHashSuccessors[key]?.successor);
     }
     return null;
   }
+}
+
+final class _DeletedHashEntry extends LinkedListEntry<_DeletedHashEntry> {
+  _DeletedHashEntry(this.key, this.successor);
+
+  final Object? key;
+  final Object? successor;
 }
 
 final class _HashOrderLink {

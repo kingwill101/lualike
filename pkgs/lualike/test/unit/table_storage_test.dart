@@ -185,6 +185,24 @@ void main() {
       expect(storage.nextHashEntryAfter('b')?.key, 'c');
     });
 
+    test('reinsertion refreshes deletion order and the saved successor', () {
+      final storage = TableStorage();
+      for (var i = 0; i < 256; i++) {
+        storage['k$i'] = true;
+        storage.remove('k$i');
+      }
+      storage['k0'] = true;
+      storage['next'] = true;
+      storage.remove('k0');
+      storage['extra'] = true;
+      storage.remove('extra');
+
+      expect(storage.containsIterationKey('k1'), isFalse);
+      expect(storage.nextHashEntryAfter('k0')?.key, 'next');
+      storage.clear();
+      expect(storage.containsIterationKey('k0'), isFalse);
+    });
+
     test('tracks recently deleted dense keys for next-style iteration', () {
       final storage = TableStorage()
         ..[1] = 'a'
