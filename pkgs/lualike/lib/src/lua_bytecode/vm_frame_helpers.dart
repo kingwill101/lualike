@@ -1,18 +1,21 @@
 import 'dart:collection';
 
+import 'package:lualike/src/call_stack.dart';
+import 'package:lualike/src/lua_bytecode/chunk.dart';
 import 'package:lualike/src/lua_bytecode/opcode.dart';
+import 'package:lualike/src/lua_bytecode/vm_frame.dart';
 import 'package:lualike/src/runtime/lua_slot.dart';
 import 'package:lualike/src/value.dart';
 
-Value bytecodeFrameNilValue(dynamic frame) {
+Value bytecodeFrameNilValue(CallFrame frame) {
   return frame.env?.interpreter?.constantPrimitiveValue(null) ??
       frame.callable?.interpreter?.constantPrimitiveValue(null) ??
       Value.primitive(null);
 }
 
 bool localStartsOnCurrentLine(
-  dynamic prototype,
-  dynamic local,
+  LuaBytecodePrototype prototype,
+  LuaBytecodeLocalVariableDebugInfo local,
   int currentLine,
 ) {
   final startPc = local.startPc;
@@ -35,8 +38,8 @@ bool localStartsOnCurrentLine(
 }
 
 bool localHasPendingClosureTemporaryOnCurrentLine(
-  dynamic prototype,
-  dynamic local,
+  LuaBytecodePrototype prototype,
+  LuaBytecodeLocalVariableDebugInfo local,
   int currentLine,
 ) {
   final register = local.register;
@@ -74,7 +77,7 @@ final class LuaBytecodeFrameArgsView extends ListBase<Object?> {
     this.materializeValues = true,
   });
 
-  final dynamic _frame;
+  final LuaBytecodeFrame _frame;
   final int start;
   final int count;
   final bool materializeValues;

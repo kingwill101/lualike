@@ -1,5 +1,6 @@
 import 'package:lualike/src/call_stack.dart';
 import 'package:lualike/src/coroutine.dart';
+import 'package:lualike/src/lua_bytecode/vm_frame.dart';
 
 final Expando<bool> closeSignalYieldableStates = Expando<bool>();
 
@@ -9,14 +10,14 @@ final Expando<bool> closeSignalYieldableStates = Expando<bool>();
 /// no Expando lookup is needed — this avoids an identity-hash-map probe on
 /// every bytecode-to-bytecode call return path.
 @pragma('vm:prefer-inline')
-dynamic bytecodeFrameForCallFrame(CallFrame? callFrame) {
-  if (callFrame == null) return null;
-  return callFrame.engineFrameState;
+LuaBytecodeFrame? bytecodeFrameForCallFrame(CallFrame? callFrame) {
+  final state = callFrame?.engineFrameState;
+  return state is LuaBytecodeFrame ? state : null;
 }
 
 /// Binds [frame] to [callFrame] for the duration of the call.
 @pragma('vm:prefer-inline')
-void bindBytecodeCallFrame(CallFrame callFrame, dynamic frame) {
+void bindBytecodeCallFrame(CallFrame callFrame, LuaBytecodeFrame frame) {
   callFrame.engineFrameState = frame;
 }
 
