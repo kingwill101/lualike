@@ -388,6 +388,9 @@ class LazyLibraryMap extends MapBase<String, dynamic> {
   Iterable<String> get keys => _ensureResolved().keys;
 
   @override
+  Iterable<dynamic> get values => _ensureResolved().values;
+
+  @override
   bool containsKey(Object? key) {
     return _ensureResolved().containsKey(key);
   }
