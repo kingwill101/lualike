@@ -207,7 +207,7 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
     var currentCallee = callee is Value
         ? callee
         : valueFromLuaSlot(runtime, callee);
-    var extraArgs = 0;
+    List<Value>? receivers;
     while (true) {
       currentCallee.interpreter ??= runtime;
       final rawCallee = rawLuaSlot(currentCallee);
@@ -219,31 +219,35 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
         case FunctionLiteral():
         case FunctionBody():
         case LuaCallableArtifact():
-          return (callee: currentCallee, args: args, extraArgs: extraArgs);
+          break;
         case final String name:
           final rebound = runtime.globals.get(name);
           if (rebound != null) {
             currentCallee = rebound;
             continue;
           }
-          return (callee: currentCallee, args: args, extraArgs: extraArgs);
+          break;
         default:
-          if (!currentCallee.hasMetamethod('__call')) {
-            return (callee: currentCallee, args: args, extraArgs: extraArgs);
-          }
-          final callMeta = currentCallee.getMetamethod('__call');
+          final callMeta = currentCallee.tryGetMetamethod('__call');
           if (callMeta == null) {
-            return (callee: currentCallee, args: args, extraArgs: extraArgs);
+            break;
           }
-          if (extraArgs >= 15) {
+          if (receivers != null && receivers.length >= 15) {
             throw LuaError("'__call' chain too long");
           }
-          final originalCallee = currentCallee;
+          (receivers ??= <Value>[]).add(currentCallee);
           currentCallee = valueFromLuaSlot(runtime, callMeta);
-          args = <Object?>[originalCallee, ...args];
-          extraArgs += 1;
+          continue;
       }
+      break;
     }
+    return (
+      callee: currentCallee,
+      args: receivers == null
+          ? args
+          : <Object?>[...receivers.reversed, ...args],
+      extraArgs: receivers?.length ?? 0,
+    );
   }
 
   void _setTransferInfo(CallFrame? frame, List<Value> values) {
