@@ -132,7 +132,7 @@ return i
         );
         expect(
           opcodes,
-          containsAllInOrder(<String>['ADD', 'MOVE', 'LE', 'JMP']),
+          containsAllInOrder(<String>['ADDI', 'MOVE', 'LE', 'JMP']),
         );
       },
     );
@@ -160,7 +160,7 @@ return result
       final opcodes = opcodeNames(
         const LuaBytecodeEmitter().compileSource(source).chunk,
       );
-      expect(opcodes, containsAllInOrder(<String>['JMP', 'ADD', 'LT', 'JMP']));
+      expect(opcodes, containsAllInOrder(<String>['JMP', 'ADDI', 'LT', 'JMP']));
     });
 
     test('emits nested local functions with captured upvalue writes', () async {

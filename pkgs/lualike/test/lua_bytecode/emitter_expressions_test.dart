@@ -90,6 +90,24 @@ return first, second, total, tally, t[1], t.x, t:add(1)
       }
     });
 
+    test(
+      'adds a signed immediate and preserves metamethod arguments',
+      () async {
+        const source = '''
+local obj = setmetatable({}, {__add = function(left, right)
+  assert(type(left) == 'table')
+  return right
+end})
+return obj + 128, obj + 129
+''';
+        await expectEmittedMatchesSource(source);
+        final ops = opcodeNames(
+          const LuaBytecodeEmitter().compileSource(source).chunk,
+        );
+        expect(ops, containsAllInOrder(['ADDI', 'MMBINI', 'ADD', 'MMBIN']));
+      },
+    );
+
     test('encodes small integer equality operands directly', () async {
       const source = 'local x = 128.0; return x == 128, x ~= 0, x == 129';
       await expectEmittedMatchesSource(source);

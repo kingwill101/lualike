@@ -1747,6 +1747,25 @@ final class LuaBytecodeStructuredCompiler {
     // must be read after left overwrites it — for the common `s = s + x`
     // / `t = s + x` shapes left is fully evaluated first (Lua order).
     final operatorLine = _multilineBinaryOperatorLine(expression);
+    if (_unwrapExpression(right) case NumberLiteral(value: final int n)
+        when op == '+' &&
+            operatorLine == null &&
+            LuaBytecodeInstructionLayout.fitsSignedArgC(n)) {
+      final source = _emitOperandRegister(left, targetRegister);
+      _prototype.emitAbc(
+        'ADDI',
+        a: targetRegister,
+        b: source,
+        c: n + LuaBytecodeInstructionLayout.offsetSC,
+      );
+      _prototype.emitAbc(
+        'MMBINI',
+        a: source,
+        b: n + LuaBytecodeInstructionLayout.offsetSB,
+        c: _binaryMetamethodEventFor(op),
+      );
+      return;
+    }
     _withStickySourceLine(
       operatorLine,
       () => _emitExpressionToRegister(
