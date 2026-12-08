@@ -282,36 +282,6 @@ extension LuaBytecodeVmDebug on LuaBytecodeVm {
     return false;
   }
 
-  bool _isUnambiguousMoveAlias(
-    LuaBytecodeFrame frame,
-    int register, {
-    required int beforePc,
-  }) {
-    final prototype = frame.closure.prototype;
-    for (var pc = beforePc; pc >= 0; pc--) {
-      final word = prototype.code[pc];
-      final opcodeValue = word.opcode;
-      if (frame.instructionWritesRegister(pc, register)) {
-        if (opcodeValue != Opcode.move) {
-          return false;
-        }
-        for (var lookback = pc - 1; lookback >= 0; lookback--) {
-          final previous = prototype.code[lookback];
-          final previousOpcodeValue = previous.opcodeValue;
-          if (previousOpcodeValue == Opcode.return_.code ||
-              previousOpcodeValue == Opcode.tailCall.code) {
-            return true;
-          }
-          if (frame.instructionWritesRegister(lookback, register)) {
-            return true;
-          }
-        }
-        return true;
-      }
-    }
-    return false;
-  }
-
   bool _isLogicalMergeWrite(
     LuaBytecodeFrame frame,
     int register,
@@ -374,19 +344,16 @@ extension LuaBytecodeVmDebug on LuaBytecodeVm {
     int register, {
     required int beforePc,
   }) {
+    final pc = _lastRegisterWrite(frame, register, beforePc);
+    return pc >= 0 &&
+        _isLogicalMergeWrite(frame, register, pc, usePc: beforePc + 1);
+  }
+
+  int _lastRegisterWrite(LuaBytecodeFrame frame, int register, int beforePc) {
     for (var pc = beforePc; pc >= 0; pc--) {
-      if (!frame.instructionWritesRegister(pc, register)) {
-        continue;
-      }
-      final result = _isLogicalMergeWrite(
-        frame,
-        register,
-        pc,
-        usePc: beforePc + 1,
-      );
-      return result;
+      if (frame.instructionWritesRegister(pc, register)) return pc;
     }
-    return false;
+    return -1;
   }
 
   String? _inferRegisterSourceLabel(
@@ -411,15 +378,13 @@ extension LuaBytecodeVmDebug on LuaBytecodeVm {
 
       return switch (opcodeValue) {
         Opcode.move =>
-          _isUnambiguousMoveAlias(frame, register, beforePc: beforePc)
-              ? (_activeLocalSourceLabel(frame, word.b) ??
-                    _inferRegisterSourceLabel(
-                      frame,
-                      word.b,
-                      beforePc: pc - 1,
-                      visitedRegisters: visitedRegisters,
-                    ))
-              : null,
+          _activeLocalSourceLabel(frame, word.b) ??
+              _inferRegisterSourceLabel(
+                frame,
+                word.b,
+                beforePc: pc - 1,
+                visitedRegisters: visitedRegisters,
+              ),
         Opcode.getTable => switch (_stringKeyForRegister(
           frame,
           word.c,
