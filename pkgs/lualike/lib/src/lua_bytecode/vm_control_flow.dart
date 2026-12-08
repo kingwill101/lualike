@@ -434,12 +434,38 @@ extension LuaBytecodeVmControlFlow on LuaBytecodeVm {
     return true;
   }
 
-  Future<List<Value>> _genericForCall(
-    LuaBytecodeFrame frame,
-    int base,
-    int resultCount,
-  ) async {
-    if (platform.getEnvironmentVariable('LUALIKE_DEBUG_TFOR') == '1') {
+  bool _stepPlainIPairs(LuaBytecodeFrame frame, int base, int count) {
+    if (_debugTFor ||
+        _debugInterpreter?.debugHookFunction != null ||
+        !IPairsFunction.isIterator(rawLuaSlot(frame.rawSlot(base)))) {
+      return false;
+    }
+    final table = frame.register(base + 1);
+    final control = rawLuaSlot(frame.rawSlot(base + 3));
+    if (control is! int ||
+        control < 0 ||
+        control >= 0x7fffffffffffffff ||
+        rawLuaSlot(table) is! TableStorage ||
+        table.globalProxyEnvironment != null ||
+        !_canReadPlainTable(table)) {
+      return false;
+    }
+    _guardCallDepth();
+    final index = control + 1;
+    final element = (rawLuaSlot(table) as TableStorage).arrayValueAt(index);
+    if (count > 0) {
+      frame.setRegisterSlot(base + 3, isLuaNilSlot(element) ? null : index);
+    }
+    if (count > 1) frame.setRegisterSlot(base + 4, element);
+    for (var i = 2; i < count; i++) {
+      frame.setRegisterSlot(base + 3 + i, null);
+    }
+    frame.top = base + 3 + count;
+    return true;
+  }
+
+  Future<List<Value>> _genericForCall(LuaBytecodeFrame frame, int base) {
+    if (_debugTFor) {
       print(
         '[tfdebug] base=$base '
         'iterator=${frame.register(base)} '

@@ -27,6 +27,7 @@ import 'package:lualike/src/number_utils.dart';
 import 'package:lualike/src/runtime/lua_results.dart';
 import 'package:lualike/src/runtime/lua_slot.dart';
 import 'package:lualike/src/parse.dart' show looksLikeLuaFilePath;
+import 'package:lualike/src/stdlib/lib_base.dart' show IPairsFunction;
 import 'package:lualike/src/stdlib/lib_io.dart';
 import 'package:lualike/src/runtime/lua_runtime.dart';
 import 'package:lualike/src/table_storage.dart';
@@ -49,6 +50,8 @@ part 'vm_suspension_tail.dart';
 
 final bool _debugFileOps =
     platform.getEnvironmentVariable('LUALIKE_DEBUG_FILE_OPS') == '1';
+final bool _debugTFor =
+    platform.getEnvironmentVariable('LUALIKE_DEBUG_TFOR') == '1';
 final bool _profileBytecode =
     platform.getEnvironmentVariable('LUALIKE_PROFILE_BYTECODE') == '1';
 final bool _debugBytecodeHooks =
@@ -2549,11 +2552,15 @@ final class LuaBytecodeVm {
           case Opcode.tForCall:
             {
               try {
-                final results = await _genericForCall(frame, word.a, word.c);
-                for (var index = 0; index < results.length; index++) {
-                  frame.setRegister(word.a + 3 + index, results[index]);
+                if (_stepPlainIPairs(frame, word.a, word.c)) break;
+                final results = await _genericForCall(frame, word.a);
+                for (var index = 0; index < word.c; index++) {
+                  frame.setRegisterSlot(
+                    word.a + 3 + index,
+                    index < results.length ? results[index] : null,
+                  );
                 }
-                frame.top = word.a + 3 + results.length;
+                frame.top = word.a + 3 + word.c;
               } on YieldException catch (error) {
                 _suspendTForCall(frame, word.a, word.c, error);
               }
