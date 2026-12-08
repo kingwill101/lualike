@@ -421,6 +421,49 @@ final class LuaBytecodeVm {
     frame.pc -= 1;
   }
 
+  static final _simpleLeaves = Expando<bool>();
+
+  // These instructions cannot call user code or change state outside the
+  // frame. A metamethod fallback can therefore retry the ordinary call.
+  bool _isSimpleLeaf(LuaBytecodePrototype prototype) =>
+      _simpleLeaves[prototype] ??=
+          prototype.code.length <= 32 &&
+          prototype.code.every(
+            (word) => switch (word.opcode) {
+              Opcode.test ||
+              Opcode.testSet ||
+              Opcode.eq ||
+              Opcode.lt ||
+              Opcode.le ||
+              Opcode.eqK ||
+              Opcode.eqI ||
+              Opcode.ltI ||
+              Opcode.leI ||
+              Opcode.gtI ||
+              Opcode.geI ||
+              Opcode.unm ||
+              Opcode.bnot ||
+              Opcode.notOp ||
+              Opcode.lFalseSkip ||
+              Opcode.move ||
+              Opcode.varArgPrep ||
+              Opcode.closure ||
+              Opcode.loadK ||
+              Opcode.return_ ||
+              Opcode.loadI ||
+              Opcode.loadF ||
+              Opcode.loadNil ||
+              Opcode.loadTrue ||
+              Opcode.loadFalse ||
+              Opcode.return0 ||
+              Opcode.return1 ||
+              Opcode.mmBin => true,
+              Opcode.jmp => word.sJ >= 0,
+              Opcode.add || Opcode.sub || Opcode.mul => !word.kFlag,
+              _ => false,
+            },
+          );
+
   /// Sync nested BC call with a real call-stack frame and TBC close.
   ///
   /// Returns [List<Value>] on full success, or null to force the caller's
@@ -431,7 +474,8 @@ final class LuaBytecodeVm {
     Value? functionValue,
     bool isTailCall = false,
   }) {
-    if (runtime.getCurrentCoroutine() != null) {
+    if (runtime.getCurrentCoroutine() != null &&
+        !_isSimpleLeaf(closure.prototype)) {
       return null;
     }
     if (_debugInterpreter?.debugHookFunction != null) {
@@ -509,8 +553,6 @@ final class LuaBytecodeVm {
   }
 
   Object? _trySyncExecute(LuaBytecodeFrame frame) {
-    if (runtime.getCurrentCoroutine() != null) return null;
-    if (_debugInterpreter?.debugHookFunction != null) return null;
     final prototype = frame.closure.prototype;
     final opcodesByPc = prototype.opcodesByPc;
     final syncPlainTableOpcodes = usesSyncPlainTableOpcodes;
@@ -614,14 +656,18 @@ final class LuaBytecodeVm {
             break;
           case Opcode.unm:
           case Opcode.bnot:
-            _executeUnaryInstruction(
-              frame,
-              frame.register(word.b),
-              operandRegister: word.b,
-              metamethod: opcode == Opcode.unm ? '__unm' : '__bnot',
-              fastPath: (op) => opcode == Opcode.unm
-                  ? NumberUtils.negate(rawLuaSlot(op))
-                  : NumberUtils.bitwiseNot(rawLuaSlot(op)),
+            final operand = frame.rawSlot(word.b);
+            final negate = opcode == Opcode.unm;
+            if (!(negate
+                ? canFastPathNumeric(operand)
+                : canFastPathInteger(operand))) {
+              _rewindSyncPc(frame);
+              return null;
+            }
+            final raw = rawLuaSlot(operand);
+            frame.setRegisterSlot(
+              word.a,
+              negate ? NumberUtils.negate(raw) : NumberUtils.bitwiseNot(raw),
             );
             break;
           case Opcode.notOp:
@@ -638,7 +684,7 @@ final class LuaBytecodeVm {
               break;
             }
           case Opcode.jmp:
-            frame.pc += word.sJ - 1;
+            frame.pc += word.sJ;
             break;
           case Opcode.eq:
           case Opcode.lt:
@@ -929,12 +975,7 @@ final class LuaBytecodeVm {
     if (word.opcode == Opcode.return0) return const <Value>[];
     if (word.opcode == Opcode.return1) return <Value>[frame.register(word.a)];
     final count = word.b == 0 ? frame.effectiveTop - word.a : word.b - 1;
-    if (count <= 0) return const <Value>[];
-    final results = List<Value>.generate(
-      count,
-      (i) => frame.register(word.a + i),
-    );
-    return results;
+    return frame.resultsFrom(word.a, count);
   }
 
   bool _syncCompare(
@@ -2390,32 +2431,51 @@ final class LuaBytecodeVm {
                   }
                 } else {
                   if (rawCallee case final LuaBytecodeClosure closure) {
-                    final nameInfo = _callSiteNameInfo(frame, word.a, callee);
-                    final callArgs = LuaBytecodeFrameArgsView(
-                      frame,
-                      start: word.a + 1,
-                      count: word.b == 0
-                          ? frame.effectiveTop - (word.a + 1)
-                          : word.b - 1,
-                      materializeValues: false,
-                    );
-                    results = await invoke(
-                      closure,
-                      callArgs,
-                      functionValue: callee,
-                      callName: nameInfo.name,
-                      callNameWhat: nameInfo.namewhat,
-                    );
+                    final callArgs = word.b == 1
+                        ? const <Object?>[]
+                        : LuaBytecodeFrameArgsView(
+                            frame,
+                            start: word.a + 1,
+                            count: word.b == 0
+                                ? frame.effectiveTop - (word.a + 1)
+                                : word.b - 1,
+                            materializeValues: false,
+                          );
+                    if (!hasDebugHook &&
+                        !inChildCoroutine &&
+                        !hasProfile &&
+                        _isSimpleLeaf(closure.prototype)) {
+                      _guardCallDepth();
+                      final sync = _trySyncNestedCall(
+                        closure,
+                        callArgs,
+                        functionValue: callee,
+                      );
+                      if (sync is List<Value>) results = sync;
+                    }
+                    if (results == null) {
+                      final nameInfo = _callSiteNameInfo(frame, word.a, callee);
+                      results = await invoke(
+                        closure,
+                        callArgs,
+                        functionValue: callee,
+                        callName: nameInfo.name,
+                        callNameWhat: nameInfo.namewhat,
+                      );
+                    }
                   } else {
                     results = await _callAt(frame, word);
                   }
                 }
-                if (word.c == 1) {
+                if (word.c == 1 &&
+                    (_debugFileOps ||
+                        results.any((value) => value.isToBeClose))) {
                   await _closeDiscardedCallResults(frame, results);
                 }
                 nextOpenTop = _storeCallResults(frame, word.a, word.c, results);
               } on YieldException catch (error) {
                 _suspendCall(frame, word.a, word.c, error);
+                rethrow;
               }
               break;
             }

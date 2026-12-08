@@ -78,7 +78,7 @@ extension LuaBytecodeVmControlFlow on LuaBytecodeVm {
     throw YieldException(error.values, error.resumeFuture, coroutine);
   }
 
-  Never _suspendCall(
+  void _suspendCall(
     LuaBytecodeFrame frame,
     int register,
     int resultSpec,
@@ -102,7 +102,9 @@ extension LuaBytecodeVmControlFlow on LuaBytecodeVm {
         child: child,
       ),
     );
-    throw YieldException(error.values, error.resumeFuture, coroutine);
+    if (error.coroutine == null) {
+      throw YieldException(error.values, error.resumeFuture, coroutine);
+    }
   }
 
   Never _suspendTailCall(LuaBytecodeFrame frame, YieldException error) {
