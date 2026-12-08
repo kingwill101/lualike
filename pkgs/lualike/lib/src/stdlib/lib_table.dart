@@ -740,7 +740,7 @@ class _TableSort extends BuiltinFunction {
     }
 
     // Perform in-place quicksort using Lua's algorithm
-    await _auxSort(table, 1, n, comp, 0);
+    await _auxSort(table, 1, n, comp);
 
     return primitiveValue(null);
   }
@@ -805,13 +805,7 @@ class _TableSort extends BuiltinFunction {
   }
 
   // Simple in-place quicksort implementation
-  Future<void> _auxSort(
-    Value table,
-    int lo,
-    int up,
-    Object? comp,
-    int rnd,
-  ) async {
+  Future<void> _auxSort(Value table, int lo, int up, Object? comp) async {
     Logger.debugLazy(() => "_auxSort: lo=$lo, up=$up", category: 'TableSort');
 
     if (lo >= up) {
@@ -844,67 +838,30 @@ class _TableSort extends BuiltinFunction {
       }
     }
 
-    // Choose pivot (middle element)
-    int pivot = (lo + up) ~/ 2;
-    Logger.debugLazy(
-      () => "_auxSort: chosen pivot at index $pivot",
-      category: 'TableSort',
-    );
+    // Order the endpoints and the middle element to choose the median pivot.
+    final mid = lo + (up - lo) ~/ 2;
+    if (await _sortComp(table, mid, lo, comp)) await _set2(table, lo, mid);
+    if (await _sortComp(table, up, lo, comp)) await _set2(table, lo, up);
+    if (await _sortComp(table, up, mid, comp)) await _set2(table, mid, up);
+    final pivot = up - 1;
+    await _set2(table, mid, pivot);
 
-    // Move pivot to end
-    await _set2(table, pivot, up);
-
-    // Partition
-    int i = lo - 1;
-    for (int j = lo; j < up; j++) {
-      final compResult = await _sortComp(table, j, up, comp);
-      Logger.debugLazy(
-        () => "_auxSort: comparing indices $j and $up, result=$compResult",
-        category: 'TableSort',
-      );
-      if (compResult) {
-        i++;
-        await _set2(table, i, j);
-        Logger.debugLazy(
-          () => "_auxSort: swapped elements at indices $i and $j",
-          category: 'TableSort',
-        );
+    var left = lo + 1;
+    var right = pivot - 1;
+    while (left <= right) {
+      while (left <= right && await _sortComp(table, left, pivot, comp)) {
+        left++;
       }
+      while (left <= right && await _sortComp(table, pivot, right, comp)) {
+        right--;
+      }
+      if (left >= right) break;
+      await _set2(table, left++, right--);
     }
+    if (left != pivot) await _set2(table, left, pivot);
 
-    // Move pivot to correct position
-    await _set2(table, i + 1, up);
-    pivot = i + 1;
-    Logger.debugLazy(
-      () => "_auxSort: pivot moved to position $pivot",
-      category: 'TableSort',
-    );
-
-    // Handle degenerate case: if pivot is at the beginning or end,
-    // we need to ensure progress to avoid infinite recursion
-    if (pivot <= lo) {
-      Logger.debugLazy(
-        () => "_auxSort: degenerate case - pivot at beginning, sorting rest",
-        category: 'TableSort',
-      );
-      // Pivot is at the beginning, sort the rest
-      await _auxSort(table, lo + 1, up, comp, rnd);
-    } else if (pivot >= up) {
-      Logger.debugLazy(
-        () => "_auxSort: degenerate case - pivot at end, sorting rest",
-        category: 'TableSort',
-      );
-      // Pivot is at the end, sort the rest
-      await _auxSort(table, lo, up - 1, comp, rnd);
-    } else {
-      Logger.debugLazy(
-        () => "_auxSort: normal case - sorting left and right parts",
-        category: 'TableSort',
-      );
-      // Normal case: recursively sort left and right parts
-      await _auxSort(table, lo, pivot - 1, comp, rnd);
-      await _auxSort(table, pivot + 1, up, comp, rnd);
-    }
+    await _auxSort(table, lo, left - 1, comp);
+    await _auxSort(table, left + 1, up, comp);
   }
 
   // Insertion sort for small arrays or degenerate cases
@@ -931,8 +888,10 @@ class _TableSort extends BuiltinFunction {
 
   // Return true iff value at index 'a' is less than the value at index 'b'
   Future<bool> _sortComp(Value table, int a, int b, Object? comp) async {
-    final valA = await _tableSequenceReadAsync(table, a);
-    final valB = await _tableSequenceReadAsync(table, b);
+    final valA =
+        _trySyncTableRead(table, a) ?? await _tableSequenceReadAsync(table, a);
+    final valB =
+        _trySyncTableRead(table, b) ?? await _tableSequenceReadAsync(table, b);
 
     Logger.debugLazy(
       () =>
@@ -1290,6 +1249,18 @@ class _TableSort extends BuiltinFunction {
       () => "_set2: swapping elements at indices $i and $j",
       category: 'TableSort',
     );
+    final slots = table.raw;
+    if (table.metatable == null && slots is TableStorage) {
+      final left = slots[i];
+      final right = slots[j];
+      if (!isLuaNilSlot(left) && !isLuaNilSlot(right)) {
+        // Both cells are already reachable from this table.
+        slots[i] = right;
+        slots[j] = left;
+        table.noteRawTableMutation();
+        return;
+      }
+    }
     final temp = await _tableSequenceReadAsync(table, i, runtime: interpreter);
     final other = await _tableSequenceReadAsync(table, j, runtime: interpreter);
     await _tableSequenceWriteAsync(table, i, other, runtime: interpreter);
