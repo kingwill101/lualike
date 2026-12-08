@@ -3,6 +3,19 @@ import 'package:lualike_test/test.dart';
 import 'package:petitparser/petitparser.dart';
 
 void main() {
+  test('matchAt requires a match at the given position', () {
+    for (final pattern in ['b', '(%a)b']) {
+      final input = pattern == 'b' ? 'xb' : 'xab';
+      final matcher = lp.LuaPattern.compile(pattern);
+      expect(matcher.matchAt(input, 0), isNull);
+      expect(matcher.firstMatch(input)?.start, 1);
+      final match = matcher.matchAt(input, 1)!;
+      expect(match.end, input.length);
+      if (pattern != 'b') expect(match.captures, ['a']);
+    }
+    expect(lp.LuaPattern.compile('').matchAt('x', 1)?.end, 1);
+  });
+
   group('Character classes', () {
     test('%a letters', () {
       final p = lp.compileLuaPattern('%a');

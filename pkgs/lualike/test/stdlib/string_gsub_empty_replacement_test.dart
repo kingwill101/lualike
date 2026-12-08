@@ -2,6 +2,25 @@ import 'package:test/test.dart';
 import 'package:lualike/lualike.dart';
 
 void main() {
+  test('gsub expands the template once for an anchored trim capture', () async {
+    final bridge = LuaLike();
+    await bridge.execute(r"""
+      local result, count = string.gsub("  a%%b  ", "^%s*(.-)%s*$", "%%1|%0|%1")
+      assert(result == "%1|  a%%b  |a%%b" and count == 1)
+      assert(not pcall(string.gsub, " x ", "^%s*(.-)%s*$", "%2"))
+    """);
+  });
+
+  test('gsub preserves skipped bytes between empty matches', () async {
+    final bridge = LuaLike();
+    await bridge.execute(r"""
+      local result, count = string.gsub("xay", "a*", "!")
+      assert(result == "!x!y!" and count == 3)
+      result, count = string.gsub("xay", "a*", "!", 2)
+      assert(result == "!x!y" and count == 2)
+    """);
+  });
+
   group('String gsub empty replacement counting', () {
     test('gsub with empty replacement should count all matches', () async {
       final bridge = LuaLike();

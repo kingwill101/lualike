@@ -789,21 +789,38 @@ class LuaPattern {
       );
     }
 
-    final parser = _parser!;
     for (var pos = start; pos <= input.length; pos++) {
-      final result = parser.parseOn(Context(input, pos));
-      if (result is Success) {
-        final captures = List<String?>.from(_captures.take(_captureCount));
-        return LuaMatch(
-          pos,
-          result.position,
-          result.value.toString(),
-          captures,
-          _positionCaptureIndexes,
-        );
-      }
+      final match = _parsedMatchAt(input, pos);
+      if (match != null) return match;
     }
     return null;
+  }
+
+  /// Matches at [position] without searching later positions.
+  LuaMatch? matchAt(String input, int position) {
+    RangeError.checkValueInInterval(position, 0, input.length, 'position');
+    final literal = _literalPattern;
+    if (literal == null) return _parsedMatchAt(input, position);
+    if (!input.startsWith(literal, position)) return null;
+    return LuaMatch(
+      position,
+      position + literal.length,
+      literal,
+      const <String?>[],
+      const <int>{},
+    );
+  }
+
+  LuaMatch? _parsedMatchAt(String input, int position) {
+    final result = _parser!.parseOn(Context(input, position));
+    if (result is! Success) return null;
+    return LuaMatch(
+      position,
+      result.position,
+      result.value.toString(),
+      List<String?>.from(_captures.take(_captureCount)),
+      _positionCaptureIndexes,
+    );
   }
 
   /// Iterate over all matches in [input] starting from [start].

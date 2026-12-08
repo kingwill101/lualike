@@ -84,16 +84,9 @@ bool _shouldUseBytePatternProcessing(dynamic subject, dynamic pattern) =>
     (pattern is String && _containsNonAscii(pattern));
 
 String _toPatternProcessingString(dynamic value, {required bool byteLevel}) {
-  if (!byteLevel) {
-    return value is LuaString ? value.toString() : value.toString();
-  }
-
-  final bytes = switch (value) {
-    LuaString luaString => luaString.bytes,
-    String string => Uint8List.fromList(convert.utf8.encode(string)),
-    _ => Uint8List.fromList(convert.utf8.encode(value.toString())),
-  };
-  return String.fromCharCodes(bytes);
+  if (!byteLevel) return value.toString();
+  if (value is LuaString) return value.toLatin1String();
+  return String.fromCharCodes(convert.utf8.encode(value.toString()));
 }
 
 String _stringifyPatternReplacement(dynamic value, {required bool byteLevel}) {
@@ -143,6 +136,11 @@ dynamic _validateGsubReplacementValue(dynamic value) {
 }
 
 String _applyGsubReplacementTemplate(String template, lpc.LuaMatch match) {
+  if (!template.contains('%')) return template;
+  if (template == '%0') return match.match;
+  if (template == '%1') {
+    return match.captures.isEmpty ? match.match : (match.captures.first ?? '');
+  }
   final buffer = StringBuffer();
   var index = 0;
   while (index < template.length) {
@@ -2203,14 +2201,12 @@ class _StringGsub extends BuiltinFunction {
             primitiveValue(0),
           ]);
         }
-        var replacement = _stringifyPatternReplacement(
-          repl,
-          byteLevel: useByteLevel,
+        final replacement = _applyGsubReplacementTemplate(
+          _stringifyPatternReplacement(repl, byteLevel: useByteLevel),
+          lpc.LuaMatch(trimMatch.start, trimMatch.end, str, [
+            trimMatch.group(1),
+          ], const {}),
         );
-        replacement = replacement.replaceAll('%1', trimMatch.group(1) ?? '');
-        if (replacement.contains('%%')) {
-          replacement = replacement.replaceAll('%%', '%');
-        }
         return LuaResults([
           _valueFromPatternSlice(
             replacement,
@@ -2226,10 +2222,8 @@ class _StringGsub extends BuiltinFunction {
       final anchoredStart = pattern.startsWith('^') && !isEscaped(0);
 
       lpc.LuaMatch? matchAtCurrentPosition(int srcPos, int? lastMatchEnd) {
-        final match = lp.firstMatch(str, srcPos);
-        if (match == null ||
-            match.start != srcPos ||
-            match.end == lastMatchEnd) {
+        final match = lp.matchAt(str, srcPos);
+        if (match == null || match.end == lastMatchEnd) {
           return null;
         }
         return match;
@@ -2421,37 +2415,38 @@ class _StringGsub extends BuiltinFunction {
           repl,
           byteLevel: useByteLevel,
         );
-        final buffer = StringBuffer();
-        var srcPos = 0;
-        int? lastMatchEnd;
-
-        while (n == -1 || count < n) {
-          final match = matchAtCurrentPosition(srcPos, lastMatchEnd);
-          if (match != null) {
-            buffer.write(str.substring(srcPos, match.start));
-
-            final replacement = _applyGsubReplacementTemplate(replStr, match);
-
-            count++;
-            didSubstitute = true;
-
-            buffer.write(replacement);
-            srcPos = lastMatchEnd = match.end;
-          } else if (srcPos < str.length) {
-            buffer.write(str.substring(srcPos, srcPos + 1));
-            srcPos++;
-          } else {
+        StringBuffer? buffer;
+        var searchStart = 0;
+        var copiedThrough = 0;
+        int? lastEnd;
+        result = str;
+        while (searchStart <= str.length && (n == -1 || count < n)) {
+          final match = anchoredStart
+              ? lp.matchAt(str, searchStart)
+              : lp.firstMatch(str, searchStart);
+          if (match == null) break;
+          if (match.end == lastEnd) {
+            searchStart = match.end + 1;
+            continue;
+          }
+          final replacement = _applyGsubReplacementTemplate(replStr, match);
+          count++;
+          didSubstitute = true;
+          if (match.start == 0 && match.end == str.length) {
+            result = replacement;
             break;
           }
-          if (anchoredStart) {
-            break;
-          }
+          buffer ??= StringBuffer();
+          buffer.write(str.substring(copiedThrough, match.start));
+          buffer.write(replacement);
+          copiedThrough = searchStart = match.end;
+          lastEnd = match.end;
+          if (anchoredStart) break;
         }
-
-        if (srcPos < str.length) {
-          buffer.write(str.substring(srcPos));
+        if (buffer != null) {
+          buffer.write(str.substring(copiedThrough));
+          result = buffer.toString();
         }
-        result = buffer.toString();
       } else {
         throw LuaError.typeError("Invalid replacement type");
       }
@@ -2461,11 +2456,7 @@ class _StringGsub extends BuiltinFunction {
           : (strValue is LuaString || useByteLevel
                 ? valueFromOptionalLuaSlot(
                     interpreter,
-                    LuaString.fromBytes(
-                      Uint8List.fromList(
-                        result.codeUnits.map((c) => c & 0xFF).toList(),
-                      ),
-                    ),
+                    LuaString.fromBytes(result.codeUnits),
                   )
                 : _dartStringResultValue(interpreter, result));
       return LuaResults([resultValue, primitiveValue(count)]);
