@@ -157,7 +157,7 @@ final class LuaBytecodeVm {
       _ => closure.callableValue,
     };
     runtime.callStack.push(
-      frame.callName ?? closure.debugInfo.shortSource,
+      frame.callName ?? closure.shortSourceName,
       env: closure.environment,
       debugName: frame.callName,
       debugNameWhat: frame.callName == 'hook'
@@ -187,7 +187,7 @@ final class LuaBytecodeVm {
       activeCallFrame.isDebugHook = true;
     }
     if (frame.callName == null &&
-        closure.debugInfo.what != 'main' &&
+        !closure.isMainChunk &&
         activeCallFrame.callable?.functionBody != null) {
       activeCallFrame.functionName = 'unknown';
     }
@@ -436,7 +436,7 @@ final class LuaBytecodeVm {
       _ => closure.callableValue,
     };
     runtime.callStack.push(
-      functionValue?.functionName ?? closure.debugInfo.shortSource,
+      functionValue?.functionName ?? closure.shortSourceName,
       env: closure.environment,
       debugName: functionValue?.functionName,
       debugNameWhat: '',

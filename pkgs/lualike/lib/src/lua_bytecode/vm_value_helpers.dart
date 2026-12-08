@@ -141,18 +141,21 @@ final class LuaBytecodeClosure extends BuiltinFunction
     _upvalues[index] = other._upvalues[otherIndex];
   }
 
+  String get source => prototype.source ?? chunkName;
+  bool get isMainChunk => prototype.lineDefined <= 0;
+  late final String shortSourceName = shortSource(source);
+
   @override
-  LuaFunctionDebugInfo get debugInfo {
-    final source = prototype.source ?? chunkName;
-    int? firstActiveLine;
+  late final LuaFunctionDebugInfo debugInfo = _buildDebugInfo();
+
+  LuaFunctionDebugInfo _buildDebugInfo() {
     int? lastActiveLine;
-    for (var pc = 0; pc < prototype.code.length; pc++) {
+    for (var pc = prototype.code.length - 1; pc >= 0; pc--) {
       final line = prototype.lineForPc(pc);
-      if (line == null || line <= 0) {
-        continue;
+      if (line != null && line > 0) {
+        lastActiveLine = line;
+        break;
       }
-      firstActiveLine ??= line;
-      lastActiveLine = line;
     }
     final lineDefined = prototype.lineDefined > 0 ? prototype.lineDefined : 0;
     final lastLineDefined = switch (lastActiveLine) {
@@ -167,8 +170,8 @@ final class LuaBytecodeClosure extends BuiltinFunction
     };
     return LuaFunctionDebugInfo(
       source: source,
-      shortSource: shortSource(source),
-      what: lineDefined == 0 ? 'main' : 'Lua',
+      shortSource: shortSourceName,
+      what: isMainChunk ? 'main' : 'Lua',
       lineDefined: lineDefined,
       lastLineDefined: lastLineDefined,
       nups: _upvalues.length,

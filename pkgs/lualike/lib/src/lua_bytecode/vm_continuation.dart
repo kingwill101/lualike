@@ -148,7 +148,7 @@ CallFrame _bytecodeSuspendedDebugFrame(LuaBytecodeFrame frame) {
   final closure = frame.closure;
   final functionName = switch (frame.callName) {
     final String name when name.isNotEmpty => name,
-    _ when closure.debugInfo.what == 'main' => 'main',
+    _ when closure.isMainChunk => 'main',
     _ => 'unknown',
   };
   final callable = Value(
@@ -341,8 +341,7 @@ List<MapEntry<String, Value>> _bytecodeFrameLocals(CallFrame frame) {
   final locals = <MapEntry<String, Value>>[];
   final nilValue = bytecodeFrameNilValue(frame);
   final closure = rawLuaSlot(frame.callable);
-  final isMainChunkFrame =
-      closure is LuaBytecodeClosure && closure.debugInfo.what == 'main';
+  final isMainChunkFrame = closure is LuaBytecodeClosure && closure.isMainChunk;
   if (!isMainChunkFrame &&
       _frameDebugVarargs(frame) != null &&
       !frame.debugLocals.any((entry) => entry.key == '(vararg table)')) {
