@@ -1457,6 +1457,28 @@ void main() {
     expect((result.raw as LuaString).toString(), 'hello world');
   });
 
+  test(
+    'computed short strings share live values without growing literal caches',
+    () {
+      final interpreter = Interpreter();
+      final left = Value.primitive(
+        LuaString.fromBytes([0, 255]),
+        interpreter: interpreter,
+      );
+      final held = left.concat(7);
+      final valueCount = interpreter.literalValueCache.length;
+      final stringCount = interpreter.literalStringInternPool.length;
+      for (var i = 0; i < 4096; i++) {
+        left.concat(i);
+      }
+      expect(interpreter.literalValueCache.length, valueCount);
+      expect(interpreter.literalStringInternPool.length, stringCount);
+      expect(left.concat(7), same(held));
+      expect(interpreter.constantStringValue([0, 255, 55]), same(held));
+      expect(left.concat(7), same(held));
+    },
+  );
+
   test('Value concat keeps long runtime strings fresh', () {
     final interpreter = Interpreter();
     const prefix = '0123456789';

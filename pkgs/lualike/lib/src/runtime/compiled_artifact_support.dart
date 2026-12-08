@@ -1992,11 +1992,7 @@ _SimpleTopLevelLiteralFunctionFactory? _matchSimpleTopLevelLiteralFunction(
 
 LuaString _sharedLiteralLuaString(LuaRuntime runtime, List<int> bytes) {
   if (runtime is Interpreter) {
-    final key = luaStringCacheKey(bytes);
-    return runtime.literalStringInternPool.putIfAbsent(
-      key,
-      () => LuaString.fromBytes(bytes),
-    );
+    return runtime.constantStringValue(bytes).raw as LuaString;
   }
   return LuaString.fromBytes(bytes);
 }

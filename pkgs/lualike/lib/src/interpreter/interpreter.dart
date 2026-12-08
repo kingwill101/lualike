@@ -202,39 +202,56 @@ class Interpreter extends AstVisitor<Object?>
   @override
   late final LibraryRegistry libraryRegistry = LibraryRegistry(this);
 
+  // Computed short strings share live wrappers without pinning temporary keys
+  // in the literal pool. Compact dead references as the weak index grows.
+  final _computedStrings = <String, WeakReference<Value>>{};
+  int _nextStringSweep = 1024;
+
   @override
-  Value constantStringValue(List<int> bytes) {
-    final key = luaStringCacheKey(bytes);
-    final cached = literalValueCache[key];
+  Value internComputedString(LuaString string) {
+    final key = luaStringCacheKey(string.bytes);
+    final cached = literalValueCache[key] ?? _computedStrings[key]?.target;
     if (cached != null) {
-      cached.interpreter ??= this;
       _syncCachedTypeMetatable(cached, type: 'string');
       return cached;
     }
-
-    final luaString = literalStringInternPool[key] ??= LuaString.fromBytes(
-      bytes,
+    if (_computedStrings.length >= _nextStringSweep) {
+      _computedStrings.removeWhere((_, ref) => ref.target == null);
+      _nextStringSweep = 1024 + _computedStrings.length * 2;
+    }
+    final value = Value.primitive(
+      literalStringInternPool[key] ?? string,
+      interpreter: this,
     );
-    final value = Value.primitive(luaString, interpreter: this);
-    literalValueCache[key] = value;
+    _computedStrings[key] = WeakReference(value);
     return value;
   }
 
   @override
+  Value constantStringValue(List<int> bytes) => _literalStringValue(bytes);
+
+  @override
   Value constantRawStringValue(String value) {
     final encoded = LuaString.fromDartString(value);
-    final key = luaStringCacheKey(encoded.bytes);
-    final cached = literalValueCache[key];
+    return _literalStringValue(encoded.bytes, encoded: encoded);
+  }
+
+  Value _literalStringValue(List<int> bytes, {LuaString? encoded}) {
+    final key = luaStringCacheKey(bytes);
+    final cached =
+        literalValueCache[key] ?? _computedStrings.remove(key)?.target;
     if (cached != null) {
+      if (!literalValueCache.containsKey(key)) {
+        literalValueCache[key] = cached;
+        literalStringInternPool[key] = cached.raw as LuaString;
+      }
       cached.interpreter ??= this;
       _syncCachedTypeMetatable(cached, type: 'string');
       return cached;
     }
-
-    final luaString = literalStringInternPool[key] ??= encoded;
-    final wrapped = Value.primitive(luaString, interpreter: this);
-    literalValueCache[key] = wrapped;
-    return wrapped;
+    final string = literalStringInternPool[key] ??=
+        encoded ?? LuaString.fromBytes(bytes);
+    return literalValueCache[key] = Value.primitive(string, interpreter: this);
   }
 
   @override

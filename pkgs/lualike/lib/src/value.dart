@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:lualike/lualike.dart';
 import 'package:lualike/src/gc/gc.dart';
@@ -3714,39 +3716,35 @@ extension OperatorExtension on Value {
         Value.primitive(result);
   }
 
-  // Overload the concatenation operator
-  Value concat(dynamic other) {
-    final otherRaw = rawLuaSlot(other);
+  Value concat(dynamic other) =>
+      concatOperands(raw, rawLuaSlot(other), _resolveInterpreter());
 
-    if (raw == null || otherRaw == null) {
+  static Value concatOperands(
+    Object? left,
+    Object? right,
+    LuaRuntime? runtime,
+  ) {
+    if (left == null || right == null) {
       throw LuaError.typeError('attempt to concatenate a nil value');
     }
-
-    LuaString toLuaString(dynamic value) {
-      return switch (value) {
-        LuaString string => string,
-        String string => LuaString.fromDartString(string),
-        num number => LuaString.fromDartString(number.toString()),
-        _ => LuaString.fromDartString(value.toString()),
-      };
+    List<int> bytes(Object operand) => switch (operand) {
+      LuaString s => s.bytes,
+      String s => utf8.encode(s),
+      num n => n.toString().codeUnits,
+      _ => throw LuaError.typeError(
+        'attempt to concatenate a ${getLuaType(operand)} value',
+      ),
+    };
+    final lhs = bytes(left);
+    final rhs = bytes(right);
+    final combined = Uint8List(lhs.length + rhs.length)
+      ..setRange(0, lhs.length, lhs)
+      ..setRange(lhs.length, lhs.length + rhs.length, rhs);
+    final result = LuaString(combined);
+    if (runtime != null && result.length <= _luaShortStringLimit) {
+      return runtime.internComputedString(result);
     }
-
-    final leftIsConcatable = raw is LuaString || raw is String || raw is num;
-    final rightIsConcatable =
-        otherRaw is LuaString || otherRaw is String || otherRaw is num;
-    if (leftIsConcatable && rightIsConcatable) {
-      final result = toLuaString(raw) + toLuaString(otherRaw);
-      final runtime = _resolveInterpreter();
-      if (runtime != null && result.bytes.length <= _luaShortStringLimit) {
-        return runtime.constantStringValue(result.bytes);
-      }
-      return Value.primitive(result, interpreter: runtime);
-    }
-
-    final badValue = !leftIsConcatable ? raw : otherRaw;
-    throw LuaError.typeError(
-      'attempt to concatenate a ${getLuaType(badValue)} value',
-    );
+    return Value.primitive(result, interpreter: runtime);
   }
 
   dynamic operator >(Object other) {

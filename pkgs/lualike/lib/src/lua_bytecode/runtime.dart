@@ -551,6 +551,10 @@ class LuaBytecodeRuntime with FixedLuaMode implements LuaRuntime {
   }
 
   @override
+  Value internComputedString(LuaString string) =>
+      _interpreter.internComputedString(string)..interpreter = this;
+
+  @override
   Value constantStringValue(List<int> bytes) {
     return _interpreter.constantStringValue(bytes)..interpreter = this;
   }

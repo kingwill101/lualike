@@ -5,6 +5,7 @@ import 'package:lualike/src/ast.dart';
 import 'package:lualike/src/call_stack.dart';
 import 'package:lualike/src/coroutine.dart';
 import 'package:lualike/src/config.dart';
+import 'package:lualike/src/lua_string.dart';
 import 'package:lualike/src/environment.dart';
 import 'package:lualike/src/file_manager.dart';
 import 'package:lualike/src/gc/generational_gc.dart';
@@ -177,6 +178,7 @@ abstract interface class LuaRuntime implements LuaRuntimeBackend {
   Object? dumpFunction(Value function, {bool stripDebugInfo = false});
   LuaFunctionDebugInfo? debugInfoForFunction(Value function);
   Value constantStringValue(List<int> bytes);
+  Value internComputedString(LuaString string);
   Value constantRawStringValue(String value);
   Value constantDartStringValue(String value);
   Value constantPrimitiveValue(Object? raw);

@@ -1798,11 +1798,7 @@ mixin InterpreterFunctionMixin on AstVisitor<Object?> {
 
   LuaString _sharedLiteralLuaString(List<int> bytes) {
     final interpreter = this as Interpreter;
-    final key = luaStringCacheKey(bytes);
-    return interpreter.literalStringInternPool.putIfAbsent(
-      key,
-      () => LuaString.fromBytes(bytes),
-    );
+    return interpreter.constantStringValue(bytes).raw as LuaString;
   }
 
   /// Creates a filtered environment that excludes specified local variables.
