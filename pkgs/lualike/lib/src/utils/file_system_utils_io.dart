@@ -142,3 +142,14 @@ Future<void> renameFile(String oldPath, String newPath) async {
     throw Exception('Failed to rename file: $oldPath -> $newPath');
   }
 }
+
+Uri get executableDirectoryUri => File(Platform.resolvedExecutable).parent.uri;
+
+bool isFileSync(String path) => FileSystemEntity.isFileSync(path);
+
+String readFileStringSync(String path) => File(path).readAsStringSync();
+
+Future<List<int>?> readAssetBytes(Uri uri) async {
+  final file = File.fromUri(uri);
+  return await file.exists() ? file.readAsBytes() : null;
+}
