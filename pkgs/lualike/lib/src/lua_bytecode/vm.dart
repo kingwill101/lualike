@@ -989,37 +989,39 @@ final class LuaBytecodeVm {
     LuaBytecodeInstructionWord word,
     Opcode opcode,
   ) {
-    final left = frame.register(word.a);
     final bool? result = switch (opcode) {
-      Opcode.eq => _syncEq(left, frame.register(word.b)),
+      Opcode.eq => _syncEq(frame.register(word.a), frame.register(word.b)),
       Opcode.lt => tryPrimitiveOrdering(
-        left,
+        frame.register(word.a),
         frame.register(word.b),
         PrimitiveCompare.lessThan,
       ),
       Opcode.le => tryPrimitiveOrdering(
-        left,
+        frame.register(word.a),
         frame.register(word.b),
         PrimitiveCompare.lessThanOrEqual,
       ),
-      Opcode.eqK => _syncEq(left, frame.closure.constantValue(word.b)),
+      Opcode.eqK => _syncEq(
+        frame.register(word.a),
+        frame.closure.constantValue(word.b),
+      ),
       Opcode.ltI => tryPrimitiveImmediateOrdering(
-        left,
+        frame.rawSlot(word.a),
         signedB(word),
         PrimitiveCompare.lessThan,
       ),
       Opcode.leI => tryPrimitiveImmediateOrdering(
-        left,
+        frame.rawSlot(word.a),
         signedB(word),
         PrimitiveCompare.lessThanOrEqual,
       ),
       Opcode.gtI => tryPrimitiveImmediateOrdering(
-        left,
+        frame.rawSlot(word.a),
         signedB(word),
         PrimitiveCompare.greaterThan,
       ),
       Opcode.geI => tryPrimitiveImmediateOrdering(
-        left,
+        frame.rawSlot(word.a),
         signedB(word),
         PrimitiveCompare.greaterThanOrEqual,
       ),
@@ -2229,7 +2231,7 @@ final class LuaBytecodeVm {
             }
           case Opcode.ltI:
             {
-              final left = frame.register(word.a);
+              final left = frame.rawSlot(word.a);
               final right = signedB(word);
               final primitiveResult = tryPrimitiveImmediateOrdering(
                 left,
@@ -2245,7 +2247,7 @@ final class LuaBytecodeVm {
                   frame,
                   word,
                   await _compareImmediateOrdering(
-                    left,
+                    frame.register(word.a),
                     right,
                     metamethod: '__lt',
                     primitiveCompare: PrimitiveCompare.lessThan,
@@ -2258,7 +2260,7 @@ final class LuaBytecodeVm {
             }
           case Opcode.leI:
             {
-              final left = frame.register(word.a);
+              final left = frame.rawSlot(word.a);
               final right = signedB(word);
               final primitiveResult = tryPrimitiveImmediateOrdering(
                 left,
@@ -2274,7 +2276,7 @@ final class LuaBytecodeVm {
                   frame,
                   word,
                   await _compareImmediateOrdering(
-                    left,
+                    frame.register(word.a),
                     right,
                     metamethod: '__le',
                     primitiveCompare: PrimitiveCompare.lessThanOrEqual,
@@ -2287,7 +2289,7 @@ final class LuaBytecodeVm {
             }
           case Opcode.gtI:
             {
-              final left = frame.register(word.a);
+              final left = frame.rawSlot(word.a);
               final right = signedB(word);
               final primitiveResult = tryPrimitiveImmediateOrdering(
                 left,
@@ -2303,7 +2305,7 @@ final class LuaBytecodeVm {
                   frame,
                   word,
                   await _compareImmediateOrdering(
-                    left,
+                    frame.register(word.a),
                     right,
                     metamethod: '__lt',
                     primitiveCompare: PrimitiveCompare.greaterThan,
@@ -2317,7 +2319,7 @@ final class LuaBytecodeVm {
             }
           case Opcode.geI:
             {
-              final left = frame.register(word.a);
+              final left = frame.rawSlot(word.a);
               final right = signedB(word);
               final primitiveResult = tryPrimitiveImmediateOrdering(
                 left,
@@ -2333,7 +2335,7 @@ final class LuaBytecodeVm {
                   frame,
                   word,
                   await _compareImmediateOrdering(
-                    left,
+                    frame.register(word.a),
                     right,
                     metamethod: '__le',
                     primitiveCompare: PrimitiveCompare.greaterThanOrEqual,
@@ -2821,20 +2823,9 @@ final class LuaBytecodeVm {
             ? PrimitiveCompare.lessThan
             : PrimitiveCompare.lessThanOrEqual,
       ),
-      Opcode.ltI ||
-      Opcode.leI ||
-      Opcode.gtI ||
-      Opcode.geI => !_canSkipSuspendingBoundaryForImmediateOrdering(
-        frame.register(word.a),
-        signedB(word),
-        primitiveCompare: switch (opcode) {
-          Opcode.ltI => PrimitiveCompare.lessThan,
-          Opcode.leI => PrimitiveCompare.lessThanOrEqual,
-          Opcode.gtI => PrimitiveCompare.greaterThan,
-          Opcode.geI => PrimitiveCompare.greaterThanOrEqual,
-          _ => throw StateError('unreachable opcode $opcode'),
-        },
-      ),
+      Opcode.ltI || Opcode.leI || Opcode.gtI || Opcode.geI =>
+        rawLuaSlot(frame.rawSlot(word.a)) is! num &&
+            rawLuaSlot(frame.rawSlot(word.a)) is! BigInt,
       Opcode.unm => !_canSkipSuspendingBoundaryForUnary(
         frame.register(word.b),
         '__unm',
@@ -2927,14 +2918,6 @@ final class LuaBytecodeVm {
     required PrimitiveCompare primitiveCompare,
   }) {
     return tryPrimitiveOrdering(left, right, primitiveCompare) != null;
-  }
-
-  bool _canSkipSuspendingBoundaryForImmediateOrdering(
-    Value left,
-    int right, {
-    required PrimitiveCompare primitiveCompare,
-  }) {
-    return tryPrimitiveImmediateOrdering(left, right, primitiveCompare) != null;
   }
 
   bool _canSkipSuspendingBoundaryForUnary(Value operand, String metamethod) {

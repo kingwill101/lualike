@@ -756,7 +756,7 @@ bool compareImmediateEquals(Object? left, int right) {
 }
 
 bool? tryPrimitiveImmediateOrdering(
-  Value left,
+  Object? left,
   int right,
   PrimitiveCompare primitiveCompare,
 ) {
