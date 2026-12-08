@@ -3,6 +3,7 @@ import 'package:lualike/src/ast.dart';
 import 'package:lualike/src/environment.dart';
 import 'package:lualike/src/io/lua_file.dart';
 import 'package:lualike/src/lua_bytecode/chunk.dart';
+import 'package:lualike/src/lua_bytecode/vm_frame.dart';
 import 'package:lualike/src/lua_bytecode/instruction.dart';
 import 'package:lualike/src/lua_error.dart';
 import 'package:lualike/src/lua_string.dart';
@@ -98,6 +99,7 @@ final class LuaBytecodeClosure extends BuiltinFunction
     strippedDebugInfo: !prototype.hasDebugInfo,
     functionName: chunkName,
   )..interpreter = runtime;
+  LuaBytecodeFrame? firstPooledFrame;
   FunctionBody? _debugFunctionBody;
 
   int get upvalueCount => _upvalues.length;

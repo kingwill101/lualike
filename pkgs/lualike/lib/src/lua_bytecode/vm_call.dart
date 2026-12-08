@@ -1,8 +1,5 @@
 part of 'vm.dart';
 
-final Expando<List<LuaBytecodeFrame>> _bytecodeFramePoolByClosure =
-    Expando<List<LuaBytecodeFrame>>('luaBytecodeFramePool');
-
 extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
   Future<List<Value>> invoke(
     LuaBytecodeClosure closure,
@@ -158,9 +155,10 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
     bool isTailCall = false,
     int extraArgs = 0,
   }) {
-    final pool = _bytecodeFramePoolByClosure[closure];
-    if (pool != null && pool.isNotEmpty) {
-      final frame = pool.removeLast();
+    final frame = closure.firstPooledFrame;
+    if (frame != null) {
+      closure.firstPooledFrame = frame.nextPooledFrame;
+      frame.nextPooledFrame = null;
       frame.reset(
         functionValue: functionValue,
         callName: callName,
@@ -195,9 +193,8 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
     // frame that is already back in the pool.
     frame.clearForPool();
     frame.isInPool = true;
-    (_bytecodeFramePoolByClosure[frame.closure] ??= <LuaBytecodeFrame>[]).add(
-      frame,
-    );
+    frame.nextPooledFrame = frame.closure.firstPooledFrame;
+    frame.closure.firstPooledFrame = frame;
   }
 
   ({Value callee, List<Object?> args, int extraArgs}) _flattenTailCallable(

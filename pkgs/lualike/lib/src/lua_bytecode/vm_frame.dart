@@ -112,6 +112,7 @@ final class LuaBytecodeFrame implements LuaBytecodeGCRootProvider {
   var loopGcCounter = 0;
   var closed = false;
   var isInPool = false;
+  LuaBytecodeFrame? nextPooledFrame;
   var didFireEntryCallHook = false;
   var forceNextLineHook = false;
 
