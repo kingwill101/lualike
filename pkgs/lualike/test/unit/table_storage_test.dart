@@ -24,12 +24,15 @@ void main() {
       expect(storage.keys.toList(), equals([1, 2, 3, 4, 5]));
     });
 
-    test('a dense list hole is absent when finding the Lua length', () {
+    test('host list holes retain their position until the key is removed', () {
       final storage = TableStorage()
         ..append(false)
         ..append(luaListHole)
         ..append('tail');
 
+      expect(storage[2], isNull);
+      expect(storage.luaLengthBoundary(), 3);
+      storage.remove(2);
       expect(storage.luaLengthBoundary(), 1);
       storage[2] = 0;
       expect(storage.luaLengthBoundary(), 3);
