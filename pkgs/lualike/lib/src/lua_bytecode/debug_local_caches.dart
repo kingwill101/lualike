@@ -193,11 +193,27 @@ List<LuaBytecodeDebugLocalWindow> activeDebugLocalsByPcFor(
   }
 
   final sortedLocals = sortedDebugLocalsFor(prototype);
-  final windows = List<LuaBytecodeDebugLocalWindow>.generate(
-    prototype.code.length,
-    (pc) => debugLocalWindowForPc(sortedLocals, pc),
-    growable: false,
+  final length = prototype.code.length;
+  final windows = List<LuaBytecodeDebugLocalWindow>.filled(
+    length,
+    emptyLuaBytecodeDebugLocalWindow,
   );
+  // Every PC between two scope boundaries has the same immutable window.
+  final boundaries = <int>{0, length};
+  for (final local in sortedLocals) {
+    if (local.register == null || local.endPc <= local.startPc) continue;
+    boundaries.add(local.startPc.clamp(0, length));
+    boundaries.add(local.endPc.clamp(0, length));
+  }
+  final ordered = boundaries.toList()..sort();
+  for (var i = 1; i < ordered.length; i++) {
+    final start = ordered[i - 1];
+    windows.fillRange(
+      start,
+      ordered[i],
+      debugLocalWindowForPc(sortedLocals, start),
+    );
+  }
   prototypeActiveDebugLocalsByPc[prototype] = windows;
   return windows;
 }

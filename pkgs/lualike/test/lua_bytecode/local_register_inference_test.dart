@@ -50,6 +50,29 @@ void main() {
       );
     });
 
+    test('cached windows match live locals across nested scopes', () {
+      final program = parse("""
+local outer = 1
+do
+  local inner = outer + 2
+  outer = inner + 3
+end
+return outer
+""", url: 'scopes.lua');
+      final prototype = const LuaBytecodeEmitter()
+          .compileProgram(program, chunkName: 'scopes.lua')
+          .chunk
+          .mainPrototype;
+      final windows = activeDebugLocalsByPcFor(prototype);
+      final locals = sortedDebugLocalsFor(prototype);
+      expect(windows, hasLength(prototype.code.length));
+      for (var pc = 0; pc < windows.length; pc++) {
+        final expected = debugLocalWindowForPc(locals, pc);
+        expect(windows[pc].locals, expected.locals, reason: 'pc $pc');
+        expect(windows[pc].registers, expected.registers, reason: 'pc $pc');
+      }
+    });
+
     test('roundtrip through serialize/parse restores registers', () {
       final program = parse('''
 local a, b = 1, 2
