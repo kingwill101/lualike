@@ -14,6 +14,7 @@ import 'package:lualike/src/runtime/lua_slot.dart';
 import 'package:lualike/src/stdlib/metatables.dart';
 import 'package:lualike/src/upvalue.dart';
 import 'package:lualike/src/utils/type.dart' show getLuaType;
+import 'intern.dart';
 import 'number_limits.dart';
 import 'table_storage.dart';
 
@@ -21,8 +22,6 @@ import 'table_storage.dart';
 typedef AsyncFunction = Future<Object?> Function(List<Object?> args);
 
 abstract interface class VirtualLuaTable implements Map<dynamic, dynamic> {}
-
-const int _luaShortStringLimit = 40;
 
 String _comparisonTypeError(Object? left, Object? right) {
   final leftType = getLuaType(left);
@@ -3717,7 +3716,7 @@ extension OperatorExtension on Value {
       ..setRange(0, lhs.length, lhs)
       ..setRange(lhs.length, lhs.length + rhs.length, rhs);
     final result = LuaString(combined);
-    if (runtime != null && result.length <= _luaShortStringLimit) {
+    if (runtime != null && result.length <= StringInterning.shortStringThreshold) {
       return runtime.internComputedString(result);
     }
     return Value.primitive(result, interpreter: runtime);
