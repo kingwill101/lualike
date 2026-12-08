@@ -1013,7 +1013,20 @@ class IPairsFunction extends BuiltinFunction {
     example: 'for i, v in ipairs({10, 20, 30}) do print(i, v) end',
   );
 
-  late final Value _iteratorFunction = Value((List<Object?> iterArgs) async {
+  static final _iterators = Expando<bool>('ipairs iterators');
+
+  static bool isIterator(Object? function) =>
+      function is Function && _iterators[function] == true;
+
+  late final Value _iteratorFunction = _createIterator();
+
+  Value _createIterator() {
+    final iterator = _iterate;
+    _iterators[iterator] = true;
+    return Value(iterator, interpreter: interpreter);
+  }
+
+  Future<Object?> _iterate(List<Object?> iterArgs) async {
     if (iterArgs.length < 2) {
       throw LuaError("iterator requires a table and an index");
     }
@@ -1037,7 +1050,21 @@ class IPairsFunction extends BuiltinFunction {
 
     final nextValue = valueFromLuaSlot(interpreter!, value);
     return LuaResults([primitiveValue(nextIndex), nextValue]);
-  }, interpreter: interpreter);
+  }
+
+  @override
+  bool get canBytecodeInlineFixedArity => true;
+
+  @override
+  Object? fastCall1(Object? arg0) {
+    if (arg0 is! Value || rawLuaSlot(arg0) is! Map) {
+      return BuiltinFunction.fastCallUnsupported;
+    }
+    return _iterationValues(arg0);
+  }
+
+  LuaResults _iterationValues(Value table) =>
+      LuaResults([_iteratorFunction, table, primitiveValue(0)]);
 
   @override
   Object? call(List<Object?> args) {
@@ -1051,7 +1078,7 @@ class IPairsFunction extends BuiltinFunction {
 
     // Return iterator function, table, and initial control value (0).
     // This matches Lua's behavior: ipairs(t) returns iterator, t, 0
-    return LuaResults([_iteratorFunction, table, primitiveValue(0)]);
+    return _iterationValues(table);
   }
 }
 
