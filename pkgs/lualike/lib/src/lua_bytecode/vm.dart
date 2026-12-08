@@ -686,11 +686,17 @@ final class LuaBytecodeVm {
           case Opcode.jmp:
             frame.pc += word.sJ;
             break;
+          case Opcode.eqI:
+            _docondjump(
+              frame,
+              word,
+              compareImmediateEquals(frame.rawSlot(word.a), signedB(word)),
+            );
+            break;
           case Opcode.eq:
           case Opcode.lt:
           case Opcode.le:
           case Opcode.eqK:
-          case Opcode.eqI:
           case Opcode.ltI:
           case Opcode.leI:
           case Opcode.gtI:
@@ -997,8 +1003,6 @@ final class LuaBytecodeVm {
         PrimitiveCompare.lessThanOrEqual,
       ),
       Opcode.eqK => _syncEq(left, frame.closure.constantValue(word.b)),
-      // B is a signed immediate (sB), not an unsigned field.
-      Opcode.eqI => compareImmediateEquals(left, signedB(word)),
       Opcode.ltI => tryPrimitiveImmediateOrdering(
         left,
         signedB(word),
@@ -2219,7 +2223,7 @@ final class LuaBytecodeVm {
               _docondjump(
                 frame,
                 word,
-                compareImmediateEquals(frame.register(word.a), signedB(word)),
+                compareImmediateEquals(frame.rawSlot(word.a), signedB(word)),
               );
               break;
             }

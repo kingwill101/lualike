@@ -745,7 +745,7 @@ bool? tryPrimitiveOrdering(
   };
 }
 
-bool compareImmediateEquals(Value left, int right) {
+bool compareImmediateEquals(Object? left, int right) {
   final leftRaw = rawLuaSlot(left);
   return switch (leftRaw) {
     final int integer => integer == right,
