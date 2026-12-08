@@ -92,15 +92,13 @@ List<Map<int, String>> activeNamedLocalsByPcFor(
   }
 
   final codeLength = prototype.code.length;
-  final startsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>>.generate(
+  final startsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>?>.filled(
     codeLength,
-    (_) => <LuaBytecodeLocalVariableDebugInfo>[],
-    growable: false,
+    null,
   );
-  final endsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>>.generate(
+  final endsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>?>.filled(
     codeLength,
-    (_) => <LuaBytecodeLocalVariableDebugInfo>[],
-    growable: false,
+    null,
   );
   for (final local in prototype.localVariables) {
     if (local.register == null || local.endPc <= local.startPc) {
@@ -108,11 +106,11 @@ List<Map<int, String>> activeNamedLocalsByPcFor(
     }
     final startPc = local.startPc;
     if (startPc >= 0 && startPc < codeLength) {
-      startsByPc[startPc].add(local);
+      (startsByPc[startPc] ??= []).add(local);
     }
     final endPc = local.endPc;
     if (endPc >= 0 && endPc < codeLength) {
-      endsByPc[endPc].add(local);
+      (endsByPc[endPc] ??= []).add(local);
     }
   }
 
@@ -145,7 +143,8 @@ List<Map<int, String>> activeNamedLocalsByPcFor(
 
   for (var pc = 0; pc < codeLength; pc++) {
     var changed = false;
-    for (final local in endsByPc[pc]) {
+    for (final local
+        in endsByPc[pc] ?? const <LuaBytecodeLocalVariableDebugInfo>[]) {
       final register = local.register!;
       final locals = activeLocalsByRegister[register];
       if (locals == null) {
@@ -157,7 +156,8 @@ List<Map<int, String>> activeNamedLocalsByPcFor(
       }
       changed = true;
     }
-    for (final local in startsByPc[pc]) {
+    for (final local
+        in startsByPc[pc] ?? const <LuaBytecodeLocalVariableDebugInfo>[]) {
       final register = local.register!;
       activeLocalsByRegister
           .putIfAbsent(register, () => <LuaBytecodeLocalVariableDebugInfo>[])
@@ -229,15 +229,13 @@ List<Map<int, String>> visibleNamedLocalsByPcFor(
   }
 
   final codeLength = prototype.code.length;
-  final startsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>>.generate(
+  final startsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>?>.filled(
     codeLength,
-    (_) => <LuaBytecodeLocalVariableDebugInfo>[],
-    growable: false,
+    null,
   );
-  final endsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>>.generate(
+  final endsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>?>.filled(
     codeLength,
-    (_) => <LuaBytecodeLocalVariableDebugInfo>[],
-    growable: false,
+    null,
   );
   for (final local in prototype.localVariables) {
     if (local.register == null) {
@@ -245,11 +243,11 @@ List<Map<int, String>> visibleNamedLocalsByPcFor(
     }
     final startPc = local.startPc;
     if (startPc >= 0 && startPc < codeLength) {
-      startsByPc[startPc].add(local);
+      (startsByPc[startPc] ??= []).add(local);
     }
     final endPc = local.endPc;
     if (endPc >= 0 && endPc < codeLength) {
-      endsByPc[endPc].add(local);
+      (endsByPc[endPc] ??= []).add(local);
     }
   }
 
@@ -282,7 +280,8 @@ List<Map<int, String>> visibleNamedLocalsByPcFor(
 
   for (var pc = 0; pc < codeLength; pc++) {
     var changed = false;
-    for (final local in endsByPc[pc]) {
+    for (final local
+        in endsByPc[pc] ?? const <LuaBytecodeLocalVariableDebugInfo>[]) {
       final register = local.register!;
       final locals = activeLocalsByRegister[register];
       if (locals == null) {
@@ -294,7 +293,8 @@ List<Map<int, String>> visibleNamedLocalsByPcFor(
       }
       changed = true;
     }
-    for (final local in startsByPc[pc]) {
+    for (final local
+        in startsByPc[pc] ?? const <LuaBytecodeLocalVariableDebugInfo>[]) {
       final register = local.register!;
       activeLocalsByRegister
           .putIfAbsent(register, () => <LuaBytecodeLocalVariableDebugInfo>[])
@@ -384,15 +384,13 @@ List<Set<int>> environmentRegistersByPcFor(LuaBytecodePrototype prototype) {
   }
 
   final codeLength = prototype.code.length;
-  final startsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>>.generate(
+  final startsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>?>.filled(
     codeLength,
-    (_) => <LuaBytecodeLocalVariableDebugInfo>[],
-    growable: false,
+    null,
   );
-  final endsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>>.generate(
+  final endsByPc = List<List<LuaBytecodeLocalVariableDebugInfo>?>.filled(
     codeLength,
-    (_) => <LuaBytecodeLocalVariableDebugInfo>[],
-    growable: false,
+    null,
   );
   for (final local in prototype.localVariables) {
     if (local.register == null || local.endPc <= local.startPc) {
@@ -400,11 +398,11 @@ List<Set<int>> environmentRegistersByPcFor(LuaBytecodePrototype prototype) {
     }
     final startPc = local.startPc;
     if (startPc >= 0 && startPc < codeLength) {
-      startsByPc[startPc].add(local);
+      (startsByPc[startPc] ??= []).add(local);
     }
     final endPc = local.endPc;
     if (endPc >= 0 && endPc < codeLength) {
-      endsByPc[endPc].add(local);
+      (endsByPc[endPc] ??= []).add(local);
     }
   }
 
@@ -432,7 +430,8 @@ List<Set<int>> environmentRegistersByPcFor(LuaBytecodePrototype prototype) {
 
   for (var pc = 0; pc < codeLength; pc++) {
     var changed = false;
-    for (final local in endsByPc[pc]) {
+    for (final local
+        in endsByPc[pc] ?? const <LuaBytecodeLocalVariableDebugInfo>[]) {
       final register = local.register!;
       final locals = activeLocalsByRegister[register];
       if (locals == null) {
@@ -444,7 +443,8 @@ List<Set<int>> environmentRegistersByPcFor(LuaBytecodePrototype prototype) {
       }
       changed = true;
     }
-    for (final local in startsByPc[pc]) {
+    for (final local
+        in startsByPc[pc] ?? const <LuaBytecodeLocalVariableDebugInfo>[]) {
       final register = local.register!;
       activeLocalsByRegister
           .putIfAbsent(register, () => <LuaBytecodeLocalVariableDebugInfo>[])
