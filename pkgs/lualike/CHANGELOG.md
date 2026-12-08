@@ -1,5 +1,9 @@
 # lualike changelog
 
+## 0.5.7
+
+- Expose the runtime interfaces used by native bytecode embedders and improve Dart bytecode execution for arithmetic and comparisons.
+
 ## 0.5.6
 
 - Bring the upstream runtime and compiler allocation improvements into the published package, including slot-native execution paths, lazy environment state, bounded caches, and host-managed GC support.
