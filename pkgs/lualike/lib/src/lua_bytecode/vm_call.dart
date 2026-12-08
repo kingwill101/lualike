@@ -507,11 +507,16 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
     runtime.callStack.top?.isTailCall = isTailCall;
     runtime.callStack.top?.extraArgs = extraArgs;
     final callDebugInterpreter = _debugInterpreter;
-    if (callDebugInterpreter != null) {
+    if (callDebugInterpreter != null &&
+        callDebugInterpreter.debugHookFunction != null &&
+        callDebugInterpreter.debugHookMask.contains('c')) {
       _setTransferInfo(runtime.callStack.top, rewrittenArgs);
       final interpreter = callDebugInterpreter;
       await interpreter.fireDebugHook('call');
       _clearTransferInfo(runtime.callStack.top);
+    } else if (callDebugInterpreter != null) {
+      // Preserve the suspension point before entering host code.
+      await Future<void>.value();
     }
     Iterable<Value> tempRootProvider() sync* {
       yield callee;
@@ -1173,11 +1178,16 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
     runtime.callStack.top?.isTailCall = isTailCall;
     runtime.callStack.top?.extraArgs = extraArgs;
     final callDebugInterpreter = _debugInterpreter;
-    if (callDebugInterpreter != null) {
+    if (callDebugInterpreter != null &&
+        callDebugInterpreter.debugHookFunction != null &&
+        callDebugInterpreter.debugHookMask.contains('c')) {
       _setTransferInfo(runtime.callStack.top, args);
       final interpreter = callDebugInterpreter;
       await interpreter.fireDebugHook('call');
       _clearTransferInfo(runtime.callStack.top);
+    } else if (callDebugInterpreter != null) {
+      // Preserve the suspension point before entering host code.
+      await Future<void>.value();
     }
     Iterable<Value> tempRootProvider() sync* {
       yield callee;
