@@ -187,7 +187,9 @@ LualikeIrPrototype? _runOnce(LualikeIrPrototype prototype) {
       case LualikeIrOpcode.setField ||
           LualikeIrOpcode.setI ||
           LualikeIrOpcode.setTable:
-        if (newTableRegs.contains(inst.a) && newTableRegs.contains(inst.c)) {
+        if (!inst.k &&
+            newTableRegs.contains(inst.a) &&
+            newTableRegs.contains(inst.c)) {
           (storedTables[inst.a] ??= <int>{}).add(inst.c);
         }
       default:
@@ -328,12 +330,18 @@ LualikeIrPrototype? _runOnce(LualikeIrPrototype prototype) {
             case LualikeIrOpcode.setField:
             case LualikeIrOpcode.setI:
               newInstructions.add(
-                ABCInstruction(
-                  opcode: LualikeIrOpcode.move,
-                  a: base + slot,
-                  b: abc.c,
-                  c: 0,
-                ),
+                abc.k
+                    ? ABxInstruction(
+                        opcode: LualikeIrOpcode.loadK,
+                        a: base + slot,
+                        bx: abc.c,
+                      )
+                    : ABCInstruction(
+                        opcode: LualikeIrOpcode.move,
+                        a: base + slot,
+                        b: abc.c,
+                        c: 0,
+                      ),
               );
               changedInst = true;
               continue;

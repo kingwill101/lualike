@@ -31,6 +31,28 @@ LualikeIrPrototype _prototype({
 
 void main() {
   group('SSA escape analysis', () {
+    for (final store in [LualikeIrOpcode.setField, LualikeIrOpcode.setI]) {
+      test('preserves constant operands when replacing ${store.name}', () {
+        final prototype = _prototype(
+          registerCount: 1,
+          instructions: [
+            const ABCInstruction(
+              opcode: LualikeIrOpcode.newTable,
+              a: 0,
+              b: 0,
+              c: 0,
+            ),
+            ABCInstruction(opcode: store, a: 0, b: 0, c: 0, k: true),
+          ],
+        );
+        final write =
+            replaceScalars(prototype).instructions.last as ABxInstruction;
+        expect(write.opcode, LualikeIrOpcode.loadK);
+        expect(write.a, 1);
+        expect(write.bx, 0);
+      });
+    }
+
     test('propagates escape through cyclic stores in reverse order', () {
       final prototype = _prototype(
         registerCount: 6,
