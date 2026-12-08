@@ -31,6 +31,7 @@ import 'package:lualike/src/runtime/lua_runtime.dart';
 import 'package:lualike/src/runtime/runtime_bootstrap.dart';
 import 'package:lualike/src/semantic_checker.dart';
 import 'package:lualike/src/stack.dart';
+import 'package:lualike/src/stdlib/lib_io.dart';
 import 'package:lualike/src/stdlib/library.dart';
 import 'package:lualike/src/stdlib/metatables.dart';
 import 'package:lualike/src/value.dart';
@@ -638,7 +639,9 @@ class LuaBytecodeRuntime with FixedLuaMode implements LuaRuntime {
   GenerationalGCManager get gc => _interpreter.gc;
 
   @override
-  List<Object?> getRoots() => _interpreter.getRoots();
+  List<Object?> getRoots() => _interpreter.getRoots(
+    ioRoots: IOLib.gcRootsFor(this, includeOpenFiles: false),
+  );
 
   @override
   bool get shouldAbandonIncrementalCycleBeforeManualCollect => true;

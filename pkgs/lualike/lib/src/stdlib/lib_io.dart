@@ -104,15 +104,19 @@ class IOLib {
     return _runtimeStates[interpreter] ??= IOLibraryState();
   }
 
+  static final bool _debugFileOps =
+      platform.getEnvironmentVariable('LUALIKE_DEBUG_FILE_OPS') == '1';
+
   static void _debugOpenFileLog(String message) {
-    if (platform.getEnvironmentVariable('LUALIKE_DEBUG_FILE_OPS') == '1') {
-      io_abs.stderr.writeln('[file-debug] $message');
-    }
+    io_abs.stderr.writeln('[file-debug] $message');
   }
 
   /// Returns GC roots for [runtime]'s IO state: standard handles plus every
   /// open file registered with that interpreter instance.
-  static List<Object?> gcRootsFor(LuaRuntime runtime) {
+  static List<Object?> gcRootsFor(
+    LuaRuntime runtime, {
+    bool includeOpenFiles = true,
+  }) {
     final state = stateFor(runtime);
     final roots = <Object?>[];
     final seen = Expando<bool>('ioGcRootsSeen');
@@ -128,12 +132,12 @@ class IOLib {
     add(state.stdoutValue);
     add(state.defaultInput);
     add(state.defaultOutput);
-    // All open files registered to this interpreter are GC roots. Without
-    // this the lualike collector can mark a file Value as dead (no path from
-    // env roots) and run its __gc finalizer even though the file is still
-    // open and referenced by a global in a loaded chunk.
-    for (final v in runtime.openFiles) {
-      add(v);
+    // The AST interpreter also keeps canonical file wrappers alive for aliases
+    // in loaded chunks. Bytecode frames enumerate their own live handles.
+    if (includeOpenFiles) {
+      for (final v in runtime.openFiles) {
+        add(v);
+      }
     }
     return roots;
   }
@@ -143,26 +147,30 @@ class IOLib {
     if (luaFile != null && !luaFile.isStandardFile) {
       final rt = interpreter ?? fileValue.interpreter;
       rt?.openFiles.add(fileValue);
-      _debugOpenFileLog(
-        'register fileValue=${identityHashCode(fileValue)} '
-        'raw=${identityHashCode(luaFile)} '
-        'device=${identityHashCode(luaFile.device)} '
-        'interpreter=${identityHashCode(rt)} '
-        'openCount=${rt?.openFiles.length ?? -1}',
-      );
+      if (_debugFileOps) {
+        _debugOpenFileLog(
+          'register fileValue=${identityHashCode(fileValue)} '
+          'raw=${identityHashCode(luaFile)} '
+          'device=${identityHashCode(luaFile.device)} '
+          'interpreter=${identityHashCode(rt)} '
+          'openCount=${rt?.openFiles.length ?? -1}',
+        );
+      }
     }
   }
 
   static void unregisterOpenFile(Value fileValue, {LuaRuntime? interpreter}) {
     if (extractLuaFile(fileValue) case final LuaFile luaFile) {
       final rt = interpreter ?? fileValue.interpreter;
-      _debugOpenFileLog(
-        'unregister fileValue=${identityHashCode(fileValue)} '
-        'raw=${identityHashCode(luaFile)} '
-        'device=${identityHashCode(luaFile.device)} '
-        'interpreter=${identityHashCode(rt)} '
-        'before=${rt?.openFiles.length ?? -1}',
-      );
+      if (_debugFileOps) {
+        _debugOpenFileLog(
+          'unregister fileValue=${identityHashCode(fileValue)} '
+          'raw=${identityHashCode(luaFile)} '
+          'device=${identityHashCode(luaFile.device)} '
+          'interpreter=${identityHashCode(rt)} '
+          'before=${rt?.openFiles.length ?? -1}',
+        );
+      }
       rt?.openFiles.remove(fileValue);
     }
   }
@@ -182,27 +190,33 @@ class IOLib {
   }) {
     final set = interpreter?.openFiles;
     if (set == null) {
-      _debugOpenFileLog(
-        'tracked-miss (no interpreter) raw=${identityHashCode(file)} '
-        'device=${identityHashCode(file.device)}',
-      );
+      if (_debugFileOps) {
+        _debugOpenFileLog(
+          'tracked-miss (no interpreter) raw=${identityHashCode(file)} '
+          'device=${identityHashCode(file.device)}',
+        );
+      }
       return null;
     }
     for (final value in set) {
       if (_isLuaFileWrapperFor(value, file)) {
-        _debugOpenFileLog(
-          'tracked-hit fileValue=${identityHashCode(value)} '
-          'raw=${identityHashCode(file)} '
-          'device=${identityHashCode(file.device)}',
-        );
+        if (_debugFileOps) {
+          _debugOpenFileLog(
+            'tracked-hit fileValue=${identityHashCode(value)} '
+            'raw=${identityHashCode(file)} '
+            'device=${identityHashCode(file.device)}',
+          );
+        }
         return value;
       }
     }
-    _debugOpenFileLog(
-      'tracked-miss raw=${identityHashCode(file)} '
-      'device=${identityHashCode(file.device)} '
-      'openCount=${set.length}',
-    );
+    if (_debugFileOps) {
+      _debugOpenFileLog(
+        'tracked-miss raw=${identityHashCode(file)} '
+        'device=${identityHashCode(file.device)} '
+        'openCount=${set.length}',
+      );
+    }
     return null;
   }
 
@@ -245,7 +259,9 @@ class IOLib {
   static FileSystemProvider get fileSystemProvider =>
       fileSystemProviderFor(null);
 
-  static FileSystemProvider fileSystemProviderFor(LuaRuntimeBackend? interpreter) {
+  static FileSystemProvider fileSystemProviderFor(
+    LuaRuntimeBackend? interpreter,
+  ) {
     final state = stateFor(interpreter);
     return state.fileSystemProvider ??=
         _globalState.fileSystemProvider ?? FileSystemProvider();

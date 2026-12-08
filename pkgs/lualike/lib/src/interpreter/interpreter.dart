@@ -1005,7 +1005,7 @@ class Interpreter extends AstVisitor<Object?>
   /// "An object is considered dead as soon as the collector can be sure the object
   /// will not be accessed again in the normal execution of the program."
   @override
-  List<Object?> getRoots() {
+  List<Object?> getRoots({Iterable<Object?>? ioRoots}) {
     _pruneDeadCoroutineRefs();
     final activeFunction = _currentFunction;
     return [
@@ -1022,9 +1022,7 @@ class Interpreter extends AstVisitor<Object?>
       _currentCoroutine, // Currently executing coroutine
       _mainThread, // Main thread coroutine
       debugRegistry, // Persistent debug registry
-      ...IOLib.gcRootsFor(
-        this,
-      ), // Current/default I/O handles live outside environments
+      ...(ioRoots ?? IOLib.gcRootsFor(this)),
       if (activeFunction != null) activeFunction.closureEnvironment,
       if (activeFunction != null && activeFunction.upvalues != null) ...[
         ...activeFunction.upvalues!,

@@ -270,6 +270,32 @@ void main() {
         }
       });
 
+      test(
+        'bytecode collects discarded files and retains live handles',
+        () async {
+          final bridge = LuaLike(engineMode: EngineMode.luaBytecode);
+          _CountingIODevice.reset();
+          IOLib.setFileSystemProviderFor(
+            FileSystemProvider(
+              ioDeviceFactory: (path, mode) async =>
+                  _CountingIODevice(path, mode),
+              providerName: 'CountingIODevice',
+            ),
+            interpreter: bridge.vm,
+          );
+          await bridge.execute(r'''
+          io.input("default")
+          local held = assert(io.open("held", "r"))
+          local function discard() assert(io.open("discarded", "r")) end
+          for i = 1, 20 do discard() end
+          collectgarbage(); collectgarbage()
+          assert(io.type(io.input()) == "file" and io.type(held) == "file")
+        ''');
+          expect(_CountingIODevice.openCount, 22);
+          expect(_CountingIODevice.closeCount, 20);
+        },
+      );
+
       test('discarded io.lines(filename) iterators are finalized', () async {
         final previousProvider = IOLib.fileSystemProvider;
         _CountingIODevice.reset();
