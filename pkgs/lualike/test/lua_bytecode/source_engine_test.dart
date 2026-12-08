@@ -27,6 +27,20 @@ void main() {
       LuaLikeConfig().defaultEngineMode = originalMode;
     });
 
+    test('length finds a valid table border and respects __len', () async {
+      final result = await executeCode('''
+local t = {}
+for i = 1, 256 do t[#t + 1] = i end
+assert(#t == 256)
+t[100], t[300], t.tag = nil, false, true
+local n = #t
+assert(t[n] ~= nil and t[n + 1] == nil)
+setmetatable(t, {__len = function() return 11 end})
+return #t
+''', mode: EngineMode.luaBytecode);
+      expect(_unwrap(result), equals(11));
+    });
+
     test(
       'executeCode runs supported structured source via emitted chunks',
       () async {

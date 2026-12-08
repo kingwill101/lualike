@@ -14,6 +14,7 @@ import 'package:lualike/src/runtime/lua_results.dart';
 import 'package:lualike/src/runtime/lua_runtime.dart';
 import 'package:lualike/src/runtime/lua_slot.dart';
 import 'package:lualike/src/stdlib/lib_io.dart';
+import 'package:lualike/src/table_storage.dart';
 import 'package:lualike/src/utils/type.dart' show getLuaType;
 import 'package:lualike/src/value.dart';
 import 'package:path/path.dart' as path;
@@ -790,6 +791,7 @@ int lengthOf(Value value) {
     final LuaString stringValue => stringValue.length,
     final String stringValue => stringValue.length,
     final List<dynamic> listValue => listValue.length,
+    final TableStorage storage => storage.luaLengthBoundary(),
     final Map<dynamic, dynamic> mapValue => tableBoundaryLength(mapValue),
     _ => throw LuaError(
       'attempt to get length of a ${getLuaType(value)} value',

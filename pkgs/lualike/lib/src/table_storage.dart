@@ -446,6 +446,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
     if (idx < _array.length &&
         idx < _occupied.length &&
         _occupied[idx] != 0 &&
+        !isLuaListHole(_array[idx]) &&
         !isLuaNilValue(_array[idx])) {
       return true;
     }

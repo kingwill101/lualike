@@ -2,6 +2,7 @@
 library;
 
 import 'package:lualike/src/table_storage.dart';
+import 'package:lualike/src/runtime/lua_slot.dart' show luaListHole;
 import 'package:lualike/src/lua_string.dart';
 import 'package:test/test.dart';
 
@@ -21,6 +22,17 @@ void main() {
 
       expect(storage.containsKey(3), isTrue);
       expect(storage.keys.toList(), equals([1, 2, 3, 4, 5]));
+    });
+
+    test('a dense list hole is absent when finding the Lua length', () {
+      final storage = TableStorage()
+        ..append(false)
+        ..append(luaListHole)
+        ..append('tail');
+
+      expect(storage.luaLengthBoundary(), 1);
+      storage[2] = 0;
+      expect(storage.luaLengthBoundary(), 3);
     });
 
     test('reassigning dense key updates value without increasing length', () {
