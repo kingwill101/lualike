@@ -73,6 +73,16 @@ return first, second, total, tally, t[1], t.x, t:add(1)
       },
     );
 
+    test('encodes small integer equality operands directly', () async {
+      const source = 'local x = 128.0; return x == 128, x ~= 0, x == 129';
+      await expectEmittedMatchesSource(source);
+      final ops = opcodeNames(
+        const LuaBytecodeEmitter().compileSource(source).chunk,
+      );
+      expect(ops.where((op) => op == 'EQI'), hasLength(2));
+      expect(ops, contains('EQ'));
+    });
+
     test('emits comparison booleans and open-result returns', () async {
       const prelude = '''
 a = 1

@@ -1813,6 +1813,37 @@ final class LuaBytecodeStructuredCompiler {
     int targetRegister,
   ) {
     final operandBase = _reserveTempBlock(2);
+    _emitComparisonTest(left, op, right, operandBase);
+    _prototype.emitJump(1);
+    _prototype.emitAbc('LFALSESKIP', a: targetRegister, b: 0, c: 0);
+    _prototype.emitAbc('LOADTRUE', a: targetRegister, b: 0, c: 0);
+    _releaseTempBlock(operandBase, 2);
+  }
+
+  void _emitComparisonTest(
+    AstNode left,
+    String op,
+    AstNode right,
+    int operandBase,
+  ) {
+    if (_unwrapExpression(right) case NumberLiteral(
+      value: final int n,
+    ) when op == '==' || op == '~=') {
+      final encoded = n + LuaBytecodeInstructionLayout.offsetSB;
+      if (n >= -LuaBytecodeInstructionLayout.offsetSB &&
+          n <=
+              LuaBytecodeInstructionLayout.maxArgB -
+                  LuaBytecodeInstructionLayout.offsetSB) {
+        _prototype.emitAbc(
+          'EQI',
+          a: _emitComparisonOperand(left, operandBase),
+          b: encoded,
+          c: 0,
+          k: op == '==',
+        );
+        return;
+      }
+    }
     final comparison = _comparisonPlanFor(op);
     final firstOperand = comparison.$1 ? right : left;
     final secondOperand = comparison.$1 ? left : right;
@@ -1828,10 +1859,6 @@ final class LuaBytecodeStructuredCompiler {
       c: 0,
       k: comparison.$3,
     );
-    _prototype.emitJump(1);
-    _prototype.emitAbc('LFALSESKIP', a: targetRegister, b: 0, c: 0);
-    _prototype.emitAbc('LOADTRUE', a: targetRegister, b: 0, c: 0);
-    _releaseTempBlock(operandBase, 2);
   }
 
   int _emitComparisonOperand(AstNode node, int targetRegister) {
@@ -1851,21 +1878,7 @@ final class LuaBytecodeStructuredCompiler {
     AstNode right,
     int operandBase,
   ) {
-    final comparison = _comparisonPlanFor(op);
-    final firstOperand = comparison.$1 ? right : left;
-    final secondOperand = comparison.$1 ? left : right;
-    final firstRegister = _emitComparisonOperand(firstOperand, operandBase);
-    final secondRegister = _emitComparisonOperand(
-      secondOperand,
-      firstRegister == operandBase ? operandBase + 1 : operandBase,
-    );
-    _prototype.emitAbc(
-      comparison.$2,
-      a: firstRegister,
-      b: secondRegister,
-      c: 0,
-      k: comparison.$3,
-    );
+    _emitComparisonTest(left, op, right, operandBase);
     return _prototype.emitJumpPlaceholder();
   }
 
