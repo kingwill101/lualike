@@ -720,6 +720,15 @@ class Value with GCObject implements Map<String, dynamic> {
     _metadataPayloadForWrite().tableVersion = value;
   }
 
+  /// True when neither the wrapper nor its backing table has metatable state.
+  bool get hasPlainTableStorage {
+    final storage = _raw;
+    return storage is TableStorage &&
+        metatable == null &&
+        _cachedWeakMode == null &&
+        storage.registeredMetatable == null;
+  }
+
   /// Gets the weak mode of this table from its metatable's __mode field.
   /// Returns null if this is not a table or has no __mode.
   /// Returns 'k' for weak keys, 'v' for weak values, 'kv' for both.
@@ -803,7 +812,11 @@ class Value with GCObject implements Map<String, dynamic> {
     }
     if (table is! Map) return null;
 
-    final registered = _weakModeFromMetatableMap(_tableMetatables[table]);
+    final registered = _weakModeFromMetatableMap(
+      table is TableStorage
+          ? table.registeredMetatable
+          : _tableMetatables[table],
+    );
     if (registered != null) return registered;
 
     final canonical = _lookupTableIdentity(table);
@@ -830,6 +843,7 @@ class Value with GCObject implements Map<String, dynamic> {
   /// tables must preserve Value wrappers because metamethod dispatch observes
   /// their type and metadata directly.
   static bool rawTableIsMetatable(Object? table) {
+    if (table is TableStorage) return table.usedAsMetatable;
     if (table is! Map) return false;
     try {
       return _metatableObjects[table] ?? false;
@@ -1522,6 +1536,7 @@ class Value with GCObject implements Map<String, dynamic> {
   Map<String, dynamic>? getMetatable() => metatable;
   Map<String, dynamic>? _getRegisteredTableMetatable() {
     final current = raw;
+    if (current is TableStorage) return current.registeredMetatable;
     if (current is Map) {
       try {
         return _tableMetatables[current];
@@ -1537,7 +1552,9 @@ class Value with GCObject implements Map<String, dynamic> {
   /// [mt] - The new metatable to associate with this value.
   void setMetatable(Map<String, dynamic> mt, {Object? ownerRaw}) {
     _metatableObjects[mt] = true;
-    if (ownerRaw is Map) {
+    if (ownerRaw is TableStorage) {
+      ownerRaw.usedAsMetatable = true;
+    } else if (ownerRaw is Map) {
       _metatableObjects[ownerRaw] = true;
     }
     metatable = mt;
@@ -1572,7 +1589,12 @@ class Value with GCObject implements Map<String, dynamic> {
     }
     if (raw is Map) {
       try {
-        _tableMetatables[raw as Map] = mt;
+        final storage = raw as Map;
+        if (storage is TableStorage) {
+          storage.registeredMetatable = mt;
+        } else {
+          _tableMetatables[storage] = mt;
+        }
         _tableMetatableOwners[raw as Map] = ownerRaw ?? mt;
       } catch (_) {}
     }
@@ -1636,14 +1658,14 @@ class Value with GCObject implements Map<String, dynamic> {
   ///
   /// [event] - The name of the metamethod to check for.
   /// Returns `true` if the metamethod exists, `false` otherwise.
-  bool hasMetamethod(String event) {
-    // Use getMetamethod to honor weak semantics (e.g., __mode = 'v' on the
-    // metatable of a metatable) and any guards we enforce there. Presence of
-    // a key in the raw map is not sufficient when values are weak.
+  bool hasMetamethod(String event) => tryGetMetamethod(event) != null;
+
+  /// Looks up a metamethod using the same absence semantics as [hasMetamethod].
+  Object? tryGetMetamethod(String event) {
     try {
-      return getMetamethod(event) != null;
+      return getMetamethod(event);
     } catch (_) {
-      return false;
+      return null;
     }
   }
 
@@ -3338,90 +3360,44 @@ class Value with GCObject implements Map<String, dynamic> {
   }) {
     final refs = <Object?>[];
 
-    // Handle table contents based on weak mode
-    if (isTable) {
-      final tableMap = raw as Map;
-
-      // Add keys if they should be treated as strong references
-      if (tableMap case final TableStorage storage) {
-        if (strongKeys) {
-          storage.forEachStoredHashKey((key) {
-            if (key is GCObject || key is Value || _containsGCObject(key)) {
-              refs.add(key);
-            }
-          });
-        }
-
-        if (strongValues) {
-          storage.forEachStoredValue((value) {
-            if (value is GCObject ||
-                value is Value ||
-                _containsGCObject(value)) {
-              refs.add(value);
-            }
-          });
-        }
-      } else {
-        if (strongKeys) {
-          for (final key in tableMap.keys) {
-            if (key is GCObject || key is Value || _containsGCObject(key)) {
-              refs.add(key);
-            }
-          }
-        }
-
-        // Add values if they should be treated as strong references
-        if (strongValues) {
-          for (final value in tableMap.values) {
-            if (value is GCObject ||
-                value is Value ||
-                _containsGCObject(value)) {
-              refs.add(value);
-            }
-          }
+    final payload = rawObject;
+    if (payload is TableStorage) {
+      payload.visitStrongEntries(
+        referencesOnly: true,
+        strongKeys: strongKeys,
+        strongValues: strongValues,
+        visit: (entry) {
+          if (_containsGCObject(entry)) refs.add(entry);
+        },
+      );
+    } else if (payload is Map) {
+      if (strongKeys && payload is! Map<String, dynamic>) {
+        for (final key in payload.keys) {
+          if (_containsGCObject(key)) refs.add(key);
         }
       }
-    } else if (raw is Value) {
-      // Non-table Value containing another Value
-      refs.add(raw);
-    } else if (raw is GCObject) {
-      refs.add(raw);
-    } else if (raw is BuiltinFunctionGcRefs) {
-      refs.addAll(raw.getGcReferences());
-    } else if (raw is List) {
-      // Value containing a List - traverse list items
-      for (final item in raw as List) {
-        if (item is GCObject || item is Value || _containsGCObject(item)) {
-          refs.add(item);
+      if (strongValues) {
+        for (final value in payload.values) {
+          if (_containsGCObject(value)) refs.add(value);
         }
+      }
+    } else if (payload is GCObject) {
+      refs.add(payload);
+    } else if (payload is BuiltinFunctionGcRefs) {
+      refs.addAll(payload.getGcReferences());
+    } else if (payload is List) {
+      for (final item in payload) {
+        if (_containsGCObject(item)) refs.add(item);
       }
     }
 
-    // Always include metatable (it's not part of weak semantics)
-    if (metatable != null) {
-      refs.add(metatable);
-    }
-
-    // Include upvalues and function body if present
-    // Phase 7B: Include upvalue objects themselves (now GCObjects)
-    if (upvalues != null) {
-      for (final upvalue in upvalues!) {
-        // Include the upvalue object itself for GC tracking
-        refs.add(upvalue);
-      }
-    }
-
-    if (functionBody != null) {
-      // Function bodies contain AST nodes that may reference Values
-      // For now, we don't traverse them as they're not GCObjects
-      // AST nodes are managed by Dart GC and shared/cached
-    }
-
+    if (metatable case final table?) refs.add(table);
+    if (upvalues case final values?) refs.addAll(values);
     return refs;
   }
 
   /// Helper method to check if an object contains or is a GCObject
-  bool _containsGCObject(dynamic obj) {
+  bool _containsGCObject(Object? obj) {
     if (obj is GCObject || obj is Value) return true;
     if (obj is Map) {
       return obj.values.any((v) => v is GCObject || v is Value) ||
