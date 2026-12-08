@@ -1,6 +1,8 @@
 import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
+// Keep compatibility with Flutter SDKs before 3.47.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_driver/driver_extension.dart';

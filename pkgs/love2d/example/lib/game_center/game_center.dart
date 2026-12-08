@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart' show kIsWeb;
+// Keep compatibility with Flutter SDKs before 3.47.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:love2d/love2d.dart';
 

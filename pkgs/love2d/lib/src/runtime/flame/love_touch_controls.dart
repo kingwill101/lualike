@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:love2d/src/flutter_material.dart';
 
 import 'love_flame_input.dart';
 

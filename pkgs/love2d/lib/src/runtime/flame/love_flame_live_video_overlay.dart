@@ -1,6 +1,6 @@
 import 'package:flame/camera.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
-import 'package:flutter/material.dart';
+import 'package:love2d/src/flutter_material.dart';
 import 'package:media_kit_video/media_kit_video.dart' as media_kit_video;
 
 import '../love_runtime.dart';
