@@ -81,9 +81,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
 
   final List<dynamic> _array = <dynamic>[];
   Uint8List _occupied = Uint8List(0);
-  final HashMap<dynamic, dynamic> _hash = HashMap<dynamic, dynamic>();
-  final HashMap<dynamic, _HashOrderLink> _hashLinks =
-      HashMap<dynamic, _HashOrderLink>();
+  final _hash = HashMap<dynamic, _HashEntry>();
   final _deletedHashSuccessors = HashMap<Object?, _DeletedHashEntry>();
   late final _deletionOrder = LinkedList<_DeletedHashEntry>();
   final LinkedHashMap<int, Object?> _deletedDenseIndices =
@@ -94,11 +92,20 @@ class TableStorage extends MapBase<dynamic, dynamic> {
 
   int _arrayCount = 0;
   int _hashCount = 0;
+  // Once a hash entry could reference the Lua heap, keep scanning until clear.
+  bool _hashMayContainReferences = false;
+
+  static bool _isScalar(Object? value) =>
+      value is String || value is num || value is bool || value is BigInt;
   int _rawStringKeyChars = 0;
 
   /// Version counter incremented on every mutation.
   /// Used by inline caches to detect stale entries.
   int icVersion = 0;
+
+  // Shared by every Value wrapper for this storage.
+  Map<String, dynamic>? registeredMetatable;
+  bool usedAsMetatable = false;
 
   static const int _maxArraySize = 1 << 20; // ~1M entries
   static const int _maxDeletedIterationKeys = 256;
@@ -150,9 +157,9 @@ class TableStorage extends MapBase<dynamic, dynamic> {
           return isLuaListHole(value) ? null : value;
         }
       }
-      return _hash[key];
+      return _hash[key]?.value;
     }
-    return _hash[key];
+    return _hash[key]?.value;
   }
 
   @override
@@ -194,14 +201,16 @@ class TableStorage extends MapBase<dynamic, dynamic> {
       return;
     }
 
-    final isNew = _hash[key] == null;
-    _hash[key] = value;
-    if (isNew) {
-      _appendHashKey(key);
+    if (!_hashMayContainReferences && (!_isScalar(key) || !_isScalar(value))) {
+      _hashMayContainReferences = true;
+    }
+    final entry = _hash[key];
+    if (entry == null) {
+      _appendHashEntry(key, value);
       _hashCount++;
       _rawStringKeyChars += _rawStringKeyCharsFor(key);
-    } else if (!_hashLinks.containsKey(key)) {
-      _appendHashKey(key);
+    } else {
+      entry.value = value;
     }
     _deletedHashSuccessors.remove(key)?.unlink();
   }
@@ -211,7 +220,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
     _array.clear();
     _occupied = Uint8List(0);
     _hash.clear();
-    _hashLinks.clear();
+    _hashMayContainReferences = false;
     if (_deletedHashSuccessors.isNotEmpty) {
       _deletionOrder.clear();
       _deletedHashSuccessors.clear();
@@ -326,7 +335,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
     var key = _hashHead;
     while (key != null) {
       yield key;
-      key = _hashLinks[key]?.nextKey;
+      key = _hash[key]?.nextKey;
     }
   }
 
@@ -393,13 +402,40 @@ class TableStorage extends MapBase<dynamic, dynamic> {
     var key = _hashHead;
     while (key != null) {
       visit(key);
-      key = _hashLinks[key]?.nextKey;
+      key = _hash[key]?.nextKey;
     }
   }
 
   /// Visits all live values stored in this table without going through
   /// [MapBase.keys] / [MapBase.values] wrappers.
   void forEachStoredValue(void Function(dynamic value) visit) {
+    _forEachDenseValue(visit);
+    var key = _hashHead;
+    while (key != null) {
+      visit(_hash[key]?.value);
+      key = _hash[key]?.nextKey;
+    }
+  }
+
+  /// Visits strong table entries for GC. Marking does not require Lua
+  /// iteration order, so scan the backing hash directly.
+  void visitStrongEntries({
+    bool referencesOnly = false,
+    required bool strongKeys,
+    required bool strongValues,
+    required void Function(Object?) visit,
+  }) {
+    if (strongValues) _forEachDenseValue(visit);
+    if (referencesOnly && !_hashMayContainReferences) return;
+    if (strongKeys || strongValues) {
+      _hash.forEach((key, entry) {
+        if (strongKeys) visit(key);
+        if (strongValues) visit(entry.value);
+      });
+    }
+  }
+
+  void _forEachDenseValue(void Function(dynamic value) visit) {
     final occupied = _occupied;
     final limit = occupied.length < _array.length
         ? occupied.length
@@ -409,19 +445,13 @@ class TableStorage extends MapBase<dynamic, dynamic> {
         visit(_array[index]);
       }
     }
-
-    var key = _hashHead;
-    while (key != null) {
-      visit(_hash[key]);
-      key = _hashLinks[key]?.nextKey;
-    }
   }
 
   dynamic arrayValueAt(int oneBasedIndex) {
-    if (oneBasedIndex <= 0) return _hash[oneBasedIndex];
+    if (oneBasedIndex <= 0) return _hash[oneBasedIndex]?.value;
     final dense = _denseValueAt(oneBasedIndex);
     if (dense.found) return dense.value;
-    return _hash[oneBasedIndex];
+    return _hash[oneBasedIndex]?.value;
   }
 
   dynamic denseValueAt(int oneBasedIndex) {
@@ -453,7 +483,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
       return true;
     }
 
-    final hashValue = _hash[oneBasedIndex];
+    final hashValue = _hash[oneBasedIndex]?.value;
     return !isLuaNilValue(hashValue);
   }
 
@@ -475,7 +505,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
 
     var key = _hashHead;
     while (key != null) {
-      final value = _hash[key];
+      final value = _hash[key]?.value;
       if (!isLuaNilValue(value)) {
         final arrayIndex = _arrayIndexFor(key);
         if (arrayIndex != null) {
@@ -485,7 +515,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
           }
         }
       }
-      key = _hashLinks[key]?.nextKey;
+      key = _hash[key]?.nextKey;
     }
 
     return maxIndex;
@@ -514,7 +544,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
     if (key == null) {
       return null;
     }
-    return MapEntry(key, _hash[key]);
+    return MapEntry(key, _hash[key]?.value);
   }
 
   MapEntry<dynamic, dynamic>? nextHashEntryAfter(Object? key) {
@@ -522,28 +552,24 @@ class TableStorage extends MapBase<dynamic, dynamic> {
     if (nextKey == null) {
       return null;
     }
-    return MapEntry(nextKey, _hash[nextKey]);
+    return MapEntry(nextKey, _hash[nextKey]?.value);
   }
 
   Iterable<MapEntry<dynamic, dynamic>> get hashEntries sync* {
     var key = _resolveNextLiveHashKey(_hashHead);
     while (key != null) {
-      final value = _hash[key];
+      final value = _hash[key]?.value;
       if (!isLuaNilValue(value)) {
         yield MapEntry(key, value);
       }
-      key = _resolveNextLiveHashKey(_hashLinks[key]?.nextKey);
+      key = _resolveNextLiveHashKey(_hash[key]?.nextKey);
     }
   }
 
-  void _appendHashKey(dynamic key) {
-    if (_hashLinks.containsKey(key)) {
-      return;
-    }
-    final link = _HashOrderLink(previousKey: _hashTail);
-    _hashLinks[key] = link;
+  void _appendHashEntry(dynamic key, dynamic value) {
+    _hash[key] = _HashEntry(value, previousKey: _hashTail);
     if (_hashTail != null) {
-      _hashLinks[_hashTail]?.nextKey = key;
+      _hash[_hashTail]?.nextKey = key;
     } else {
       _hashHead = key;
     }
@@ -556,28 +582,25 @@ class TableStorage extends MapBase<dynamic, dynamic> {
       return null;
     }
     _rawStringKeyChars -= _rawStringKeyCharsFor(key);
-    final link = _hashLinks.remove(key);
-    if (link != null) {
-      final previousKey = link.previousKey;
-      final nextKey = link.nextKey;
-      if (previousKey != null) {
-        _hashLinks[previousKey]?.nextKey = nextKey;
-      } else {
-        _hashHead = nextKey;
-      }
-      if (nextKey != null) {
-        _hashLinks[nextKey]?.previousKey = previousKey;
-      } else {
-        _hashTail = previousKey;
-      }
+    final previousKey = removed.previousKey;
+    final nextKey = removed.nextKey;
+    if (previousKey != null) {
+      _hash[previousKey]?.nextKey = nextKey;
+    } else {
+      _hashHead = nextKey;
+    }
+    if (nextKey != null) {
+      _hash[nextKey]?.previousKey = previousKey;
+    } else {
+      _hashTail = previousKey;
+    }
 
-      if (recordDeletedSuccessor) {
-        _recordDeletedHashSuccessor(key, nextKey);
-      }
+    if (recordDeletedSuccessor) {
+      _recordDeletedHashSuccessor(key, nextKey);
     }
 
     _hashCount--;
-    return removed;
+    return removed.value;
   }
 
   void _recordDeletedHashSuccessor(Object? key, dynamic nextKey) {
@@ -602,7 +625,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
 
   dynamic _resolveNextLiveHashKey(dynamic key) {
     var candidate = key;
-    var remaining = _deletedHashSuccessors.length + _hashLinks.length + 1;
+    var remaining = _deletedHashSuccessors.length + _hash.length + 1;
     while (candidate != null) {
       if (remaining-- <= 0) {
         return null;
@@ -623,7 +646,7 @@ class TableStorage extends MapBase<dynamic, dynamic> {
     if (key == null) {
       return _resolveNextLiveHashKey(_hashHead);
     }
-    final liveLink = _hashLinks[key];
+    final liveLink = _hash[key];
     if (liveLink != null) {
       return _resolveNextLiveHashKey(liveLink.nextKey);
     }
@@ -641,8 +664,10 @@ final class _DeletedHashEntry extends LinkedListEntry<_DeletedHashEntry> {
   final Object? successor;
 }
 
-final class _HashOrderLink {
-  _HashOrderLink({this.previousKey});
+final class _HashEntry {
+  _HashEntry(this.value, {this.previousKey});
+
+  dynamic value;
 
   dynamic previousKey;
   dynamic nextKey;

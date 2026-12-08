@@ -244,6 +244,58 @@ void main() {
       expect(storage[2], 'b');
     });
 
+    test('GC scans references introduced by hash overwrites and keys', () {
+      final storage = TableStorage()..['key'] = true;
+      List<Object?> scan() {
+        final entries = <Object?>[];
+        storage.visitStrongEntries(
+          referencesOnly: true,
+          strongKeys: true,
+          strongValues: true,
+          visit: entries.add,
+        );
+        return entries;
+      }
+
+      expect(scan(), isEmpty);
+      final object = Object();
+      storage['key'] = object;
+      expect(scan(), contains(same(object)));
+      storage.clear();
+      storage[object] = true;
+      expect(scan(), contains(same(object)));
+      storage.clear();
+      storage[1] = object;
+      expect(scan(), contains(same(object)));
+    });
+
+    test('GC visits only the strong sides of live entries', () {
+      final storage = TableStorage()
+        ..[1] = 'dense'
+        ..[2] = 'removed'
+        ..['key'] = 'value'
+        ..['deleted'] = 'gone';
+      storage.remove(2);
+      storage.remove('deleted');
+      for (final keys in [false, true]) {
+        for (final values in [false, true]) {
+          final visited = <Object?>[];
+          storage.visitStrongEntries(
+            strongKeys: keys,
+            strongValues: values,
+            visit: visited.add,
+          );
+          expect(
+            visited,
+            unorderedEquals([
+              if (keys) 'key',
+              if (values) ...['dense', 'value'],
+            ]),
+          );
+        }
+      }
+    });
+
     test('GC traversal helpers visit hash keys and all stored values', () {
       final storage = TableStorage()
         ..[1] = 'dense'
