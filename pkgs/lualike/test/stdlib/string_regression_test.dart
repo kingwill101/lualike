@@ -10,6 +10,18 @@ void main() {
     });
 
     group('String.rep High-Byte Handling', () {
+      test('copies binary separators between repetitions only', () async {
+        await lua.execute(r'''
+          local sep = string.char(0, 255)
+          local word = string.char(254)
+          assert(string.rep(word, 5, sep) == word .. sep .. word .. sep .. word .. sep .. word .. sep .. word)
+          assert(string.rep('', 3, sep) == sep .. sep)
+          assert(string.rep('', 2000000) == '')
+          assert(not pcall(string.rep, word, math.maxinteger, sep))
+          assert(string.rep(word, 1, sep) == word)
+        ''');
+      });
+
       test('string.rep preserves high bytes (253) correctly', () async {
         // This was the specific failing case from strings.lua
         await lua.execute(r'''

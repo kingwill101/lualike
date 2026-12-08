@@ -2771,10 +2771,6 @@ class _StringRep extends BuiltinFunction {
     example: 'print(string.rep("ha", 3)) --> hahaha',
   );
 
-  Value _wrapRepeatedStringBytes(List<int> bytes) {
-    return _luaStringResultValue(interpreter, LuaString.fromBytes(bytes));
-  }
-
   Value _wrapRepeatedString(String value) {
     return _luaStringResultValue(interpreter, StringInterning.intern(value));
   }
@@ -2800,89 +2796,50 @@ class _StringRep extends BuiltinFunction {
       interpreter?.gc.suppressAutoTrigger();
     }
 
-    // Handle LuaString specially to preserve byte representation
-    if (rawValue is LuaString) {
-      final luaStr = rawValue;
+    int checkedLength(int length, int separatorLength) {
+      final total =
+          BigInt.from(length) * BigInt.from(count) +
+          BigInt.from(separatorLength) * BigInt.from(count - 1);
+      if (total > BigInt.from(1 << 30)) throw LuaError('too large');
+      return total.toInt();
+    }
+
+    try {
+      if (rawValue is! LuaString) {
+        final text = rawValue.toString();
+        final separator = rawSeparator?.toString() ?? '';
+        checkedLength(text.length, separator.length);
+        if (count == 1) return value;
+        return _wrapRepeatedString(
+          separator.isEmpty
+              ? text * count
+              : (text + separator) * (count - 1) + text,
+        );
+      }
+
+      final bytes = rawValue.bytes;
       final separatorBytes = rawSeparator is LuaString
           ? rawSeparator.bytes
-          : (rawSeparator?.toString() ?? '').codeUnits
-                .map((c) => c & 0xFF)
-                .toList();
-
-      final totalLength =
-          (BigInt.from(luaStr.length) * BigInt.from(count)) +
-          (BigInt.from(separatorBytes.length) *
-              BigInt.from(math.max(0, count - 1)));
-
-      if (totalLength > BigInt.from(1 << 30)) {
-        if (isLargeAllocation) {
-          interpreter?.gc.resumeAutoTrigger();
-        }
-        throw LuaError('too large');
-      }
-
-      if (count == 1) {
-        if (isLargeAllocation) {
-          interpreter?.gc.resumeAutoTrigger();
-        }
-        return value;
-      }
-
-      final resultBytes = <int>[];
-      for (var i = 0; i < count; i++) {
-        resultBytes.addAll(luaStr.bytes);
-        if (separatorBytes.isNotEmpty && i < count - 1) {
-          resultBytes.addAll(separatorBytes);
+          : (rawSeparator?.toString() ?? '').codeUnits;
+      final length = bytes.length;
+      final sepLength = separatorBytes.length;
+      final total = checkedLength(length, sepLength);
+      if (count == 1) return value;
+      final result = Uint8List(total);
+      if (result.isNotEmpty) {
+        result.setRange(0, length, bytes);
+        result.setRange(length, length + sepLength, separatorBytes);
+        // Copy the completed prefix, truncating the final separator.
+        var written = length + sepLength;
+        while (written < result.length) {
+          final end = math.min<int>(written * 2, result.length);
+          result.setRange(written, end, result);
+          written = end;
         }
       }
-
-      final result = _wrapRepeatedStringBytes(resultBytes);
-      if (isLargeAllocation) {
-        interpreter?.gc.resumeAutoTrigger();
-      }
-      return result;
-    } else {
-      // Handle regular strings
-      final originalStr = rawValue.toString();
-      final separatorStr = rawSeparator?.toString() ?? '';
-
-      final totalLength =
-          (BigInt.from(originalStr.length) * BigInt.from(count)) +
-          (BigInt.from(separatorStr.length) *
-              BigInt.from(math.max(0, count - 1)));
-
-      if (totalLength > BigInt.from(1 << 30)) {
-        if (isLargeAllocation) {
-          interpreter?.gc.resumeAutoTrigger();
-        }
-        throw LuaError('too large');
-      }
-
-      if (count == 1) {
-        if (isLargeAllocation) {
-          interpreter?.gc.resumeAutoTrigger();
-        }
-        return value;
-      }
-
-      final buffer = StringBuffer();
-      for (var i = 0; i < count; i++) {
-        buffer.write(originalStr);
-        if (separatorStr.isNotEmpty && i < count - 1) {
-          buffer.write(separatorStr);
-        }
-      }
-
-      // Create the result string once and reuse it
-      final resultString = buffer.toString();
-      final result = _wrapRepeatedString(resultString);
-
-      // Re-enable auto-GC after large allocation completes
-      if (isLargeAllocation) {
-        interpreter?.gc.resumeAutoTrigger();
-      }
-
-      return result;
+      return _luaStringResultValue(interpreter, LuaString(result));
+    } finally {
+      if (isLargeAllocation) interpreter?.gc.resumeAutoTrigger();
     }
   }
 }
