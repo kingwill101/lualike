@@ -11,6 +11,7 @@ import 'runtime/lua_slot.dart';
 /// Utility class for common number operations and conversions used throughout the stdlib
 import 'number_limits.dart';
 import 'value.dart';
+import 'utils/platform_utils.dart' show isWeb;
 
 class NumberUtils {
   NumberUtils._(); // Prevent instantiation
@@ -447,11 +448,12 @@ class NumberUtils {
     return toDouble(a) - toDouble(b);
   }
 
+  static final BigInt _mask64 = (BigInt.one << 64) - BigInt.one;
+
   /// Helper method to wrap BigInt results to 64-bit signed integer range
   static int _wrapToInt64(BigInt value) {
     // Apply 64-bit signed integer wrap-around
-    final mask64 = BigInt.parse('FFFFFFFFFFFFFFFF', radix: 16); // 64-bit mask
-    final masked = value & mask64;
+    final masked = value & _mask64;
 
     // Convert to signed 64-bit representation
     if (masked > BigInt.from(NumberLimits.maxInteger)) {
@@ -465,8 +467,11 @@ class NumberUtils {
 
   /// Perform right shift with proper 64-bit signed integer semantics
   static dynamic rightShift(dynamic a, dynamic shiftAmount) {
-    final mask64 = BigInt.parse('FFFFFFFFFFFFFFFF', radix: 16);
-    final bigA = _validateAndConvertToInteger(a, op: '>>') & mask64;
+    if (!isWeb && a is int && shiftAmount is int) {
+      if (shiftAmount <= -64 || shiftAmount >= 64) return 0;
+      return shiftAmount < 0 ? a << -shiftAmount : a >>> shiftAmount;
+    }
+    final bigA = _validateAndConvertToInteger(a, op: '>>') & _mask64;
     final shiftBig = _validateAndConvertToInteger(shiftAmount, op: '>>');
 
     if (shiftBig.abs() >= BigInt.from(NumberLimits.sizeInBits)) {
@@ -495,6 +500,10 @@ class NumberUtils {
 
   /// Perform left shift with proper 64-bit signed integer wrap-around semantics
   static dynamic leftShift(dynamic a, dynamic shiftAmount) {
+    if (!isWeb && a is int && shiftAmount is int) {
+      if (shiftAmount <= -64 || shiftAmount >= 64) return 0;
+      return shiftAmount < 0 ? a >>> -shiftAmount : a << shiftAmount;
+    }
     final shiftBig = _validateAndConvertToInteger(shiftAmount, op: '<<');
     if (shiftBig.abs() >= BigInt.from(NumberLimits.sizeInBits)) {
       return 0;
@@ -511,7 +520,7 @@ class NumberUtils {
         return rightShift(a, -shift);
       }
 
-      return (bigA << shift) & BigInt.parse('FFFFFFFFFFFFFFFF', radix: 16);
+      return (bigA << shift) & _mask64;
     }
 
     // For regular int, apply wrap-around semantics
@@ -525,12 +534,11 @@ class NumberUtils {
     // Perform the shift with proper 64-bit wrap-around
     final result = bigA << shift;
     if (useBigInt) {
-      return result & BigInt.parse('FFFFFFFFFFFFFFFF', radix: 16);
+      return result & _mask64;
     }
 
     // Apply 64-bit signed integer wrap-around by masking and converting
-    final mask64 = BigInt.parse('FFFFFFFFFFFFFFFF', radix: 16); // 64-bit mask
-    final masked = result & mask64;
+    final masked = result & _mask64;
 
     // Convert to signed 64-bit representation
     if (masked > BigInt.from(NumberLimits.maxInteger)) {

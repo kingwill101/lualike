@@ -27,6 +27,26 @@ void main() {
       LuaLikeConfig().defaultEngineMode = originalMode;
     });
 
+    test(
+      'variable shifts use 64-bit Lua counts and logical right shift',
+      () async {
+        final result = await executeCode('''
+local function shifts(x, n) return x << n, x >> n end
+for _, n in ipairs({64, -64, 65, -65, math.mininteger, math.maxinteger}) do
+  local l, r = shifts(-1, n)
+  assert(l == 0 and r == 0)
+end
+local l, r = shifts(-1, 63)
+assert(l == math.mininteger and r == 1)
+l, r = shifts(-1, -63)
+assert(l == 1 and r == math.mininteger)
+l, r = shifts(math.mininteger, 0)
+return l == math.mininteger and r == math.mininteger
+''', mode: EngineMode.luaBytecode);
+        expect(_unwrap(result), isTrue);
+      },
+    );
+
     test('length finds a valid table border and respects __len', () async {
       final result = await executeCode('''
 local t = {}
