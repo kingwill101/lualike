@@ -313,19 +313,17 @@ final class LuaBytecodePrototype {
     if (!hasDebugInfo) {
       return List<int?>.filled(code.length, null, growable: false);
     }
-    final absoluteLines = <int, int>{
-      for (final checkpoint in absoluteLineInfo) checkpoint.pc: checkpoint.line,
-    };
     final lines = List<int?>.filled(code.length, null, growable: false);
-    var currentLine = lineDefined;
-    var basePc = -1;
-    for (var pc = 0; pc < code.length; pc++) {
-      if (absoluteLines[pc] case final absoluteLine?) {
-        currentLine = absoluteLine;
-        basePc = pc;
-      } else if (pc > basePc) {
-        currentLine += pc < lineInfo.length ? lineInfo[pc] : 0;
+    for (final checkpoint in absoluteLineInfo) {
+      if (checkpoint.pc >= 0 && checkpoint.pc < lines.length) {
+        lines[checkpoint.pc] = checkpoint.line;
       }
+    }
+    var currentLine = lineDefined;
+    for (var pc = 0; pc < lines.length; pc++) {
+      currentLine =
+          lines[pc] ??
+          (currentLine + (pc < lineInfo.length ? lineInfo[pc] : 0));
       lines[pc] = currentLine;
     }
     return lines;
