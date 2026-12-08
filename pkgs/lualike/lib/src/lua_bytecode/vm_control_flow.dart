@@ -345,23 +345,29 @@ extension LuaBytecodeVmControlFlow on LuaBytecodeVm {
       }
       final limitValue = limitInfo.limit;
 
-      final count = stepValue > 0
-          ? unsignedDifference64(
-                  unsignedInt64(init: limitValue),
-                  unsignedInt64(init: init),
-                ) ~/
-                unsignedInt64(init: stepValue)
-          : unsignedDifference64(
-                  unsignedInt64(init: init),
-                  unsignedInt64(init: limitValue),
-                ) ~/
-                negativeStepDivisor(stepValue);
-      frame.setRegister(
-        base,
-        transientPrimitiveValue(runtime, signedInt64FromUnsigned(count)),
-      );
-      frame.setRegister(base + 1, transientPrimitiveValue(runtime, stepValue));
-      frame.setRegister(base + 2, transientPrimitiveValue(runtime, init));
+      final distance = stepValue > 0 ? limitValue - init : init - limitValue;
+      // A negative signed difference represents a span larger than maxinteger.
+      // The minimum integer also needs unsigned arithmetic for its magnitude.
+      final int count;
+      if (!platform.isWeb &&
+          distance >= 0 &&
+          stepValue != NumberLimits.minInteger) {
+        count = distance ~/ stepValue.abs();
+      } else {
+        final high = stepValue > 0 ? limitValue : init;
+        final low = stepValue > 0 ? init : limitValue;
+        final span = unsignedDifference64(
+          unsignedInt64(init: high),
+          unsignedInt64(init: low),
+        );
+        final divisor = stepValue > 0
+            ? unsignedInt64(init: stepValue)
+            : negativeStepDivisor(stepValue);
+        count = signedInt64FromUnsigned(span ~/ divisor);
+      }
+      frame.setRegisterSlot(base, count);
+      frame.setRegisterSlot(base + 1, stepValue);
+      frame.setRegisterSlot(base + 2, init);
       return false;
     }
 
@@ -392,9 +398,10 @@ extension LuaBytecodeVmControlFlow on LuaBytecodeVm {
 
     if (rawStep is int || rawStep is BigInt) {
       if (rawCount is int &&
-          rawCount > 0 &&
+          rawCount >= 0 &&
           rawStep is int &&
           rawIndex is int) {
+        if (rawCount == 0) return false;
         frame.setRegisterSlot(base, rawCount - 1);
         frame.setRegisterSlot(base + 2, rawIndex + rawStep);
         return true;
