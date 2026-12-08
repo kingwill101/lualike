@@ -1250,11 +1250,10 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
     Value callee,
   ) {
     final currentPc = frame.pc;
-    final logicalMergeValue = _registerHoldsLogicalMergeValue(
-      frame,
-      register,
-      beforePc: currentPc - 2,
-    );
+    final writePc = _lastRegisterWrite(frame, register, currentPc - 2);
+    final logicalMergeValue =
+        writePc >= 0 &&
+        _isLogicalMergeWrite(frame, register, writePc, usePc: currentPc - 1);
     if (!logicalMergeValue) {
       // frame.pc already points past CALL. Result locals become visible there,
       // but naming the call must use the register state at the CALL itself.
@@ -1262,13 +1261,15 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
       if (activeLocals[register] case final String name) {
         return (name: name, namewhat: 'local');
       }
-      final calleeRaw = rawLuaSlot(callee);
-      for (final entry in activeLocals.entries) {
-        final localValue = frame.register(entry.key);
-        final localRaw = rawLuaSlot(localValue);
-        if ((identical(localValue, callee) || identical(localRaw, calleeRaw)) &&
-            _isUnambiguousMoveAlias(frame, register, beforePc: currentPc - 2)) {
-          return (name: entry.value, namewhat: 'local');
+      if (writePc >= 0 &&
+          frame.closure.prototype.code[writePc].opcode == Opcode.move) {
+        final calleeRaw = rawLuaSlot(callee);
+        for (final entry in activeLocals.entries) {
+          final localValue = frame.register(entry.key);
+          if (identical(localValue, callee) ||
+              identical(rawLuaSlot(localValue), calleeRaw)) {
+            return (name: entry.value, namewhat: 'local');
+          }
         }
       }
     }
@@ -1310,21 +1311,15 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
         return (name: null, namewhat: '');
       }
       return switch (opcodeValue) {
-        Opcode.move =>
-          _isUnambiguousMoveAlias(frame, register, beforePc: beforePc)
-              ? (() {
-                  if (frame.activeLocalNameAt(word.b, beforePc + 1)
-                      case final String name) {
-                    return (name: name, namewhat: 'local');
-                  }
-                  return _inferRegisterCallNameInfo(
-                    frame,
-                    word.b,
-                    beforePc: pc - 1,
-                    visitedRegisters: visitedRegisters,
-                  );
-                })()
-              : (name: null, namewhat: ''),
+        Opcode.move => switch (frame.activeLocalNameAt(word.b, beforePc + 1)) {
+          final String name => (name: name, namewhat: 'local'),
+          null => _inferRegisterCallNameInfo(
+            frame,
+            word.b,
+            beforePc: pc - 1,
+            visitedRegisters: visitedRegisters,
+          ),
+        },
         Opcode.getTable => switch (_stringKeyForRegister(
           frame,
           word.c,
