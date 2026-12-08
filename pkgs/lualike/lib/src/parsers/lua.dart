@@ -305,14 +305,11 @@ class LuaGrammarDefinition extends GrammarDefinition {
         return vars;
       });
 
-  // var ::= Name for now (later add table access)
-  Parser _var() {
-    final simpleName = _identifier();
-    final complex = (_prefixExp().map(
-      (expr) => expr,
-    )).where((e) => e is! FunctionCall && e is! MethodCall).cast<AstNode>();
-    return complex | simpleName;
-  }
+  Parser _var() =>
+      _prefixExp().where(
+        (value) => value is! FunctionCall && value is! MethodCall,
+      ) |
+      _identifier();
 
   // explist ::= exp {',' exp}
   Parser _explist() => _ExpressionListParser(ref0(_expression), _token(','));
@@ -565,7 +562,7 @@ class LuaGrammarDefinition extends GrammarDefinition {
       _FieldParser(expression: ref0(_expression), identifier: _identifier());
 
   // prefixexp ::= var | functioncall | '(' exp ')'
-  Parser _prefixExp() => _PrefixExpressionParser(
+  Parser<AstNode> _prefixExp() => _PrefixExpressionParser(
     definition: this,
     identifier: _identifier(),
     groupedExpression: ref0(_groupedExpression),
@@ -1071,7 +1068,7 @@ class _StatementParser extends Parser<dynamic> {
     final buffer = context.buffer;
     final start = _skipLuaTrivia(buffer, context.position);
     if (start >= buffer.length) {
-      return fallback.parseOn(context);
+      return context.failure('statement expected', start);
     }
 
     switch (buffer.codeUnitAt(start)) {
@@ -1088,10 +1085,12 @@ class _StatementParser extends Parser<dynamic> {
         break;
       case 0x6C: // l
         if (_matchesKeywordLexeme(buffer, start, 'local')) {
-          final functionResult = localFunctionDefStat.parseOn(context);
-          return functionResult is Failure
-              ? localDeclaration.parseOn(context)
-              : functionResult;
+          final next = _skipLuaTrivia(buffer, start + 'local'.length);
+          if (_matchesKeywordLexeme(buffer, next, 'function')) {
+            final result = localFunctionDefStat.parseOn(context);
+            if (result is! Failure) return result;
+          }
+          return localDeclaration.parseOn(context);
         }
         break;
       case 0x66: // f
@@ -1115,7 +1114,23 @@ class _StatementParser extends Parser<dynamic> {
           return whileStat.parseOn(context);
         }
         break;
+      // The enclosing block handles its optional return and closing keyword.
+      case 0x65: // e
+        if (_matchesKeywordLexeme(buffer, start, 'end') ||
+            _matchesKeywordLexeme(buffer, start, 'else') ||
+            _matchesKeywordLexeme(buffer, start, 'elseif')) {
+          return context.failure('end of statement list', start);
+        }
+        break;
+      case 0x75: // u
+        if (_matchesKeywordLexeme(buffer, start, 'until')) {
+          return context.failure('end of statement list', start);
+        }
+        break;
       case 0x72: // r
+        if (_matchesKeywordLexeme(buffer, start, 'return')) {
+          return context.failure('end of statement list', start);
+        }
         if (_matchesKeywordLexeme(buffer, start, 'repeat')) {
           return repeatStat.parseOn(context);
         }
