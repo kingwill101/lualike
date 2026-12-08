@@ -27,6 +27,24 @@ void main() {
       LuaLikeConfig().defaultEngineMode = originalMode;
     });
 
+    test('concatenation preserves binary suffixes and hook order', () async {
+      final result = await executeCode("""
+local binary = string.char(0, 255)
+local seen = {}
+local mt = {__concat = function(left, right)
+  seen[#seen + 1] = left.name
+  return left.name .. right
+end}
+local a = setmetatable({name = 'a'}, mt)
+local b = setmetatable({name = 'b'}, mt)
+local joined = a .. b .. binary .. 42 .. binary
+assert(joined == 'ab' .. binary .. '42' .. binary)
+assert(table.concat(seen, ',') == 'b,a')
+return true
+""", mode: EngineMode.luaBytecode);
+      expect(_unwrap(result), isTrue);
+    });
+
     test(
       'format preserves bytes and calls tostring once on fallback',
       () async {
