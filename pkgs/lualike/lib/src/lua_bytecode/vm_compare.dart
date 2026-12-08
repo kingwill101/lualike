@@ -64,6 +64,6 @@ extension LuaBytecodeVmCompare on LuaBytecodeVm {
       return isLuaTruthy(metamethodResult);
     }
 
-    throw LuaError(orderComparisonError(left, rightValue));
+    throw LuaError(orderComparisonError(metamethodLeft, metamethodRight));
   }
 }

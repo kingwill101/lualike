@@ -1864,20 +1864,25 @@ final class LuaBytecodeStructuredCompiler {
     int operandBase, {
     bool invert = false,
   }) {
-    if (_unwrapExpression(right) case NumberLiteral(
-      value: final int n,
-    ) when op == '==' || op == '~=') {
+    if (_unwrapExpression(right) case NumberLiteral(value: final int n)) {
       final encoded = n + LuaBytecodeInstructionLayout.offsetSB;
       if (n >= -LuaBytecodeInstructionLayout.offsetSB &&
           n <=
               LuaBytecodeInstructionLayout.maxArgB -
                   LuaBytecodeInstructionLayout.offsetSB) {
         _prototype.emitAbc(
-          'EQI',
+          switch (op) {
+            '==' || '~=' => 'EQI',
+            '<' => 'LTI',
+            '<=' => 'LEI',
+            '>' => 'GTI',
+            '>=' => 'GEI',
+            _ => throw UnsupportedError('unsupported comparison $op'),
+          },
           a: _emitOperandRegister(left, operandBase),
           b: encoded,
           c: 0,
-          k: (op == '==') != invert,
+          k: (op != '~=') != invert,
         );
         return;
       }

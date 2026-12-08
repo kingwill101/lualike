@@ -108,6 +108,24 @@ return obj + 128, obj + 129
       },
     );
 
+    test('orders small integer operands with immediate instructions', () async {
+      const source = '''
+local seen = {}
+local function cmp(a, b)
+  seen[#seen+1] = type(a)
+  return true
+end
+local x = setmetatable({}, {__lt=cmp, __le=cmp})
+assert(x < 1 and x <= 2 and x > 3 and x >= 4)
+return table.concat(seen, ',')
+''';
+      await expectEmittedMatchesSource(source);
+      final ops = opcodeNames(
+        const LuaBytecodeEmitter().compileSource(source).chunk,
+      );
+      expect(ops, containsAllInOrder(['LTI', 'LEI', 'GTI', 'GEI']));
+    });
+
     test('encodes small integer equality operands directly', () async {
       const source = 'local x = 128.0; return x == 128, x ~= 0, x == 129';
       await expectEmittedMatchesSource(source);
