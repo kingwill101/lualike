@@ -13,7 +13,7 @@ class LuaString {
     // Use UTF-8 for all strings to avoid decoding issues when characters are
     // outside the Latin-1 range. This ensures `toString()` always produces the
     // original Dart string regardless of content.
-    return LuaString(Uint8List.fromList(utf8.encode(s)));
+    return LuaString(utf8.encode(s));
   }
 
   factory LuaString.fromBytes(List<int> b) => LuaString(Uint8List.fromList(b));
