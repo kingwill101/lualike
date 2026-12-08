@@ -1180,6 +1180,24 @@ final class LuaBytecodeStructuredCompiler {
   }
 
   int _emitFalseJumpForCondition(AstNode condition) {
+    if (_unwrapExpression(condition) case BinaryExpression comparison
+        when _isComparisonOperator(comparison.op) &&
+            _startLine(condition) == _endLine(condition) &&
+            !(foldingResult?.isConstant(condition) ?? false)) {
+      final base = _reserveTempBlock(2);
+      final jump = _withNodeLine(condition, () {
+        _emitComparisonTest(
+          comparison.left,
+          comparison.op,
+          comparison.right,
+          base,
+          invert: true,
+        );
+        return _prototype.emitJumpPlaceholder();
+      });
+      _releaseTempBlock(base, 2);
+      return jump;
+    }
     final register = _reserveTempBlock(1);
     _emitExpressionToRegister(condition, register);
     final previousLine = _prototype.currentSourceLine;
@@ -1824,8 +1842,9 @@ final class LuaBytecodeStructuredCompiler {
     AstNode left,
     String op,
     AstNode right,
-    int operandBase,
-  ) {
+    int operandBase, {
+    bool invert = false,
+  }) {
     if (_unwrapExpression(right) case NumberLiteral(
       value: final int n,
     ) when op == '==' || op == '~=') {
@@ -1839,7 +1858,7 @@ final class LuaBytecodeStructuredCompiler {
           a: _emitComparisonOperand(left, operandBase),
           b: encoded,
           c: 0,
-          k: op == '==',
+          k: (op == '==') != invert,
         );
         return;
       }
@@ -1857,7 +1876,7 @@ final class LuaBytecodeStructuredCompiler {
       a: firstRegister,
       b: secondRegister,
       c: 0,
-      k: comparison.$3,
+      k: comparison.$3 != invert,
     );
   }
 
