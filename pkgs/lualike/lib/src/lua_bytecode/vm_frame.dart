@@ -44,13 +44,6 @@ final class LuaBytecodeFrame implements LuaBytecodeGCRootProvider {
          null,
          growable: true,
        ),
-       _lastRegisterWritePc = List<int>.filled(
-         closure.prototype.maxStackSize < 1
-             ? 1
-             : closure.prototype.maxStackSize,
-         -1,
-         growable: true,
-       ),
        _materializedVarargs = null {
     _initializeCallState(arguments);
   }
@@ -70,7 +63,9 @@ final class LuaBytecodeFrame implements LuaBytecodeGCRootProvider {
   /// Lightweight VM storage. Immediate primitives stay raw; identity-bearing
   /// values and wrappers carrying Lua-visible metadata remain as [Value]s.
   final List<LuaSlot> registers;
-  final List<int> _lastRegisterWritePc;
+  late final List<int> _lastRegisterWritePc = _localExpiryFlags.isEmpty
+      ? const <int>[]
+      : List<int>.filled(registers.length, -1, growable: true);
   List<Value>? _materializedVarargs;
   LuaResults? debugVarargValue;
   Environment? _debugEnvironment;
@@ -83,8 +78,9 @@ final class LuaBytecodeFrame implements LuaBytecodeGCRootProvider {
   _expiredRegisterCandidatesByPc = expiredRegisterCandidatesByPcFor(
     closure.prototype,
   );
-  late final List<bool> _trackedRegisterWriteFlags =
-      trackedRegisterWriteFlagsFor(closure.prototype);
+  late final List<bool> _trackedRegisterWriteFlags = _localExpiryFlags.isEmpty
+      ? const <bool>[]
+      : _sharedRegisterWriteFlags(closure.prototype);
   late final List<({int start, int? end})?> _writtenRegisterRangesByPc =
       writtenRegisterRangesByPcFor(closure.prototype);
   late final List<LuaBytecodeLocalVariableDebugInfo> sortedDebugLocals =
@@ -214,7 +210,7 @@ final class LuaBytecodeFrame implements LuaBytecodeGCRootProvider {
       } else {
         regs[index] = null;
       }
-      _lastRegisterWritePc[index] = -1;
+      if (_lastRegisterWritePc.isNotEmpty) _lastRegisterWritePc[index] = -1;
     }
     if (closure.prototype.isVararg) {
       final args = argsList!;
@@ -405,16 +401,9 @@ final class LuaBytecodeFrame implements LuaBytecodeGCRootProvider {
     if (index >= registers.length) {
       final fillCount = index - registers.length + 1;
       registers.addAll(List<LuaSlot>.filled(fillCount, null, growable: false));
-      lastRegisterWritePc.addAll(
-        List<int>.filled(index - lastRegisterWritePc.length + 1, -1),
-      );
-      trackedRegisterWriteFlags.addAll(
-        List<bool>.filled(
-          index - trackedRegisterWriteFlags.length + 1,
-          false,
-          growable: false,
-        ),
-      );
+      if (lastRegisterWritePc.isNotEmpty) {
+        lastRegisterWritePc.addAll(List<int>.filled(fillCount, -1));
+      }
     }
     registers[index] = value;
     debugStateVersion++;
@@ -850,15 +839,10 @@ List<List<({int register, int endPc})>> expiredRegisterCandidatesByPcFor(
   }
 
   final codeLength = prototype.code.length;
-  final startRegistersByPc = List<List<int>>.generate(
+  final startRegistersByPc = List<List<int>?>.filled(codeLength, null);
+  final endRegistersByPc = List<List<({int register, int endPc})>?>.filled(
     codeLength,
-    (_) => <int>[],
-    growable: false,
-  );
-  final endRegistersByPc = List<List<({int register, int endPc})>>.generate(
-    codeLength,
-    (_) => <({int register, int endPc})>[],
-    growable: false,
+    null,
   );
   for (final local in prototype.localVariables) {
     final register = local.register;
@@ -867,25 +851,26 @@ List<List<({int register, int endPc})>> expiredRegisterCandidatesByPcFor(
     }
     final startPc = local.startPc;
     if (startPc >= 0 && startPc < codeLength) {
-      startRegistersByPc[startPc].add(register);
+      (startRegistersByPc[startPc] ??= []).add(register);
     }
     final endPc = local.endPc;
     if (endPc >= 0 && endPc < codeLength) {
-      endRegistersByPc[endPc].add((register: register, endPc: endPc));
+      (endRegistersByPc[endPc] ??= []).add((register: register, endPc: endPc));
     }
   }
 
   final activeCounts = <int, int>{};
   final latestExpiredEndPcByRegister = <int, int>{};
-  final candidatesByPc = List<List<({int register, int endPc})>>.generate(
+  final candidatesByPc = List<List<({int register, int endPc})>>.filled(
     codeLength,
-    (_) => <({int register, int endPc})>[],
+    const <({int register, int endPc})>[],
     growable: false,
   );
 
   final localExpiryFlags = _localExpiryFlagsFor(prototype);
   for (var pc = 0; pc < codeLength; pc++) {
-    for (final (:register, :endPc) in endRegistersByPc[pc]) {
+    for (final (:register, :endPc)
+        in endRegistersByPc[pc] ?? const <({int register, int endPc})>[]) {
       final nextCount = (activeCounts[register] ?? 0) - 1;
       if (nextCount > 0) {
         activeCounts[register] = nextCount;
@@ -897,10 +882,10 @@ List<List<({int register, int endPc})>> expiredRegisterCandidatesByPcFor(
         latestExpiredEndPcByRegister[register] = endPc;
       }
     }
-    for (final register in startRegistersByPc[pc]) {
+    for (final register in startRegistersByPc[pc] ?? const <int>[]) {
       activeCounts[register] = (activeCounts[register] ?? 0) + 1;
     }
-    if (!localExpiryFlags[pc]) {
+    if (localExpiryFlags.isEmpty || !localExpiryFlags[pc]) {
       continue;
     }
     candidatesByPc[pc] = <({int register, int endPc})>[
@@ -918,9 +903,13 @@ final Expando<List<bool>> _prototypeTrackedRegisterWriteFlags =
     Expando<List<bool>>('luaBytecodeTrackedRegisterWriteFlags');
 
 List<bool> trackedRegisterWriteFlagsFor(LuaBytecodePrototype prototype) {
+  return List<bool>.of(_sharedRegisterWriteFlags(prototype), growable: true);
+}
+
+List<bool> _sharedRegisterWriteFlags(LuaBytecodePrototype prototype) {
   final cached = _prototypeTrackedRegisterWriteFlags[prototype];
   if (cached != null) {
-    return List<bool>.of(cached, growable: true);
+    return cached;
   }
 
   final flags = List<bool>.filled(
@@ -941,10 +930,7 @@ List<bool> trackedRegisterWriteFlagsFor(LuaBytecodePrototype prototype) {
     flags[register] = true;
   }
 
-  _prototypeTrackedRegisterWriteFlags[prototype] = List<bool>.unmodifiable(
-    flags,
-  );
-  return List<bool>.of(flags, growable: true);
+  return _prototypeTrackedRegisterWriteFlags[prototype] = flags;
 }
 
 Object? _normalizeCloseErrorArgument(Object? error) {
@@ -1001,20 +987,16 @@ LuaSlot _registerSlotFor(Value value) {
 List<bool> _localExpiryFlagsFor(LuaBytecodePrototype prototype) {
   final cached = _prototypeLocalExpiryFlags[prototype];
   if (cached != null) return cached;
-  final flags = List<bool>.filled(
-    prototype.code.length,
-    false,
-    growable: false,
-  );
+  List<bool>? flags;
+  final length = prototype.code.length;
   for (final local in prototype.localVariables) {
     if (local.register == null || local.endPc <= local.startPc) {
       continue;
     }
     final endPc = local.endPc;
-    if (endPc >= 0 && endPc < flags.length) {
-      flags[endPc] = true;
+    if (endPc >= 0 && endPc < length) {
+      (flags ??= List<bool>.filled(length, false))[endPc] = true;
     }
   }
-  _prototypeLocalExpiryFlags[prototype] = flags;
-  return flags;
+  return _prototypeLocalExpiryFlags[prototype] = flags ?? const <bool>[];
 }
