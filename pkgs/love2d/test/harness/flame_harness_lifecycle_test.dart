@@ -391,6 +391,9 @@ end
 
       expect(adapter.loadCount(entryAsset), greaterThanOrEqualTo(2));
       expect(quitRequests, 0);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
     },
   );
 
