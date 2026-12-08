@@ -1,5 +1,6 @@
 import 'dart:io' show stderr;
 
+import 'package:lualike/src/lua_bytecode/phase_timing.dart';
 import 'exceptions.dart';
 import 'file_manager.dart';
 import 'interpreter/interpreter.dart';
@@ -83,8 +84,17 @@ Future<Object?> executeCode(
   try {
     // Preserve the caller's chunk source so file-backed parse behavior such as
     // shebang stripping and diagnostic source names matches Lua's file loader.
+    final session = BytecodePhaseTiming.current;
+    final timing =
+        selectedMode == EngineMode.luaBytecode &&
+            url == '<command line>' &&
+            session?.suiteFile == null
+        ? session
+        : null;
+    timing?.switchTo('parse');
     final program = parse(sourceCode, url: url);
 
+    timing?.switchTo('validate');
     final semanticError = validateProgramSemantics(program);
     if (semanticError != null) {
       throw Exception(semanticError);
@@ -102,7 +112,9 @@ Future<Object?> executeCode(
     final useIrPipeline = folding && selectedMode == EngineMode.ir;
 
     if (useBytecodePipeline || useIrPipeline) {
+      timing?.switchTo(null);
       final pipeline = CompilePipeline(
+        onPhase: timing?.record,
         config: useBytecodePipeline
             ? CompilePipelineConfig.luaBytecodeOptimized(
                 dumpIr: LuaLikeConfig().dumpIr,
@@ -130,6 +142,7 @@ Future<Object?> executeCode(
       // package.path from prior -e snippets). loadBytecode() isolates env for
       // load(); do not use it for entry chunks.
       if (runtime is LuaBytecodeRuntime && artifact is LuaBytecodeArtifact) {
+        timing?.switchTo('load + execute');
         final env = runtime.getCurrentEnv();
         final closure = LuaBytecodeClosure.main(
           runtime: runtime,
@@ -138,9 +151,13 @@ Future<Object?> executeCode(
           environment: env,
         );
         final function = Value(closure)..interpreter = runtime;
-        return _publicExecutionResult(
-          await runtime.callFunction(function, const <Object?>[]),
-        );
+        try {
+          return _publicExecutionResult(
+            await runtime.callFunction(function, const <Object?>[]),
+          );
+        } finally {
+          timing?.switchTo(null);
+        }
       }
 
       final chunk = await runtime.loadBytecode(

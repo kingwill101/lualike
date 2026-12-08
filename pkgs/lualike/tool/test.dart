@@ -408,6 +408,7 @@ Future<List<TestResult>> runTests({
   bool ir = false,
   bool luaBytecode = false,
   bool nativeBytecode = false,
+  bool timings = false,
   int? timeoutSeconds,
 }) async {
   final results = <TestResult>[];
@@ -457,6 +458,8 @@ Future<List<TestResult>> runTests({
     }
 
     final environment = {'LUALIKE_BIN': binaryPath, ...Platform.environment};
+    environment.remove('LUALIKE_BYTECODE_TIMING_FILE');
+    environment.remove('LUALIKE_BYTECODE_TIMING_SOURCE');
     // Always run from repo root and pass absolute path to the script. This
     // avoids duplicating the working directory prefix when tests are given
     // as relative paths under luascripts/test/.
@@ -483,26 +486,24 @@ Future<List<TestResult>> runTests({
           : initCode;
       File? serializedChunk;
       if (nativeBytecode) {
-        final ioTimer = Stopwatch()..start();
+        final ioTimer = timings ? (Stopwatch()..start()) : null;
         final testSource =
             inlineCode ?? await _readLuaSource(File(targetPath!));
         final source = '$initCode; $testSource';
-        phases['read source'] = ioTimer.elapsed;
+        if (ioTimer != null) phases['read source'] = ioTimer.elapsed;
         final chunk = CompilePipeline(
-          onPhase: (name, duration) => phases[name] = duration,
+          onPhase: timings ? (name, duration) => phases[name] = duration : null,
           config: CompilePipelineConfig.luaBytecodeOptimized(
             preserveStringIdentity: true,
           ),
         ).compileSource(source, chunkName: targetPath ?? '=$file');
-        ioTimer.reset();
+        ioTimer?.reset();
         chunkDirectory = await Directory.systemTemp.createTemp(
           'lualike-bytecode-',
         );
         serializedChunk = File(path.join(chunkDirectory.path, 'chunk.luac'));
         await serializedChunk.writeAsBytes(chunk.serializedBytes);
-        phases['write chunk'] = ioTimer.elapsed;
-        phaseReport = File(path.join(chunkDirectory.path, 'timings.json'));
-        environment['LUALIKE_BYTECODE_TIMING_FILE'] = phaseReport.path;
+        if (ioTimer != null) phases['write chunk'] = ioTimer.elapsed;
         processArgs.add(serializedChunk.path);
       } else {
         processArgs.add('-e');
@@ -513,12 +514,23 @@ Future<List<TestResult>> runTests({
         processArgs.add(inlineCode);
       }
 
-      final childTimer = Stopwatch()..start();
+      if (timings && (nativeBytecode || luaBytecode)) {
+        chunkDirectory ??= await Directory.systemTemp.createTemp(
+          'lualike-timing-',
+        );
+        phaseReport = File(path.join(chunkDirectory.path, 'timings.json'));
+        environment['LUALIKE_BYTECODE_TIMING_FILE'] = phaseReport.path;
+        if (targetPath != null) {
+          environment['LUALIKE_BYTECODE_TIMING_SOURCE'] = targetPath;
+        }
+      }
+      final childTimer = phaseReport == null ? null : (Stopwatch()..start());
       final process = await Process.start(
         binaryPath,
         processArgs,
         environment: environment,
         workingDirectory: workingDir,
+        includeParentEnvironment: false,
       );
       // Set up streaming for verbose mode
       // Print header for streamed output if verbose is enabled
@@ -560,7 +572,7 @@ Future<List<TestResult>> runTests({
             );
       stopwatch.stop();
       if (phaseReport != null) {
-        final child = childTimer.elapsed;
+        final child = childTimer!.elapsed;
         if (!timedOut && await phaseReport.exists()) {
           final measures =
               jsonDecode(await phaseReport.readAsString())
@@ -845,6 +857,12 @@ class TestRunner extends CommandRunner {
         help: 'Run tests using the IR engine (passes --ir).',
       )
       ..addFlag(
+        'timings',
+        negatable: true,
+        help:
+            'Report per-test and aggregate bytecode phase times (default off).',
+      )
+      ..addFlag(
         'lua-bytecode',
         negatable: false,
         help:
@@ -1073,6 +1091,7 @@ class TestRunner extends CommandRunner {
           debug: debugEnabled,
           ir: ir,
           luaBytecode: luaBytecode,
+          timings: r['timings'] as bool,
           timeoutSeconds: timeoutSeconds,
         );
 
@@ -1120,6 +1139,7 @@ class TestRunner extends CommandRunner {
         debug: debugEnabled,
         ir: r['ir'] as bool,
         luaBytecode: r['lua-bytecode'] as bool,
+        timings: r['timings'] as bool,
         nativeBytecode: nativeBytecode,
         timeoutSeconds: timeoutSeconds,
       );

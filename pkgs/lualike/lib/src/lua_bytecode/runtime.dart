@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'package:lualike/src/lua_bytecode/phase_timing.dart';
+
 import 'dart:typed_data';
 
 import 'package:lualike/src/config.dart';
@@ -234,7 +236,16 @@ LuaChunkLoadResult loadLuaBytecodeSourceChunk(
     final key = (source, request.chunkName);
     var chunk = cache?.remove(key);
     if (chunk == null) {
+      final session = BytecodePhaseTiming.current;
+      final timing =
+          session != null &&
+              session.preparingFile &&
+              request.chunkName == session.suiteFile
+          ? session
+          : null;
+      timing?.switchTo('parse');
       final ast = parse(source, url: request.chunkName);
+      timing?.switchTo('validate');
       final semanticError = validateProgramSemantics(ast);
       if (semanticError != null) {
         return LuaChunkLoadResult.failure(

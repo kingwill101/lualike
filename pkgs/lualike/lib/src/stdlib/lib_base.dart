@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:lualike/src/lua_bytecode/phase_timing.dart';
+
 import 'dart:typed_data';
 
 import 'package:lualike/lualike.dart';
@@ -1536,9 +1538,16 @@ class DoFileFunction extends BuiltinFunction {
       throw LuaError("No interpreter context available");
     }
 
+    final timing = BytecodePhaseTiming.current;
+    final timedFile = timing?.claimFile(filename) ?? false;
+    if (timedFile) timing!.switchTo('read source');
     final loaded = await LoadfileFunction(
       runtime,
     ).call(<Object?>[valueFromLuaSlot(runtime, filename)]);
+    if (timedFile) {
+      timing!.preparingFile = false;
+      timing.switchTo('load + execute');
+    }
     if (loaded is Value && isLuaNilSlot(loaded)) {
       throw LuaError("Cannot open file '$filename'");
     }
@@ -1556,6 +1565,8 @@ class DoFileFunction extends BuiltinFunction {
       rethrow;
     } catch (e) {
       throw LuaError("Error in dofile('$filename'): $e");
+    } finally {
+      if (timedFile) timing!.switchTo(null);
     }
   }
 }

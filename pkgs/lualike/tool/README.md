@@ -50,6 +50,12 @@ dart run tool/test.dart --dart-path /path/to/dart
 | `--compile-runner` | | Compile the test runner itself into a standalone executable |
 | `--dart-path` | | Path to the Dart executable (defaults to "dart" in PATH) |
 
+### Bytecode phase timings
+
+Use `--lua-bytecode --timings` or `--native-bytecode --timings` for per-test timings and suite totals in milliseconds. Both modes skip timing reports by default.
+
+For suite files, Dart times reading and decoding the source, parsing, semantic validation, compiling directly to an in-memory chunk, and loading and executing the chunk. Zig uses the runner's Dart compiler, which separately times IR compilation, lowering, and serialization. Its report includes writing and reading the chunk before the Zig VM loads and executes it. In both modes, dynamic loads performed by the Lua test count toward execution. Process overhead is child wall time outside the measured phases, including startup and reporting. Dart's suite setup snippet also falls in that remainder.
+
 ### Compiling the Test Runner
 
 You can compile the test runner into a standalone executable for faster execution. The compiled runner automatically uses the same Dart executable that was used to compile it:
