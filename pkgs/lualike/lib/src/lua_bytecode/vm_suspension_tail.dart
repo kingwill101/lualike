@@ -96,13 +96,15 @@ final class LuaBytecodeCloseSuspension implements CoroutineContinuation {
           try {
             _tmpDebugFrame(
               frame,
-              'close-resume child=${nested.runtimeType} closed=${frame.closed} pc=${frame.pc}',
+              () =>
+                  'close-resume child=${nested.runtimeType} closed=${frame.closed} pc=${frame.pc}',
             );
             final nestedResult = await nested.resume(args);
             _tmpDebugFrame(
               frame,
-              'close-resume-result child=${nested.runtimeType} frameClosed=${frame.closed} '
-              'resultType=${nestedResult.runtimeType}',
+              () =>
+                  'close-resume-result child=${nested.runtimeType} frameClosed=${frame.closed} '
+                  'resultType=${nestedResult.runtimeType}',
             );
             if (_continuationCompletesFrame(nested, frame)) {
               return nestedResult;
@@ -148,13 +150,15 @@ final class LuaBytecodeCloseSuspension implements CoroutineContinuation {
         final coroutine = error.coroutine ?? vm.runtime.getCurrentCoroutine();
         _tmpDebugFrame(
           frame,
-          'close-resume-yield fromRegister=$fromRegister values=${error.values} pc=${frame.pc}',
+          () =>
+              'close-resume-yield fromRegister=$fromRegister values=${error.values} pc=${frame.pc}',
         );
         if (coroutine != null) {
           final nextChild = coroutine.takeContinuation();
           _tmpDebugFrame(
             frame,
-            'close-resume-yield-next child=${nextChild.runtimeType} pc=${frame.pc}',
+            () =>
+                'close-resume-yield-next child=${nextChild.runtimeType} pc=${frame.pc}',
           );
           _installBytecodeContinuation(
             coroutine,
@@ -226,8 +230,9 @@ final class LuaBytecodeFrameSuspension implements CoroutineContinuation {
           final nestedFrame = _tmpContinuationFrame(nested);
           _tmpDebugFrame(
             frame,
-            'frame-resume child=${nested.runtimeType} sameFrame=${identical(nestedFrame, frame)} '
-            'childClosed=${nestedFrame?.closed} closed=${frame.closed} pc=${frame.pc}',
+            () =>
+                'frame-resume child=${nested.runtimeType} sameFrame=${identical(nestedFrame, frame)} '
+                'childClosed=${nestedFrame?.closed} closed=${frame.closed} pc=${frame.pc}',
           );
           final nestedChild = _bytecodeContinuationChild(nested);
           final suspendedCallerFrame =
@@ -255,11 +260,12 @@ final class LuaBytecodeFrameSuspension implements CoroutineContinuation {
             }
           }
         }
-        _tmpDebugFrame(frame, 'frame-resume direct pc=${frame.pc}');
+        _tmpDebugFrame(frame, () => 'frame-resume direct pc=${frame.pc}');
         final resumedResults = await vm._runFrameWithTailCalls(frame);
         _tmpDebugFrame(
           frame,
-          'frame-resume direct-result count=${resumedResults.length} closed=${frame.closed} pc=${frame.pc}',
+          () =>
+              'frame-resume direct-result count=${resumedResults.length} closed=${frame.closed} pc=${frame.pc}',
         );
         return packCallResults(vm.runtime, resumedResults);
       } on YieldException catch (error) {
@@ -340,13 +346,15 @@ final class LuaBytecodeReturnSuspension implements CoroutineContinuation {
           try {
             _tmpDebugFrame(
               frame,
-              'return-resume-child child=${nested.runtimeType} closed=${frame.closed} pc=${frame.pc}',
+              () =>
+                  'return-resume-child child=${nested.runtimeType} closed=${frame.closed} pc=${frame.pc}',
             );
             final nestedResult = await nested.resume(args);
             _tmpDebugFrame(
               frame,
-              'return-resume-child-result child=${nested.runtimeType} frameClosed=${frame.closed} '
-              'resultType=${nestedResult.runtimeType}',
+              () =>
+                  'return-resume-child-result child=${nested.runtimeType} frameClosed=${frame.closed} '
+                  'resultType=${nestedResult.runtimeType}',
             );
             if (_continuationCompletesFrame(nested, frame)) {
               return nestedResult;
@@ -384,14 +392,16 @@ final class LuaBytecodeReturnSuspension implements CoroutineContinuation {
         final coroutine = error.coroutine ?? vm.runtime.getCurrentCoroutine();
         _tmpDebugFrame(
           frame,
-          'return-resume-yield register=$register resultSpec=$resultSpec '
-          'values=${error.values} pc=${frame.pc}',
+          () =>
+              'return-resume-yield register=$register resultSpec=$resultSpec '
+              'values=${error.values} pc=${frame.pc}',
         );
         if (coroutine != null) {
           final nextChild = coroutine.takeContinuation();
           _tmpDebugFrame(
             frame,
-            'return-resume-yield-next child=${nextChild.runtimeType} pc=${frame.pc}',
+            () =>
+                'return-resume-yield-next child=${nextChild.runtimeType} pc=${frame.pc}',
           );
           _installBytecodeContinuation(
             coroutine,
@@ -481,14 +491,16 @@ final class LuaBytecodeTailCallSuspension implements CoroutineContinuation {
       try {
         _tmpDebugFrame(
           frame,
-          'tail-resume child=${child.runtimeType} closed=${frame.closed} pc=${frame.pc}',
+          () =>
+              'tail-resume child=${child.runtimeType} closed=${frame.closed} pc=${frame.pc}',
         );
         final results = await _resumeResults(args);
         _tmpDebugFrame(
           frame,
-          'tail-resume-results '
-          'results=${results.map((v) => "${rawLuaSlot(v).runtimeType}:${v.isMulti}").join(",")} '
-          'closed=${frame.closed} pc=${frame.pc}',
+          () =>
+              'tail-resume-results '
+              'results=${results.map((v) => "${rawLuaSlot(v).runtimeType}:${v.isMulti}").join(",")} '
+              'closed=${frame.closed} pc=${frame.pc}',
         );
         await _closeFrameForCoroutine(frame, error: null);
         vm._releaseBytecodeFrameIfReusable(frame);
@@ -497,13 +509,14 @@ final class LuaBytecodeTailCallSuspension implements CoroutineContinuation {
         final coroutine = error.coroutine ?? vm.runtime.getCurrentCoroutine();
         _tmpDebugFrame(
           frame,
-          'tail-resume-yield values=${error.values} pc=${frame.pc}',
+          () => 'tail-resume-yield values=${error.values} pc=${frame.pc}',
         );
         if (coroutine != null) {
           final nextChild = coroutine.takeContinuation();
           _tmpDebugFrame(
             frame,
-            'tail-resume-yield-next child=${nextChild.runtimeType} pc=${frame.pc}',
+            () =>
+                'tail-resume-yield-next child=${nextChild.runtimeType} pc=${frame.pc}',
           );
           _installBytecodeContinuation(
             coroutine,
@@ -525,9 +538,10 @@ final class LuaBytecodeTailCallSuspension implements CoroutineContinuation {
       final result = await nested.resume(args);
       _tmpDebugFrame(
         frame,
-        'tail-resume-results-child child=${nested.runtimeType} '
-        'resultType=${result.runtimeType} '
-        'result=${debugResultPayload(result)}',
+        () =>
+            'tail-resume-results-child child=${nested.runtimeType} '
+            'resultType=${result.runtimeType} '
+            'result=${debugResultPayload(result)}',
       );
       return vm._normalizeResults(result);
     }

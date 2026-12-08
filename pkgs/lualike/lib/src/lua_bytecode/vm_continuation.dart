@@ -103,11 +103,14 @@ CoroutineContinuation _wrapFrameContinuation(
   );
 }
 
-void _tmpDebugFrame(LuaBytecodeFrame frame, String message) {
-  if (platform.getEnvironmentVariable('LUALIKE_DEBUG_BYTECODE_CONT') == '1') {
+final bool _debugBytecodeContinuations =
+    platform.getEnvironmentVariable('LUALIKE_DEBUG_BYTECODE_CONT') == '1';
+
+void _tmpDebugFrame(LuaBytecodeFrame frame, String Function() message) {
+  if (_debugBytecodeContinuations) {
     print(
       '[bc-cont] pc=${frame.pc} top=${frame.top} openTop=${frame.openTop} '
-      'closed=${frame.closed} $message',
+      'closed=${frame.closed} ${message()}',
     );
   }
 }

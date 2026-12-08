@@ -341,11 +341,16 @@ final class LuaBytecodeVm {
       };
       runtime.callStack.pop();
       poppedCallFrame = true;
-      _tmpDebugFrame(
-        frame,
-        'runframe-error adjusted=${adjustedError.runtimeType}:$adjustedError pc=${frame.pc} '
-        'closed=${frame.closed}',
-      );
+      if (_debugBytecodeContinuations) {
+        _tmpDebugFrame(
+          frame,
+          () =>
+              'runframe-error adjusted=${adjustedError.runtimeType}:$adjustedError pc=${frame.pc} '
+              'closed=${frame.closed}',
+        );
+      }
+      // The async close boundary also bounds the Dart stack while nested
+      // failed futures unwind, including frames with no close handlers.
       if (!frame.closed) {
         try {
           await _closeFrameForCoroutine(frame, error: adjustedError);
@@ -354,6 +359,7 @@ final class LuaBytecodeVm {
           _suspendErrorClose(frame, adjustedError, stackTrace, yieldError);
         }
       }
+      if (identical(adjustedError, error)) rethrow;
       throw adjustedError;
     } finally {
       runtime.popExternalGcRoots(frame.externalGcRootProvider);

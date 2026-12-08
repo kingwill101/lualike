@@ -88,7 +88,8 @@ extension LuaBytecodeVmControlFlow on LuaBytecodeVm {
     final child = coroutine.takeContinuation();
     _tmpDebugFrame(
       frame,
-      'suspend-call register=$register resultSpec=$resultSpec child=${child.runtimeType} pc=${frame.pc}',
+      () =>
+          'suspend-call register=$register resultSpec=$resultSpec child=${child.runtimeType} pc=${frame.pc}',
     );
     _installBytecodeContinuation(
       coroutine,
@@ -109,7 +110,7 @@ extension LuaBytecodeVmControlFlow on LuaBytecodeVm {
     final child = coroutine.takeContinuation();
     _tmpDebugFrame(
       frame,
-      'suspend-tailcall child=${child.runtimeType} pc=${frame.pc}',
+      () => 'suspend-tailcall child=${child.runtimeType} pc=${frame.pc}',
     );
     _installBytecodeContinuation(
       coroutine,
@@ -180,7 +181,8 @@ extension LuaBytecodeVmControlFlow on LuaBytecodeVm {
     final child = coroutine.takeContinuation();
     _tmpDebugFrame(
       frame,
-      'suspend-error-close values=${error.values} child=${child.runtimeType} pc=${frame.pc}',
+      () =>
+          'suspend-error-close values=${error.values} child=${child.runtimeType} pc=${frame.pc}',
     );
     _installBytecodeContinuation(
       coroutine,
@@ -210,8 +212,9 @@ extension LuaBytecodeVmControlFlow on LuaBytecodeVm {
     final child = coroutine.takeContinuation();
     _tmpDebugFrame(
       frame,
-      'suspend-return register=$register resultSpec=$resultSpec child=${child.runtimeType} '
-      'top=${frame.top} openTop=${frame.openTop} pc=${frame.pc}',
+      () =>
+          'suspend-return register=$register resultSpec=$resultSpec child=${child.runtimeType} '
+          'top=${frame.top} openTop=${frame.openTop} pc=${frame.pc}',
     );
     _installBytecodeContinuation(
       coroutine,

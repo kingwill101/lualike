@@ -25,9 +25,10 @@ final class LuaBytecodeCallSuspension implements CoroutineContinuation {
         results = await _resumeResults(args);
         _tmpDebugFrame(
           frame,
-          'call-resume register=$register resultSpec=$resultSpec '
-          'results=${results.map((v) => "${rawLuaSlot(v).runtimeType}:${v.isMulti}").join(",")} '
-          'top=${frame.top} openTop=${frame.openTop} pc=${frame.pc}',
+          () =>
+              'call-resume register=$register resultSpec=$resultSpec '
+              'results=${results.map((v) => "${rawLuaSlot(v).runtimeType}:${v.isMulti}").join(",")} '
+              'top=${frame.top} openTop=${frame.openTop} pc=${frame.pc}',
         );
       } on YieldException catch (error) {
         final coroutine = error.coroutine ?? vm.runtime.getCurrentCoroutine();
@@ -70,14 +71,16 @@ final class LuaBytecodeCallSuspension implements CoroutineContinuation {
         final coroutine = error.coroutine ?? vm.runtime.getCurrentCoroutine();
         _tmpDebugFrame(
           frame,
-          'call-resume-yield register=$register resultSpec=$resultSpec '
-          'values=${error.values} pc=${frame.pc}',
+          () =>
+              'call-resume-yield register=$register resultSpec=$resultSpec '
+              'values=${error.values} pc=${frame.pc}',
         );
         if (coroutine != null) {
           final nextChild = coroutine.takeContinuation();
           _tmpDebugFrame(
             frame,
-            'call-resume-yield-next child=${nextChild.runtimeType} pc=${frame.pc}',
+            () =>
+                'call-resume-yield-next child=${nextChild.runtimeType} pc=${frame.pc}',
           );
           _installBytecodeContinuation(
             coroutine,
@@ -94,9 +97,10 @@ final class LuaBytecodeCallSuspension implements CoroutineContinuation {
       final result = await nested.resume(args);
       _tmpDebugFrame(
         frame,
-        'call-resume-results child=${nested.runtimeType} '
-        'resultType=${result.runtimeType} '
-        'result=${debugResultPayload(result)}',
+        () =>
+            'call-resume-results child=${nested.runtimeType} '
+            'resultType=${result.runtimeType} '
+            'result=${debugResultPayload(result)}',
       );
       return vm._normalizeResults(result);
     }
