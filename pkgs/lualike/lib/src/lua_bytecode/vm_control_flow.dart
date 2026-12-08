@@ -446,7 +446,7 @@ extension LuaBytecodeVmControlFlow on LuaBytecodeVm {
     final control = rawLuaSlot(frame.rawSlot(base + 3));
     if (control is! int ||
         control < 0 ||
-        control >= 0x7fffffffffffffff ||
+        control >= NumberLimits.maxInteger ||
         rawLuaSlot(table) is! TableStorage ||
         table.globalProxyEnvironment != null ||
         !_canReadPlainTable(table)) {

@@ -26,17 +26,15 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-      - run: dart pub global activate webdev
       - run: flutter pub get
-      - run: flutter pub upgrade build_daemon
       - name: Build web app
-        run: webdev build
+        run: bash tool/build_web.sh
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: pkgs/lualike/build/
+          path: pkgs/lualike/build/web/
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
