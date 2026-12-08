@@ -765,68 +765,43 @@ class _TableSort extends BuiltinFunction {
   };
 
   bool _trySortPrimitiveArray(Map map, int n, int direction) {
-    List<num>? numericValues = <num>[];
-    List<String>? stringValues = <String>[];
+    final first = rawLuaSlot(map[1]);
+    if (first is! num && first is! String && first is! LuaString) return false;
 
+    final cells = <Object?>[];
     for (var i = 1; i <= n; i++) {
       final cell = map[i];
-      if (cell is Value && cell.metatable != null) {
-        return false;
-      }
-
+      if (cell is Value && cell.metatable != null) return false;
       final raw = rawLuaSlot(cell);
-      switch (raw) {
-        case num value when stringValues != null:
-          stringValues = null;
-          numericValues?.add(value);
-        case String() || LuaString():
-          numericValues = null;
-          stringValues?.add(raw.toString());
-        default:
-          return false;
-      }
-
-      if (numericValues == null && stringValues == null) {
-        return false;
-      }
+      // Mixed numeric comparisons and NaN stay on the Lua comparison path.
+      final supported = switch (first) {
+        int() => raw is int,
+        double() => raw is double && !raw.isNaN,
+        _ => raw is String || raw is LuaString,
+      };
+      if (!supported) return false;
+      cells.add(cell);
     }
 
-    if (numericValues != null) {
-      Logger.debugLazy(
-        () => 'table.sort fast path (numeric) length=$n direction=$direction',
-        category: 'TableSort',
+    if (first is num) {
+      cells.sort((a, b) {
+        final left = rawLuaSlot(a) as num;
+        final right = rawLuaSlot(b) as num;
+        if (left < right) return -direction;
+        if (left > right) return direction;
+        return 0;
+      });
+    } else {
+      cells.sort(
+        (a, b) =>
+            direction *
+            rawLuaSlot(a).toString().compareTo(rawLuaSlot(b).toString()),
       );
-      numericValues.sort((a, b) => a.compareTo(b));
-      _writeSortedValues(map, numericValues, direction);
-      return true;
     }
-
-    if (stringValues != null) {
-      Logger.debugLazy(
-        () => 'table.sort fast path (string) length=$n direction=$direction',
-        category: 'TableSort',
-      );
-      stringValues.sort();
-      _writeSortedValues(map, stringValues, direction);
-      return true;
+    for (var i = 0; i < cells.length; i++) {
+      map[i + 1] = cells[i];
     }
-
-    return false;
-  }
-
-  void _writeSortedValues<T>(Map map, List<T> values, int direction) {
-    for (var i = 1; i <= values.length; i++) {
-      final sortedValue = direction > 0
-          ? values[i - 1]
-          : values[values.length - i];
-      final original = map[i];
-      if (original is Value && !original.isSharedPrimitive) {
-        original.raw = sortedValue;
-        map[i] = original;
-      } else {
-        map[i] = original is Value ? primitiveValue(sortedValue) : sortedValue;
-      }
-    }
+    return true;
   }
 
   // Simple in-place quicksort implementation
@@ -847,30 +822,6 @@ class _TableSort extends BuiltinFunction {
       return; // base case
     }
 
-    // Quick check for degenerate case: if comparison function always returns false/nil
-    // and we have more than a few elements, use a fast path
-    if (up - lo > 5 && comp is Value && !isLuaNilSlot(comp)) {
-      bool alwaysFalse = true;
-      // Test a few comparisons to see if they all return false
-      for (int i = 0; i < 3 && alwaysFalse; i++) {
-        final testResult = await _sortComp(table, lo + i, lo + i + 1, comp);
-        if (testResult) {
-          alwaysFalse = false;
-        }
-      }
-      if (alwaysFalse) {
-        Logger.debugLazy(
-          () =>
-              "_auxSort: degenerate case - all comparisons return false, using fast path",
-          category: 'TableSort',
-        );
-        // For degenerate cases, just run a minimal sort to maintain compatibility
-        // but use insertion sort which is efficient for this case
-        await _insertionSort(table, lo, up, comp);
-        return;
-      }
-    }
-
     // For small arrays or degenerate cases, use insertion sort
     if (up - lo < 10) {
       Logger.debugLazy(
@@ -879,6 +830,18 @@ class _TableSort extends BuiltinFunction {
       );
       await _insertionSort(table, lo, up, comp);
       return;
+    }
+
+    // Equal or nearly ordered runs are cheap to handle with insertion sort.
+    // A short sample can misidentify a disordered run, so limit its swaps.
+    if (comp is Value && !isLuaNilSlot(comp)) {
+      var ordered = true;
+      for (var i = lo; i < lo + 3 && ordered; i++) {
+        ordered = !await _sortComp(table, i + 1, i, comp);
+      }
+      if (ordered && await _insertionSort(table, lo, up, comp, maxSwaps: 16)) {
+        return;
+      }
     }
 
     // Choose pivot (middle element)
@@ -945,7 +908,14 @@ class _TableSort extends BuiltinFunction {
   }
 
   // Insertion sort for small arrays or degenerate cases
-  Future<void> _insertionSort(Value table, int lo, int up, Object? comp) async {
+  Future<bool> _insertionSort(
+    Value table,
+    int lo,
+    int up,
+    Object? comp, {
+    int? maxSwaps,
+  }) async {
+    var swaps = 0;
     for (int i = lo + 1; i <= up; i++) {
       for (int j = i; j > lo && await _sortComp(table, j, j - 1, comp); j--) {
         Logger.debugLazy(
@@ -953,8 +923,10 @@ class _TableSort extends BuiltinFunction {
           category: 'TableSort',
         );
         await _set2(table, j, j - 1);
+        if (maxSwaps != null && ++swaps >= maxSwaps) return false;
       }
     }
+    return true;
   }
 
   // Return true iff value at index 'a' is less than the value at index 'b'
