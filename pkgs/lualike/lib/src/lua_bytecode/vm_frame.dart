@@ -419,7 +419,7 @@ final class LuaBytecodeFrame implements LuaBytecodeGCRootProvider {
     debugStateVersion++;
     final gc = runtime.gc;
     if (gc.isCycleActive) {
-      gc.noteRootWrite(rootValue);
+      gc.noteFrameRootWrite(rootValue, externalGcRootProvider);
     }
     if (index < trackedRegisterWriteFlags.length &&
         trackedRegisterWriteFlags[index]) {

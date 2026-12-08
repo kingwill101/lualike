@@ -196,6 +196,7 @@ class GenerationalGCManager {
   // identity comparison.  Value.hashCode (Lua-aware) is expensive and
   // unnecessary here (see doc/decisions.md).
   final Set<GCObject> _queuedToMark = HashSet<GCObject>.identity();
+  final _dirtyFrameRoots = <Iterable<Object?> Function()>{};
   int _markingIndex = 0;
   List<GCObject> _objectsToSweep = [];
   int _sweepingIndex = 0;
@@ -788,6 +789,42 @@ class GenerationalGCManager {
     }
   }
 
+  /// A temporary can be overwritten before marking finishes. Remember its
+  /// frame so the atomic marking pass traces the slots that are still live.
+  void noteFrameRootWrite(
+    Object? value,
+    Iterable<Object?> Function() frameRoots,
+  ) {
+    if (value is! GCObject || value.marked) return;
+    if (_currentPhase == GCPhase.marking) {
+      _dirtyFrameRoots.add(frameRoots);
+    } else {
+      noteRootWrite(value);
+    }
+  }
+
+  void _finishMarkingIfReady() {
+    if (_hasPendingMarkingWork()) return;
+    for (final frameRoots in _dirtyFrameRoots) {
+      for (final root in frameRoots()) {
+        if (root is GCObject && !root.marked) _enqueueForMarking(root);
+      }
+    }
+    _dirtyFrameRoots.clear();
+    if (_hasPendingMarkingWork()) return;
+
+    // A later register read during sweeping would otherwise revive a value
+    // whose last strong reference disappeared during marking.
+    if (weakValuesTables.isNotEmpty || allWeakTables.isNotEmpty) {
+      _convergeEphemerons();
+      _clearWeakValues(retainTables: true);
+      _clearAllWeak(valuesOnly: true);
+    }
+    _currentPhase = GCPhase.sweeping;
+    _objectsToSweep = [...youngGen.objects, ...oldGen.objects];
+    _sweepingIndex = 0;
+  }
+
   int _performMarkingWork(int stepSize, int budget) {
     Logger.debugLazy(
       () =>
@@ -795,19 +832,6 @@ class GenerationalGCManager {
           'queue, pending=${_objectsToMark.length - _markingIndex}, budget=$budget)',
       category: 'GC',
     );
-
-    if (!_hasPendingMarkingWork()) {
-      Logger.debugLazy(
-        () => 'No objects to mark, switching to sweeping',
-        category: 'GC',
-      );
-      _currentPhase = GCPhase.sweeping;
-      if (_objectsToSweep.isEmpty) {
-        _objectsToSweep = [...youngGen.objects, ...oldGen.objects];
-        _sweepingIndex = 0;
-      }
-      return 0;
-    }
 
     var workDone = 0;
     final maxWorkPerStep = math.min(budget, _markingWorkQuota(stepSize));
@@ -835,16 +859,7 @@ class GenerationalGCManager {
       category: 'GC',
     );
 
-    if (!_hasPendingMarkingWork()) {
-      Logger.debugLazy(
-        () => 'Marking phase finished, preparing sweeping phase',
-        category: 'GC',
-      );
-      _currentPhase = GCPhase.sweeping;
-      _objectsToSweep = [...youngGen.objects, ...oldGen.objects];
-      _sweepingIndex = 0;
-    }
-
+    _finishMarkingIfReady();
     return workDone;
   }
 
@@ -1033,6 +1048,7 @@ class GenerationalGCManager {
 
     // Complete the cycle
     _cycleComplete = true;
+    _dirtyFrameRoots.clear();
     _currentPhase = GCPhase.idle;
 
     Logger.debugLazy(
@@ -1340,6 +1356,7 @@ class GenerationalGCManager {
     ephemeronTables.clear();
     allWeakTables.clear();
     _pendingWeakKeyRemovals.clear();
+    _dirtyFrameRoots.clear();
     _currentPhase = GCPhase.idle;
     _cycleComplete = true;
   }
@@ -1686,7 +1703,7 @@ class GenerationalGCManager {
 
   /// Clears dead entries from weak-values tables.
   /// Called after marking phase during major collection.
-  void _clearWeakValues() {
+  void _clearWeakValues({bool retainTables = false}) {
     Logger.debugLazy(
       () =>
           'Starting weak values clearing for ${weakValuesTables.length} '
@@ -1793,12 +1810,12 @@ class GenerationalGCManager {
         MemoryCredits.instance.recalculate(table);
       }
     }
-    weakValuesTables.clear();
+    if (!retainTables) weakValuesTables.clear();
   }
 
   /// Clears dead entries from all-weak tables.
   /// Called after marking phase during major collection.
-  void _clearAllWeak() {
+  void _clearAllWeak({bool valuesOnly = false}) {
     for (final table in allWeakTables) {
       final tableMap = _rawGcTableMap(table);
       final keysToRemove = <dynamic>[];
@@ -1825,9 +1842,9 @@ class GenerationalGCManager {
           }
         }
 
-        if (keyDead || valueDead) {
+        if ((!valuesOnly && keyDead) || valueDead) {
           keysToRemove.add(entry.key);
-        } else {
+        } else if (!valuesOnly) {
           // Entry survives. Primitive-like Value wrappers can exist only
           // through the weak table itself, so revive and re-track them here.
           _preserveWeakSurvivor(key);
@@ -1845,7 +1862,7 @@ class GenerationalGCManager {
         MemoryCredits.instance.recalculate(table);
       }
     }
-    allWeakTables.clear();
+    if (!valuesOnly) allWeakTables.clear();
   }
 
   /// Performs ephemeron convergence for weak keys tables.
@@ -2420,6 +2437,7 @@ class GenerationalGCManager {
     }
     Logger.debugLazy(() => 'Minor collection start', category: 'GC');
     _cycleComplete = false;
+    _dirtyFrameRoots.clear();
     _currentPhase = GCPhase.idle;
     _resetMarkingQueue();
 
@@ -2513,6 +2531,7 @@ class GenerationalGCManager {
     _lastMinorBytes = estimateMemoryUse();
     _cycleComplete = true;
     _resetMarkingQueue();
+    _dirtyFrameRoots.clear();
     _currentPhase = GCPhase.idle;
     Logger.debugLazy(() => 'Minor collection end', category: 'GC');
     Logger.debugLazy(() => 'Minor collection complete', category: 'GC');
@@ -2531,6 +2550,7 @@ class GenerationalGCManager {
     }
     Logger.debugLazy(() => 'Major collection start', category: 'GC');
     _cycleComplete = false;
+    _dirtyFrameRoots.clear();
     _currentPhase = GCPhase.idle;
     _resetMarkingQueue();
     _inMajorCollection = true;
@@ -2636,6 +2656,7 @@ class GenerationalGCManager {
     _cycleComplete =
         true; // The full cycle (including finalization) is now complete
     _resetMarkingQueue();
+    _dirtyFrameRoots.clear();
     _currentPhase = GCPhase.idle;
     _inMajorCollection = false;
     // Ensure tracking lists are empty post-collection per tests and spec
