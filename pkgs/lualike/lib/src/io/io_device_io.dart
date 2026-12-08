@@ -738,8 +738,9 @@ class StdinDevice extends BaseIODevice {
         bytes.add(byte);
         if (line && byte == 10) break;
       }
-      if (bytes.isEmpty && spec != 'a' && spec != 'all')
+      if (bytes.isEmpty && spec != 'a' && spec != 'all') {
         return ReadResult(null);
+      }
       if (count != null) return ReadResult(LuaString.fromBytes(bytes));
       if (line && spec != 'L' && bytes.isNotEmpty && bytes.last == 10) {
         bytes.removeLast();

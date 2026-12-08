@@ -19,7 +19,8 @@ class NumberLimits {
   static const int doubleStoredSignificandBits = 52;
 
   /// Inclusive magnitude through which every integer is exactly representable as a double.
-  static const int maxConsecutiveDoubleInteger = 1 << (doubleStoredSignificandBits + 1);
+  static const int maxConsecutiveDoubleInteger =
+      1 << (doubleStoredSignificandBits + 1);
 
   /// Exponent bias for an IEEE-754 double.
   static const int doubleExponentBias = 1023;

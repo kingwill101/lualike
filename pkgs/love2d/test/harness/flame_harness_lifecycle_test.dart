@@ -2,7 +2,7 @@ import 'package:lualike/lualike.dart';
 import 'dart:async';
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
+import 'package:love2d/src/flutter_material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flame/game.dart';
@@ -369,10 +369,11 @@ end
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       var quitRequests = 0;
       const entryAsset = '/virtual/game/main.lua';
+      final games = <LoveFlameHarnessGame>[];
       final adapter = _SequencedFilesystemAdapter(<String, List<List<int>>>{
         entryAsset: <List<int>>[
           'function love.load() love.event.quit("restart") end'.codeUnits,
-          'function love.load() error("restarted runtime") end'.codeUnits,
+          'function love.load() restarted = true end'.codeUnits,
         ],
       });
 
@@ -381,16 +382,28 @@ end
           home: LoveFlameHarness(
             entryAsset: entryAsset,
             filesystemAdapter: adapter,
+            showStatusOverlay: false,
+            debugOnGameCreated: games.add,
             onQuitRequested: () async {
               quitRequests++;
             },
           ),
         ),
       );
-      await _pumpUntilStatus(tester, 'Error');
+      for (var frame = 0; frame < 120; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        if (games.isNotEmpty &&
+            games.last.readRuntimeGlobal('restarted') == true) {
+          break;
+        }
+      }
+      expect(games.last.readRuntimeGlobal('restarted'), isTrue);
 
       expect(adapter.loadCount(entryAsset), greaterThanOrEqualTo(2));
       expect(quitRequests, 0);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
     },
   );
 

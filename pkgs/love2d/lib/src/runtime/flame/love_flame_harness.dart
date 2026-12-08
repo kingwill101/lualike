@@ -3,7 +3,7 @@ import 'dart:convert' show utf8;
 
 import 'package:flame/game.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter/material.dart';
+import 'package:love2d/src/flutter_material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:lualike/lualike.dart'

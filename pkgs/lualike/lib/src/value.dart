@@ -3716,7 +3716,8 @@ extension OperatorExtension on Value {
       ..setRange(0, lhs.length, lhs)
       ..setRange(lhs.length, lhs.length + rhs.length, rhs);
     final result = LuaString(combined);
-    if (runtime != null && result.length <= StringInterning.shortStringThreshold) {
+    if (runtime != null &&
+        result.length <= StringInterning.shortStringThreshold) {
       return runtime.internComputedString(result);
     }
     return Value.primitive(result, interpreter: runtime);
