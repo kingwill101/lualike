@@ -12,6 +12,7 @@ import 'package:lualike/src/runtime/lua_slot.dart';
 import 'package:lualike/src/stdlib/metatables.dart';
 import 'package:lualike/src/upvalue.dart';
 import 'package:lualike/src/utils/type.dart' show getLuaType;
+import 'number_limits.dart';
 import 'table_storage.dart';
 
 /// Represents an asynchronous function that can be called with a list of arguments.
@@ -4120,7 +4121,7 @@ extension OperatorExtension on Value {
       return integer.toDouble() == number;
     }
     // Converting the integer to a double is exact within this range.
-    const limit = 9007199254740992;
+    const limit = NumberLimits.maxConsecutiveDoubleInteger;
     if (integer >= -limit && integer <= limit) {
       return integer.toDouble() == number;
     }
