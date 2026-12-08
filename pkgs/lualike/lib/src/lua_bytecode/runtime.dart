@@ -237,14 +237,14 @@ LuaChunkLoadResult loadLuaBytecodeSourceChunk(
       }
     }
 
-    final artifact = const LuaBytecodeEmitter().compileProgram(
+    final chunk = const LuaBytecodeEmitter().compileChunk(
       ast,
       chunkName: request.chunkName,
       sourceName: request.chunkName,
     );
     final closure = LuaBytecodeClosure.main(
       runtime: runtime,
-      chunk: artifact.chunk,
+      chunk: chunk,
       chunkName: request.chunkName,
       environment: _createLoadEnvironment(
         runtime: runtime,

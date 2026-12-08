@@ -76,6 +76,26 @@ final class LuaBytecodeEmitter {
     String chunkName = '=(lua_bytecode emitter)',
     String? sourceName,
   }) {
+    final (chunk, compiler) = _compile(program, chunkName, sourceName);
+    return LuaBytecodeEmitterArtifact(
+      facts: compiler.buildFacts(),
+      chunk: chunk,
+      bytes: serializeLuaBytecodeChunk(chunk),
+    );
+  }
+
+  /// Emits an executable chunk for in-process callers that do not need bytes.
+  LuaBytecodeBinaryChunk compileChunk(
+    Program program, {
+    required String chunkName,
+    String? sourceName,
+  }) => _compile(program, chunkName, sourceName).$1;
+
+  (LuaBytecodeBinaryChunk, LuaBytecodeStructuredCompiler) _compile(
+    Program program,
+    String chunkName,
+    String? sourceName,
+  ) {
     final builder = LuaBytecodeChunkBuilder.foundation(
       chunkName: chunkName,
       sourceName: sourceName,
@@ -95,12 +115,7 @@ final class LuaBytecodeEmitter {
       }
     }
 
-    final chunk = builder.build();
-    return LuaBytecodeEmitterArtifact(
-      facts: compiler.buildFacts(),
-      chunk: chunk,
-      bytes: serializeLuaBytecodeChunk(chunk),
-    );
+    return (builder.build(), compiler);
   }
 }
 
