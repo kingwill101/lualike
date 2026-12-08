@@ -476,18 +476,11 @@ extension LuaBytecodeVmControlFlow on LuaBytecodeVm {
     final iterator = frame.register(base);
     final state = frame.register(base + 1);
     final control = frame.register(base + 3);
-    final results = await _invokePreparedCall(
+    return _invokePreparedCall(
       (callee: iterator, args: <Value>[state, control]),
       frame: frame,
       opcodeName: 'TFORCALL',
       callName: 'for iterator',
     );
-    final expected = List<Value>.generate(
-      resultCount,
-      (index) =>
-          index < results.length ? results[index] : runtimeValue(runtime, null),
-      growable: false,
-    );
-    return expected;
   }
 }
