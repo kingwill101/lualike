@@ -49,7 +49,7 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
             // Tail call via normal return — re-dispatch.
             final tail = result;
             final tailRawCallee = rawLuaSlot(tail.functionValue);
-            final tailNameInfo = _decodeTailCallNameInfo(tail.callName);
+            final tailNameInfo = tail.nameInfo;
             if (tailRawCallee is LuaBytecodeClosure &&
                 _debugInterpreter?.debugHookFunction == null) {
               currentClosure = tailRawCallee;
@@ -70,7 +70,7 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
               currentClosure = nextClosure;
               currentArgs = prepared.args;
               currentFunctionValue = callee;
-              if (tail.callName != null) {
+              if (tailNameInfo.name != null) {
                 currentCallName = tailNameInfo.name;
                 currentCallNameWhat = tailNameInfo.namewhat;
               }
@@ -80,10 +80,10 @@ extension LuaBytecodeVmCallEntry on LuaBytecodeVm {
             }
             return await _invokePreparedCall(
               (callee: callee, args: prepared.args),
-              callName: tail.callName != null
+              callName: tailNameInfo.name != null
                   ? tailNameInfo.name
                   : currentCallName,
-              callNameWhat: tail.callName != null
+              callNameWhat: tailNameInfo.name != null
                   ? tailNameInfo.namewhat
                   : currentCallNameWhat,
               isTailCall: true,

@@ -76,8 +76,17 @@ final RegExp _bytecodeFormattedLuaErrorPattern = RegExp(
 final class _TailCallResult {
   final dynamic functionValue;
   final List<Object?> args;
-  final String? callName;
-  const _TailCallResult(this.functionValue, this.args, {this.callName});
+  final ({String? name, String namewhat}) nameInfo;
+  const _TailCallResult(
+    this.functionValue,
+    this.args, {
+    this.nameInfo = const (name: null, namewhat: ''),
+  });
+
+  String? get callName {
+    final (:name, :namewhat) = nameInfo;
+    return name == null || namewhat.isEmpty ? name : "$namewhat '$name'";
+  }
 }
 
 final class LuaBytecodeVm {
@@ -2428,28 +2437,27 @@ final class LuaBytecodeVm {
                 // callee back through TailCallException so invoke() can reuse
                 // its existing tail-call loop without re-flattening.
                 if (rawCallee is LuaBytecodeClosure && !debugHooksEnabled) {
-                  final tailName = prototype.hasDebugInfo
-                      ? _callSiteTargetLabel(frame, word.a, call.callee)
-                      : null;
+                  final tailNameInfo = prototype.hasDebugInfo
+                      ? _callSiteNameInfo(frame, word.a, call.callee)
+                      : const (name: null, namewhat: '');
                   if (!_closeFrameForCoroutineSync(frame)) {
                     await _closeFrameForCoroutine(frame, error: null);
                   }
                   return _TailCallResult(
                     call.callee,
                     call.args,
-                    callName: tailName,
+                    nameInfo: tailNameInfo,
                   );
                 }
 
                 // Slow path: metatables, debug hooks, or non-closure callees.
                 // We still compute the call-site label here so non-function
                 // tail-call errors keep their field/method/global names.
-                final tailName = _callSiteTargetLabel(
+                final tailNameInfo = _callSiteNameInfo(
                   frame,
                   word.a,
                   call.callee,
                 );
-                final tailNameInfo = _decodeTailCallNameInfo(tailName);
                 final prepared = _flattenTailCallable(call.callee, call.args);
                 final callee = prepared.callee;
                 if (rawLuaSlot(callee) is LuaBytecodeClosure) {
@@ -2459,7 +2467,7 @@ final class LuaBytecodeVm {
                   return _TailCallResult(
                     callee,
                     prepared.args,
-                    callName: tailName,
+                    nameInfo: tailNameInfo,
                   );
                 }
                 final results = await _invokePreparedCall(
