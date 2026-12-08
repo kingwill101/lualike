@@ -737,6 +737,7 @@ class NumberUtils {
 
   /// Perform bitwise AND with integer validation
   static dynamic bitwiseAnd(dynamic a, dynamic b) {
+    if (!isWeb && a is int && b is int) return a & b;
     final bigA = _validateAndConvertToInteger(a, op: '&');
     final bigB = _validateAndConvertToInteger(b, op: '&');
 
@@ -753,6 +754,7 @@ class NumberUtils {
 
   /// Perform bitwise OR with integer validation
   static dynamic bitwiseOr(dynamic a, dynamic b) {
+    if (!isWeb && a is int && b is int) return a | b;
     final bigA = _validateAndConvertToInteger(a, op: '|');
     final bigB = _validateAndConvertToInteger(b, op: '|');
 
@@ -769,6 +771,7 @@ class NumberUtils {
 
   /// Perform bitwise XOR with integer validation
   static dynamic bitwiseXor(dynamic a, dynamic b) {
+    if (!isWeb && a is int && b is int) return a ^ b;
     final bigA = _validateAndConvertToInteger(a, op: 'bxor');
     final bigB = _validateAndConvertToInteger(b, op: 'bxor');
 
@@ -785,6 +788,7 @@ class NumberUtils {
 
   /// Perform bitwise NOT with integer validation
   static dynamic bitwiseNot(dynamic a) {
+    if (!isWeb && a is int) return ~a;
     // Try to convert strings to numbers (Lua automatic conversion)
     if (a is String || a is LuaString) {
       try {
