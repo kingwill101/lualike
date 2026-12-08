@@ -531,34 +531,41 @@ class Interpreter extends AstVisitor<Object?>
     int oneBasedLine, {
     bool force = false,
   }) async {
+    if (prepareLineDebugHook(oneBasedLine, force: force)) {
+      await fireDebugHook('line', line: oneBasedLine);
+    }
+  }
+
+  /// Records a pending line event when its hook should run at this location.
+  bool prepareLineDebugHook(int oneBasedLine, {bool force = false}) {
     if (_runningDebugHook || debugHookFunction == null) {
-      return;
+      return false;
     }
     if (!debugHookMask.contains('l')) {
-      return;
+      return false;
     }
 
     final top = callStack.top;
     if (top == null || top.isDebugHook) {
-      return;
+      return false;
     }
     if (top.callable?.strippedDebugInfo == true) {
-      return;
+      return false;
     }
 
     final source = top.scriptPath ?? currentScriptPath;
     if (!force) {
       if (top.lastDebugHookLine == oneBasedLine) {
-        return;
+        return false;
       }
       if (_lastDebugHookLineBySource[source] == oneBasedLine) {
-        return;
+        return false;
       }
     }
 
     top.lastDebugHookLine = oneBasedLine;
     rememberDebugHookLine(oneBasedLine, source: source);
-    await fireDebugHook('line', line: oneBasedLine);
+    return true;
   }
 
   void suppressPostExecutionHook(AstNode node) {
@@ -601,16 +608,18 @@ class Interpreter extends AstVisitor<Object?>
     await maybeFireLineDebugHook(oneBasedLine);
   }
 
-  Future<void> maybeFireCountDebugHook() async {
+  bool prepareCountDebugHook() {
     if (_runningDebugHook || debugHookFunction == null || debugHookCount <= 0) {
-      return;
+      return false;
     }
-
     debugHookCountRemaining -= 1;
-    if (debugHookCountRemaining <= 0) {
-      resetDebugHookCounter();
-      await fireDebugHook('count');
-    }
+    if (debugHookCountRemaining > 0) return false;
+    resetDebugHookCounter();
+    return true;
+  }
+
+  Future<void> maybeFireCountDebugHook() async {
+    if (prepareCountDebugHook()) await fireDebugHook('count');
   }
 
   int? _debugHookLineForNode(AstNode node) {
