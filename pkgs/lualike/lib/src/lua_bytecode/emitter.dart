@@ -3570,12 +3570,20 @@ final class LuaBytecodeStructuredCompiler {
     if (span == null) {
       return 0;
     }
-    var endLine = span.end.line;
-    if (span.end.column == 0 && endLine > span.start.line) {
-      endLine -= 1;
-    } else if (endLine > span.start.line &&
-        RegExp(r'\n[ \t]*$').hasMatch(span.text)) {
-      endLine -= 1;
+    final end = span.end;
+    final endLine = end.line;
+    final start = span.start;
+    if (endLine <= start.line) return endLine + 1;
+    if (end.column == 0) return endLine;
+
+    // A statement span may include indentation on the following line.
+    final units = span is FileSpan ? span.file.codeUnits : span.text.codeUnits;
+    final first = span is FileSpan ? start.offset : 0;
+    var index = span is FileSpan ? end.offset : units.length;
+    while (index > first) {
+      final unit = units[--index];
+      if (unit == 0x0a) return endLine;
+      if (unit != 0x20 && unit != 0x09) break;
     }
     return endLine + 1;
   }
